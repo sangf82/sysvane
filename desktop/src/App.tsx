@@ -80,6 +80,7 @@ export default function App() {
   const [coreProblem, setCoreProblem] = useState<CoreStart>("ok");
   const [problemSeen, setProblemSeen] = useState(false);
   const [elevating, setElevating] = useState(false);
+  const [elevateFailed, setElevateFailed] = useState(false);
   const restarted = (r: CoreStart) => {
     setCoreProblem(r);
     setProblemSeen(false);
@@ -127,15 +128,27 @@ export default function App() {
     setPage("performance");
   };
   // Only after the shell has revealed (see `revealed`); "failed" is shown by the disconnected state instead.
+  const hasTemp = () => !!latest.current && !!cpuTemp(latest.current);
+  // Restart, then wait for the new core's temperature, so the user sees it work or sees that it did not.
+  const elevate = async () => {
+    setElevating(true);
+    setElevateFailed(false);
+    const r = await restartCoreElevated();
+    setCoreProblem(r);
+    for (let i = 0; i < 20 && r !== "unelevated" && !hasTemp(); i++) await new Promise((ok) => setTimeout(ok, 1000));
+    setElevating(false);
+    if (hasTemp()) setProblemSeen(true);
+    else setElevateFailed(true);
+  };
   const alertEl = (
     <Alert
-      open={revealed && ((noTemp && !!st.snap && !cpuTemp(st.snap)) || coreProblem === "unelevated") && !problemSeen}
+      open={revealed && (elevating || elevateFailed || (noTemp && !!st.snap && !cpuTemp(st.snap)) || coreProblem === "unelevated") && !problemSeen}
       onClose={() => setProblemSeen(true)}
       title={t("CPU temperature unavailable")}
       closeLabel={t("Not now")}
-      confirm={{ label: elevating ? t("Restarting…") : t("Restart as administrator"), busy: elevating, onClick: () => { setElevating(true); restartCoreElevated().then(setCoreProblem).finally(() => setElevating(false)); } }}
+      confirm={{ label: elevating ? t("Restarting…") : elevateFailed ? t("Try again") : t("Restart as administrator"), busy: elevating, onClick: elevate }}
     >
-      <p>{t("Needs administrator rights.")}</p>
+      <p>{elevateFailed ? t("Still unavailable.") : t("Needs administrator rights.")}</p>
     </Alert>
   );
   // Phases: no snapshot -> only the mark (or the calm disconnected message); first snapshot -> sidebar, content, then corner chips (CSS stagger).

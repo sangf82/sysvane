@@ -28,6 +28,14 @@ pub fn run() {
                 if flyout {
                     window::place_flyout(app.handle(), &win);
                 }
+                // Same colours as the canvas in index.html, so the native window is not white before the page paints.
+                let dark = win.theme().is_ok_and(|t| t == tauri::Theme::Dark);
+                let bg = if dark {
+                    (28, 28, 28, 255)
+                } else {
+                    (255, 255, 255, 255)
+                };
+                let _ = win.set_background_color(Some(bg.into()));
                 let _ = win.show();
                 let _ = win.set_focus();
             }

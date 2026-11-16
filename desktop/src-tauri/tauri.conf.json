@@ -4,7 +4,7 @@
   "mainBinaryName": "sysvane-ui",
   "identifier": "com.sysvane.app",
   "build": {
-    "beforeDevCommand": "npm run dev",
+    "beforeDevCommand": "cargo build --release -p sysvane-core --manifest-path ../Cargo.toml && npm run dev",
     "devUrl": "http://localhost:1420",
     "beforeBuildCommand": "cargo build --release -p sysvane-core --manifest-path ../Cargo.toml && npm run build",
     "frontendDist": "../dist"

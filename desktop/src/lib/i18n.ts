@@ -22,6 +22,8 @@ const VI = {
   "sysvane-core.exe could not be started. Reinstall SysVane, or check that the file is next to sysvane-ui.exe.": "Không khởi động được sysvane-core.exe. Hãy cài lại SysVane hoặc kiểm tra file này nằm cạnh sysvane-ui.exe.",
   "Not now": "Để sau",
   "Restarting…": "Đang khởi động lại…",
+  "Try again": "Thử lại",
+  "Still unavailable.": "Vẫn chưa đọc được.",
   "Restart as administrator": "Khởi động lại với quyền quản trị",
   Startup: "Khởi động",
   "Start with Windows": "Khởi động cùng Windows",

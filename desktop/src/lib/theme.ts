@@ -1,3 +1,5 @@
+import { isTauri } from "@tauri-apps/api/core";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 import { useEffect, useState } from "react";
 
 export type Theme = "auto" | "light" | "dark";
@@ -15,6 +17,8 @@ export function useTheme(): [Theme, (t: Theme) => void] {
     if (theme === "auto") root.removeAttribute("data-theme");
     else root.setAttribute("data-theme", theme);
     localStorage.setItem(KEY, theme);
+    // The title bar and border are native: they follow the window theme, not the page. null = follow Windows.
+    if (isTauri()) getCurrentWindow().setTheme(theme === "auto" ? null : theme).catch(() => {});
   }, [theme]);
   return [theme, setTheme];
 }
