@@ -41,11 +41,6 @@ export function Flow({ dir, children }: { dir: "down" | "up"; children: React.Re
   );
 }
 
-/** Shown where a CPU temperature would be while the sensor helper is not set up. */
-export function TempHint() {
-  return <p className="muted">{t("CPU temperature needs administrator rights. The installed SysVane starts with them.")}</p>;
-}
-
 
 export function Section({ title, right, children }: { title: string; right?: React.ReactNode; children: React.ReactNode }) {
   return (

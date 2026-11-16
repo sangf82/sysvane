@@ -4,7 +4,7 @@ import { RES, cpuTemp, cpuTemps, diskName, memPercent, netsByTraffic } from "../
 import { type History, K } from "../lib/series";
 import { bytes, dur, ghz, pct, rate, temp, watts } from "../lib/format";
 import { Chart, Graph, PercentChart, TempChart } from "../components/charts";
-import { Flow, Stats, TempHint } from "../components/layout";
+import { Flow, Stats } from "../components/layout";
 import { MemSplit } from "../components/meters";
 import type { Disk, Gpu, Net, Snapshot } from "../wire";
 
@@ -87,7 +87,6 @@ function CpuDetail({ s, h }: { s: Snapshot; h: History }) {
           ...temps.filter((x) => x !== tctl).map((x) => ({ label: x.label, value: temp(x.celsius) })),
         ]}
       />
-      {!tctl && <TempHint />}
     </>
   );
 }

@@ -4,6 +4,18 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>SysVane</title>
+    <!-- Paint the canvas before the bundle loads and apply a saved theme before first paint (same keys as lib/theme.ts). -->
+    <style>
+      :root { color-scheme: light dark; background: light-dark(#ffffff, #1c1c1c); }
+      :root[data-theme="light"] { color-scheme: light; }
+      :root[data-theme="dark"] { color-scheme: dark; }
+    </style>
+    <script>
+      try {
+        var t = localStorage.getItem("sysvane-theme");
+        if (t === "light" || t === "dark") document.documentElement.setAttribute("data-theme", t);
+      } catch (e) {}
+    </script>
   </head>
 
   <body>

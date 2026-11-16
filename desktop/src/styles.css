@@ -78,6 +78,22 @@ p { margin: 0; }
 .stale { opacity: 0.6; }
 .empty { max-width: 56ch; margin: 12vh auto 0; padding: 0 var(--xl); display: flex; flex-direction: column; gap: var(--md); align-items: flex-start; color: var(--mute); }
 .empty h1 { color: var(--ink); }
+/* Startup: the waiting state fades in (the disconnected one after a beat, so a fast connect never flashes it), the mark breathes, content fades in on the first snapshot. */
+@keyframes fade-in { from { opacity: 0; } }
+@keyframes breathe { 50% { opacity: 0.35; } }
+.empty.waiting { align-items: center; margin-top: 28vh; animation: fade-in 300ms var(--ease) 150ms backwards; }
+.empty.late { animation: fade-in 300ms var(--ease) 2000ms backwards; }
+.mark { color: var(--primary); animation: breathe 2.4s ease-in-out infinite; }
+.reveal { animation: fade-in 240ms var(--ease) 200ms backwards; }
+@keyframes fade-out { to { opacity: 0; visibility: hidden; } }
+@keyframes slide-in { from { opacity: 0; translate: -12px 0; } }
+.boot { height: 100%; display: grid; place-items: center; position: relative; }
+.boot .empty { margin: 0; }
+.empty.gone { position: absolute; animation: fade-in 300ms var(--ease) 150ms backwards, fade-out 200ms var(--ease) 2000ms forwards; }
+.sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+.sidebar { animation: slide-in 220ms var(--ease) backwards; }
+.corner { animation: fade-in 200ms var(--ease) 440ms backwards; }
+@media (prefers-reduced-motion: reduce) { .mark { animation: none; } .empty.waiting, .empty.late, .reveal, .sidebar, .corner { animation-duration: 1ms; animation-delay: 0s; } .sidebar { animation-name: fade-in; } }
 
 /* Pages */
 .page { padding: var(--xl); display: flex; flex-direction: column; gap: var(--xl); }
@@ -253,8 +269,19 @@ td.zero { color: var(--mute); }
 .btn[aria-pressed="true"] { background: var(--sel); border-color: var(--primary-deep); }
 
 .corner { position: absolute; top: var(--sm); right: var(--lg); z-index: 3; display: flex; gap: var(--sm); align-items: center; }
-.update-chip { background: var(--primary); color: var(--on-primary); border: 0; border-radius: var(--r-sm); padding: var(--xs) var(--md); font-size: 12px; font-weight: 500; cursor: pointer; }
+.update-wrap { position: relative; display: inline-flex; }
+.update-chip { display: inline-flex; align-items: center; gap: var(--xs); background: var(--primary); color: var(--on-primary); border: 0; border-radius: 999px; padding: var(--xs) var(--md); font-size: 12px; font-weight: 500; cursor: pointer; }
 .update-chip:hover { background: var(--primary-deep); }
+.update-x { position: absolute; top: -6px; right: -6px; display: grid; place-items: center; width: 16px; height: 16px; padding: 0; background: var(--surface); color: var(--mute); border: 1px solid var(--hairline-strong); border-radius: 50%; cursor: pointer; opacity: 0; transition: opacity 120ms var(--ease); }
+.update-wrap:hover .update-x, .update-x:focus-visible { opacity: 1; }
+.update-x:hover { color: var(--ink); }
+.up-pos { z-index: 31; }
+.up-popup { width: min(360px, calc(100vw - 2 * var(--lg))); padding: var(--lg); background: var(--surface); color: var(--ink); border: 1px solid var(--hairline-strong); border-radius: var(--r-md); box-shadow: 0 8px 24px rgb(0 0 0 / 0.35); outline: 0; }
+.up-popup .notes { max-height: 40vh; overflow: auto; margin-bottom: var(--lg); color: var(--mute); overflow-wrap: anywhere; }
+.up-popup .notes h3 { margin: var(--md) 0 var(--xs); font-size: 12px; font-weight: 500; color: var(--ink); }
+.up-popup .notes h3:first-child { margin-top: 0; }
+.up-popup .notes ul { margin: 0; padding-left: var(--lg); }
+.up-popup .notes p { margin: 0 0 var(--xs); }
 .alert-chip { background: var(--surface); color: var(--ink); border: 1px solid var(--hot); border-radius: var(--r-sm); padding: var(--xs) var(--md); font-size: 12px; font-weight: 500; }
 .nav.settings { margin-top: auto; }
 .dd-trigger { display: inline-flex; align-items: center; justify-content: space-between; gap: var(--sm); min-width: 140px; background: var(--surface); color: var(--ink); border: 1px solid var(--hairline-strong); border-radius: var(--r-sm); padding: var(--xs) var(--sm); font: inherit; font-size: 12px; cursor: pointer; }

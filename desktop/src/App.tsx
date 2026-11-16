@@ -1,19 +1,20 @@
 import { AnimateIcon, IconPathStyle } from "@animate-ui/react/icons";
 import { spring, transition } from "@animate-ui/react/utils/motion";
 import { AnimatePresence, motion } from "motion/react";
-import { useEffect, useState, useSyncExternalStore } from "react";
+import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { Flyout } from "./components/Flyout";
 import { Alert } from "./components/Alert";
 import { type CoreStart, coreStartStatus, isFlyout, restartCoreElevated, startCore } from "./lib/host";
 import { type Msg, resolved, t, useLang } from "./lib/i18n";
-import { RES } from "./lib/metrics";
+import { RES, cpuTemp } from "./lib/metrics";
 import { Overview } from "./pages/Overview";
 import { Performance } from "./pages/Performance";
 import { Displays } from "./pages/Displays";
 import { Processes } from "./pages/Processes";
 import { Settings } from "./pages/Settings";
 import { getState, subscribe } from "./lib/store";
-import { install, useUpdate } from "./lib/update";
+import { useUpdate } from "./lib/update";
+import { UpdateNotice } from "./components/UpdateNotice";
 import { useTheme } from "./lib/theme";
 import { PROTOCOL } from "./wire";
 import { Icon, type IconName } from "./components/layout";
@@ -28,13 +29,31 @@ const NAV: { page: Page; label: Msg; icon: IconName }[] = [
   { page: "displays", label: "Displays", icon: "displays" },
 ];
 
-function Waiting({ connected, onStart }: { connected: boolean; onStart: (r: CoreStart) => void }) {
+/** Brand symbol (branding/logo/kit/sysvane-symbol.svg); the CSS breathes its opacity. */
+const Mark = () => (
+  <svg className="mark" viewBox="0 0 256 256" width="40" height="40" fill="currentColor" fillRule="evenodd" aria-hidden>
+    <path d="M123,237.11 L31.01,184 L31.01,77.77 L123,130.89Z M224.99,77.77 L224.99,184 L133,237.11 L133,130.89Z" />
+    <path d="M128,16 L219.99,69.11 L128,122.23 L36.01,69.11Z" />
+  </svg>
+);
+
+function Waiting({ connected, failed, onStart }: { connected: boolean; failed: boolean; onStart: (r: CoreStart) => void }) {
   const [tried, setTried] = useState(false);
-  if (connected) return <p className="empty">{t("Reading the first sensor values…")}</p>;
+  if (connected)
+    return (
+      <div className="empty waiting" role="status">
+        <Mark />
+        <p className="sr">{t("Reading the first sensor values…")}</p>
+      </div>
+    );
   return (
-    <div className="empty">
+    <>
+    <div className="empty waiting gone" aria-hidden>
+      <Mark />
+    </div>
+    <div className="empty late">
       <h1>{t("sysvane-core is not running")}</h1>
-      <p>{t("SysVane reads sensors in a separate background program so this window stays light. It normally starts by itself and shows in the tray.")}</p>
+      <p>{failed ? t("sysvane-core.exe could not be started. Reinstall SysVane, or check that the file is next to sysvane-ui.exe.") : t("SysVane reads sensors in a separate background program so this window stays light. It normally starts by itself and shows in the tray.")}</p>
       <button
         className="primary"
         onClick={() => {
@@ -46,6 +65,7 @@ function Waiting({ connected, onStart }: { connected: boolean; onStart: (r: Core
       </button>
       {tried && <p className="muted">{t("Started. This window fills in within a few seconds. If nothing changes, sysvane-core.exe is missing from the folder next to sysvane-ui.exe.")}</p>}
     </div>
+    </>
   );
 }
 
@@ -57,8 +77,6 @@ export default function App() {
   const [page, setPage] = useState<Page>("overview");
   const [resource, setResource] = useState(RES.cpu);
   const [update, recheck] = useUpdate();
-  const [installing, setInstalling] = useState(false);
-  const [notesOpen, setNotesOpen] = useState(false);
   const [coreProblem, setCoreProblem] = useState<CoreStart>("ok");
   const [problemSeen, setProblemSeen] = useState(false);
   const [elevating, setElevating] = useState(false);
@@ -78,6 +96,20 @@ export default function App() {
     const id = setInterval(ask, 1000);
     return () => clearInterval(id);
   }, [st.connected]);
+  // Notices wait until sidebar, content and corner chips have faded in (~700 ms after the first snapshot).
+  const [revealed, setRevealed] = useState(false);
+  const [noTemp, setNoTemp] = useState(false);
+  const hasSnap = !!st.snap;
+  const latest = useRef(st.snap);
+  latest.current = st.snap;
+  useEffect(() => {
+    setNoTemp(false); // a restarted core reconnects: judge it again
+    if (!hasSnap) return;
+    const show = setTimeout(() => setRevealed(true), 900);
+    // The temperature worker needs a few ticks to report, so judge the latest snapshot after 5 s, not the first.
+    const judge = setTimeout(() => setNoTemp(!!latest.current && !cpuTemp(latest.current)), 5000);
+    return () => (clearTimeout(show), clearTimeout(judge));
+  }, [hasSnap]);
   useEffect(() => {
     document.documentElement.lang = resolved();
   }, [lang]);
@@ -88,12 +120,31 @@ export default function App() {
         <p>{t("The window and the background program are different versions, so the window cannot talk to it safely. Update SysVane, then open it again.")}</p>
       </main>
     );
-  if (flyout) return <main className="flyout-main">{st.snap ? <Flyout s={st.snap} h={st.hist} /> : <Waiting connected={st.connected} onStart={restarted} />}</main>;
+  if (flyout) return <main className="flyout-main">{st.snap ? <Flyout s={st.snap} h={st.hist} /> : <Waiting connected={st.connected} failed={coreProblem === "failed"} onStart={restarted} />}</main>;
   const s = st.snap;
   const open = (id: string) => {
     setResource(id);
     setPage("performance");
   };
+  // Only after the shell has revealed (see `revealed`); "failed" is shown by the disconnected state instead.
+  const alertEl = (
+    <Alert
+      open={revealed && ((noTemp && !!st.snap && !cpuTemp(st.snap)) || coreProblem === "unelevated") && !problemSeen}
+      onClose={() => setProblemSeen(true)}
+      title={t("CPU temperature unavailable")}
+      closeLabel={t("Not now")}
+      confirm={{ label: elevating ? t("Restarting…") : t("Restart as administrator"), busy: elevating, onClick: () => { setElevating(true); restartCoreElevated().then(setCoreProblem).finally(() => setElevating(false)); } }}
+    >
+      <p>{t("Needs administrator rights.")}</p>
+    </Alert>
+  );
+  // Phases: no snapshot -> only the mark (or the calm disconnected message); first snapshot -> sidebar, content, then corner chips (CSS stagger).
+  if (!s)
+    return (
+      <main className="boot">
+        <Waiting connected={st.connected} failed={coreProblem === "failed"} onStart={restarted} />
+      </main>
+    );
   return (
     <div className="shell">
       <IconPathStyle />
@@ -120,36 +171,12 @@ export default function App() {
       <main className="content">
         <div className="corner">
           {!st.connected && <span className="alert-chip" role="alert">{t("Core disconnected")}</span>}
-          {update && (
-            <button className="update-chip" onClick={() => setNotesOpen(true)}>
-              {t("Update {v}", { v: update.version })}
-            </button>
-          )}
+          {update && <UpdateNotice update={update} />}
         </div>
-        {update && (
-          <Alert
-            open={notesOpen}
-            onClose={() => setNotesOpen(false)}
-            title={t("SysVane {v} is available.", { v: update.version })}
-            confirm={{ label: installing ? t("Installing…") : t("Install and restart"), busy: installing, onClick: () => { setInstalling(true); install(update).catch(() => setInstalling(false)); } }}
-          >
-            <p className="notes">{(update.body ?? "").split("**").join("") || t("No changelog.")}</p>
-          </Alert>
-        )}
-        <Alert
-          open={coreProblem !== "ok" && !problemSeen}
-          onClose={() => setProblemSeen(true)}
-          title={coreProblem === "failed" ? t("The background program did not start") : t("Administrator rights are missing")}
-          closeLabel={coreProblem === "unelevated" ? t("Not now") : undefined}
-          confirm={coreProblem === "unelevated" ? { label: elevating ? t("Restarting…") : t("Restart as administrator"), busy: elevating, onClick: () => { setElevating(true); restartCoreElevated().then(setCoreProblem).finally(() => setElevating(false)); } } : undefined}
-        >
-          <p>{coreProblem === "failed" ? t("sysvane-core.exe could not be started. Reinstall SysVane, or check that the file is next to sysvane-ui.exe.") : t("The background program started without administrator rights, so CPU temperature and other hardware readings stay off. SysVane can restart it with the rights it needs; Windows will ask you to allow it.")}</p>
-        </Alert>
-        {!s ? (
-          <Waiting connected={st.connected} onStart={restarted} />
-        ) : (
+        {alertEl}
+        {
           <>
-            <div className={st.connected ? "" : "stale"}>
+            <div className={st.connected ? "reveal" : "reveal stale"}>
               <AnimatePresence mode="wait" initial={false}>
                 <motion.div key={page} initial={{ opacity: 0 }} animate={{ opacity: 1, transition: transition.panelIn }} exit={{ opacity: 0, transition: transition.panelOut }}>
                   {page === "overview" ? <Overview s={s} h={st.hist} open={open} /> : page === "performance" ? <Performance s={s} h={st.hist} sel={resource} setSel={setResource} /> : page === "processes" ? <Processes list={s.processes} /> : page === "displays" ? <Displays devices={s.devices} /> : <Settings update={update} recheck={recheck} devices={s.devices} />}
@@ -157,7 +184,7 @@ export default function App() {
               </AnimatePresence>
             </div>
           </>
-        )}
+        }
       </main>
     </div>
   );

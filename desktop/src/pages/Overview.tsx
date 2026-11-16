@@ -4,7 +4,7 @@ import { RES, cpuTemp, diskName, memPercent, netTotals, netsByTraffic, percentOf
 import { type History, K } from "../lib/series";
 import { bytes, dur, ghz, pct, rate, temp, watts } from "../lib/format";
 import { Chart, Graph } from "../components/charts";
-import { Flow, Icon, Stats, TempHint } from "../components/layout";
+import { Flow, Icon, Stats } from "../components/layout";
 import { ProcIcon } from "../components/ProcIcon";
 import { Bar, MemSplit, Meter, heat, heatTemp } from "../components/meters";
 import type { Snapshot } from "../wire";
@@ -71,7 +71,6 @@ function Cpu({ s, h, open }: { s: Snapshot; h: History; open: Open }) {
         <Graph data={h[K.cpu] ?? []} max={100} />
       </Chart>
       <Cores cores={s.cpu.cores} />
-      {!tctl && <TempHint />}
     </Panel>
   );
 }
