@@ -56,7 +56,7 @@ jobs:
           $sig = Get-Content "$($setup.FullName).sig" -Raw
           $v = $env:GITHUB_REF_NAME.TrimStart('v')
           $url = "https://github.com/$env:GITHUB_REPOSITORY/releases/download/$env:GITHUB_REF_NAME/$($setup.Name)"
-          $notes = gh release view $env:GITHUB_REF_NAME --json body --jq .body
+          $notes = (gh release view $env:GITHUB_REF_NAME --json body --jq .body) -join "`n"
           $json = @{ version = $v; notes = $notes; pub_date = (Get-Date).ToUniversalTime().ToString('o'); platforms = @{ 'windows-x86_64' = @{ signature = $sig.Trim(); url = $url } } } | ConvertTo-Json -Depth 5
           Set-Content latest.json $json -Encoding utf8
           gh release view updates *> $null
