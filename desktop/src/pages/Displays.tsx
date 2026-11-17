@@ -2,9 +2,10 @@ import { useEffect, useState } from "react";
 import { Alert } from "../components/Alert";
 import { Dropdown } from "../components/Dropdown";
 import { Glyph } from "../components/glyphs";
-import { LcdCard, LcdSettings } from "../components/Lcd";
+import { LcdSettings, lcdState } from "../components/Lcd";
 import { Slider } from "../components/Slider";
-import { sendCommand } from "../lib/host";
+import { Splitter, usePersisted } from "../components/Splitter";
+import { identifyMonitor, sendCommand } from "../lib/host";
 import { type Msg, t } from "../lib/i18n";
 import { type ControlId, type ControlValue, type Device, TICK_S } from "../wire";
 
@@ -93,27 +94,101 @@ function seen(d: Device) {
   return rgb(m && g ? (m.map((v, i) => v * g[i]) as [number, number, number]) : (m ?? g));
 }
 
-function Card({ d, on, pick }: { d: Device; on: boolean; pick: () => void }) {
+const isLcd = (d: Device) => d.id === "lcd";
+
+/** What a card and a list row show for one device. The LCD's name stays a fixed label: the wire only carries the handshake (PM/SUB), kept as a tooltip. */
+function info(d: Device) {
+  if (isLcd(d)) {
+    const { failed, on } = lcdState(d);
+    return { short: t("Cooler LCD"), sub: `${t("Levita Vision")} · 1600 × 720`, ok: on, status: failed ? t("Not working") : on ? t("On") : t("Off"), hint: d.name };
+  }
   const [model, display] = d.name.includes(" · ") ? d.name.split(" · ") : [d.name, ""];
   const b = num(d, "brightness");
   const c = num(d, "contrast");
   const mode = text(d, "display_mode");
   const m = mode && parseMode(mode);
   const ok = !d.error && d.controls.length > 0;
+  return {
+    short: display || model,
+    sub: [display && model, m && `${sizeLabel(m.size)} · ${m.hz} Hz`].filter(Boolean).join(" · "),
+    ok,
+    status: d.error ? t("Not answering") : !ok ? t("Reading the monitor…") : [b != null && `${t("Brightness")} ${b}`, c != null && `${t("Contrast")} ${c}`].filter(Boolean).join(" · "),
+    hint: undefined,
+  };
+}
+
+/** Arrow keys move between the radios of a group; `follow` also picks the one reached (the device list), the landing only moves focus. */
+const arrows = (follow: boolean) => (e: React.KeyboardEvent<HTMLElement>) => {
+  const k = ({ ArrowDown: 1, ArrowRight: 1, ArrowUp: -1, ArrowLeft: -1 } as Record<string, number>)[e.key];
+  if (!k) return;
+  const radios = [...e.currentTarget.querySelectorAll<HTMLElement>('[role="radio"]')];
+  const next = radios[(radios.indexOf(document.activeElement as HTMLElement) + k + radios.length) % radios.length];
+  e.preventDefault();
+  next?.focus();
+  if (follow) next?.click();
+};
+
+function Card({ d, on, pick }: { d: Device; on: boolean; pick: () => void }) {
+  const i = info(d);
+  const lcd = isLcd(d);
+  const number = Number(/Display (\d+)/.exec(d.name)?.[1]) || undefined;
   return (
-    <button className={`mcard${on ? " on" : ""}`} aria-pressed={on} onClick={pick}>
-      <span className="mscreen" aria-hidden>
-        <span style={{ background: seen(d) }} />
-      </span>
-      <span className="mtext">
-        <b>{display || model}</b>
-        <span className="muted">{[display && model, m && `${sizeLabel(m.size)} · ${m.hz} Hz`].filter(Boolean).join(" · ")}</span>
-        <span className="status muted">
-          <i className={`dot${ok ? " on" : ""}`} />
-          {d.error ? t("Not answering") : !ok ? t("Reading the monitor…") : [b != null && `${t("Brightness")} ${b}`, c != null && `${t("Contrast")} ${c}`].filter(Boolean).join(" · ")}
+    <div className="dcard">
+      <button className={`mcard${on ? " on" : ""}`} role="radio" aria-checked={on} title={i.hint} onClick={pick}>
+        {lcd ? (
+          <span className="mglyph" aria-hidden>
+            <Glyph name="cooler" size={24} />
+          </span>
+        ) : (
+          <span className="mscreen" aria-hidden>
+            <span style={{ background: seen(d) }} />
+          </span>
+        )}
+        <span className="mtext">
+          <span className="mtitle">
+            <b>{i.short}</b>
+            {lcd && <span className="tag">USB</span>}
+          </span>
+          <span className="muted">{i.sub}</span>
+          <span className="status muted">
+            <i className={`dot${i.ok ? " on" : ""}`} />
+            {i.status}
+          </span>
         </span>
-      </span>
-    </button>
+      </button>
+      {!lcd && (
+        // Shows the Windows display number big on that monitor for 2 s (a shell window, not a monitor command).
+        <button className="btn mid" aria-label={t("Identify {name}", { name: i.short })} title={t("Identify")} disabled={!number} onClick={() => identifyMonitor(number!).catch(() => {})}>
+          <Glyph name="scan" />
+        </button>
+      )}
+    </div>
+  );
+}
+
+/** The second-level list: All devices on top, then one row per device. Its width is dragged by the splitter. */
+function DeviceList({ all, current, pick, width, setWidth }: { all: Device[]; current: Device; pick: (k: string | null) => void; width: number; setWidth: (w: number) => void }) {
+  return (
+    <nav className="dlist" aria-label={t("Devices")}>
+      <Splitter value={width} min={140} max={320} onChange={setWidth} label={t("Device list width")} />
+      <button className="ditem" title={t("All devices")} onClick={() => pick(null)}>
+        <Glyph name="grid" />
+        <span className="dname">{t("All devices")}</span>
+      </button>
+      <div role="radiogroup" aria-label={t("Devices")} onKeyDown={arrows(true)}>
+        {all.map((d) => {
+          const i = info(d);
+          const on = d === current;
+          return (
+            <button key={key(d)} className="ditem" role="radio" aria-checked={on} tabIndex={on ? 0 : -1} title={`${i.short}: ${i.status}`} onClick={() => pick(key(d))}>
+              <Glyph name={isLcd(d) ? "cooler" : "monitor"} />
+              <span className="dname">{i.short}</span>
+              <i className={`dot${i.ok ? " on" : ""}`} />
+            </button>
+          );
+        })}
+      </div>
+    </nav>
   );
 }
 
@@ -196,13 +271,6 @@ function Settings({ d }: { d: Device }) {
             <Glyph name="monitor" size={16} />
             <h2>{t("Display")}</h2>
             <span className="muted">{t("Set by Windows")}</span>
-            {/* Dims this monitor three times, to tell two of one model apart. */}
-            {gpuColour && (
-              <button className="btn" onClick={() => send("identify", true)} disabled={d.busy}>
-                <Glyph name="scan" />
-                {t("Identify")}
-              </button>
-            )}
           </div>
           <div className="mslider">
             <span>{t("Resolution")}</span>
@@ -288,17 +356,30 @@ function Settings({ d }: { d: Device }) {
 export function Displays({ devices }: { devices: Device[] }) {
   const monitors = devices.filter(isMonitor);
   const [sel, setSel] = useState<string | null>(null);
+  const [listW, setListW] = usePersisted("sysvane.devices.width", 200);
   const [scanning, setScanning] = useState(false);
-  // The cooler's LCD is one more display, listed after the monitors.
-  const lcd = devices.find((d) => d.id === "lcd");
+  // The cooler's LCD is one more device, listed after the monitors.
+  const lcd = devices.find(isLcd);
   const all = lcd ? [...monitors, lcd] : monitors;
-  const current = all.find((d) => key(d) === sel) ?? all[0];
+  // One device skips the landing; with more, nothing is open until a card is picked.
+  const current = all.find((d) => key(d) === sel) ?? (all.length === 1 ? all[0] : undefined);
+  const group = (title: string, list: Device[]) =>
+    list.length > 0 && (
+      <section className="dgroup">
+        <h2 className="dhead">{title}</h2>
+        <div className="mcards">
+          {list.map((d) => (
+            <Card key={key(d)} d={d} on={false} pick={() => setSel(key(d))} />
+          ))}
+        </div>
+      </section>
+    );
   const scan = () => {
     setScanning(true);
     sendCommand("core", "scan", true).finally(() => window.setTimeout(() => setScanning(false), 2000));
   };
   return (
-    <div className="page">
+    <div className="page" style={current && all.length > 1 ? { maxWidth: `calc(var(--page-max) + ${listW}px + var(--lg))` } : undefined}>
       <div className="row">
         <div className="phead">
           <h1>{t("Displays")}</h1>
@@ -309,13 +390,18 @@ export function Displays({ devices }: { devices: Device[] }) {
         </button>
       </div>
       {current ? (
-        <>
-          <div className="mcards" role="group" aria-label={t("Displays")}>
-            {all.map((d) => (d === lcd ? <LcdCard key={key(d)} d={d} sel={d === current} pick={() => setSel(key(d))} /> : <Card key={key(d)} d={d} on={d === current} pick={() => setSel(key(d))} />))}
+        <div className="devs" style={all.length > 1 ? { gridTemplateColumns: `${listW}px minmax(0, 1fr)` } : undefined}>
+          {all.length > 1 && <DeviceList all={all} current={current} pick={setSel} width={listW} setWidth={setListW} />}
+          <div className="dmain">
+            {monitors.length === 0 && <p className="muted">{t("No monitor answers over DDC/CI. Turn on DDC/CI in the monitor's own menu, then press Scan.")}</p>}
+            {current === lcd ? <LcdSettings key={key(current)} d={current} /> : <Settings key={key(current)} d={current} />}
           </div>
-          {monitors.length === 0 && <p className="muted">{t("No monitor answers over DDC/CI. Turn on DDC/CI in the monitor's own menu, then press Scan.")}</p>}
-          {current === lcd ? <LcdSettings key={key(current)} d={current} /> : <Settings key={key(current)} d={current} />}
-        </>
+        </div>
+      ) : all.length > 1 ? (
+        <div role="radiogroup" aria-label={t("Displays")} className="landing" onKeyDown={arrows(false)}>
+          {group(t("Monitors"), monitors)}
+          {group(t("Cooler (USB)"), lcd ? [lcd] : [])}
+        </div>
       ) : (
         <p className="muted">{t("No monitor answers over DDC/CI. Turn on DDC/CI in the monitor's own menu, then press Scan.")}</p>
       )}

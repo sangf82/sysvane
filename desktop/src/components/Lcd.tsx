@@ -22,24 +22,10 @@ const ctl = (d: Device, id: ControlId) => d.controls.find((c) => c.id === id)?.v
 const on = (d: Device) => ctl(d, "enable") === true;
 
 /** The core reports a refused handshake or a stopped renderer as a failed device; that is shown as it is, never as work in progress. */
-export function LcdCard({ d, sel, pick }: { d: Device; sel: boolean; pick: () => void }) {
+export const lcdState = (d: Device) => {
   const failed = d.status === "failed" || !!d.error;
-  return (
-    <button className={`mcard${sel ? " on" : ""}`} aria-pressed={sel} onClick={pick}>
-      <span className="mscreen" aria-hidden>
-        <span />
-      </span>
-      <span className="mtext">
-        <b>{t("Cooler LCD")}</b>
-        <span className="muted">{d.name}</span>
-        <span className="status muted">
-          <i className={`dot${on(d) && !failed ? " on" : ""}`} />
-          {failed ? t("Not working") : on(d) ? t("On") : t("Off")}
-        </span>
-      </span>
-    </button>
-  );
-}
+  return { failed, on: on(d) && !failed };
+};
 
 function useVisible() {
   const [v, setV] = useState(document.visibilityState === "visible");

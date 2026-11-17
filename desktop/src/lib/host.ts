@@ -10,6 +10,8 @@ const call = <T>(command: string, fallback: T): Promise<T> => (isTauri() ? invok
 
 export const isFlyout = () => call("is_flyout", false);
 export const openDashboard = () => call("open_dashboard", undefined);
+/** Shows `number` big on Windows display `number` for about 2 s (a shell window; no hardware, no core command). */
+export const identifyMonitor = (number: number) => (isTauri() ? invoke<void>("identify_monitor", { number }) : Promise.resolve());
 export type CoreStart = "ok" | "unelevated" | "failed";
 export const coreStartStatus = () => call<CoreStart>("core_start_status", "ok");
 export const restartCoreElevated = () => call<CoreStart>("restart_core_elevated", "ok");

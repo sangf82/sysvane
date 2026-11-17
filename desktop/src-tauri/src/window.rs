@@ -2,15 +2,67 @@ use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
-use tauri::{AppHandle, LogicalSize, PhysicalPosition, State, WebviewWindow, WindowEvent};
+use tauri::{
+    AppHandle, LogicalSize, Manager, PhysicalPosition, PhysicalSize, State, WebviewUrl,
+    WebviewWindow, WebviewWindowBuilder, WindowEvent,
+};
 
 const FLYOUT: (f64, f64) = (320.0, 480.0);
+const IDENTIFY: f64 = 200.0;
 
 pub struct Flyout(pub bool);
 
 #[tauri::command]
 pub fn is_flyout(mode: State<Flyout>) -> bool {
     mode.0
+}
+
+/// Shows the number of Windows display `number` ("Display 2" is `\\.\DISPLAY2`) on that monitor for 2 s, like
+/// Windows Settings does. A small borderless window that ignores the mouse; the UI never touches the monitor itself.
+#[tauri::command]
+pub async fn identify_monitor(app: AppHandle, number: u32) -> Result<(), String> {
+    let label = format!("identify-{number}");
+    if app.get_webview_window(&label).is_some() {
+        return Ok(());
+    }
+    let suffix = format!("DISPLAY{number}");
+    let monitor = app
+        .available_monitors()
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .find(|m| {
+            m.name()
+                .is_some_and(|n| n.to_uppercase().ends_with(&suffix))
+        })
+        .ok_or("no monitor with that number")?;
+    let side = (IDENTIFY * monitor.scale_factor()) as i32;
+    let (at, area) = (monitor.position(), monitor.size());
+    let win = WebviewWindowBuilder::new(
+        &app,
+        label,
+        WebviewUrl::App(format!("index.html?identify={number}").into()),
+    )
+    .visible(false)
+    .decorations(false)
+    .shadow(false)
+    .resizable(false)
+    .always_on_top(true)
+    .skip_taskbar(true)
+    .focused(false)
+    .build()
+    .map_err(|e| e.to_string())?;
+    let _ = win.set_size(PhysicalSize::new(side, side));
+    let _ = win.set_position(PhysicalPosition::new(
+        at.x + (area.width as i32 - side) / 2,
+        at.y + (area.height as i32 - side) / 2,
+    ));
+    let _ = win.set_ignore_cursor_events(true);
+    let _ = win.show();
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_secs(2));
+        let _ = win.close();
+    });
+    Ok(())
 }
 
 /// Opens the full dashboard as a new process, then closes the flyout.
