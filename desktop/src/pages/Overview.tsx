@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { t } from "../lib/i18n";
 import { RES, cpuTemp, diskName, memPercent, netTotals, netsByTraffic, percentOf } from "../lib/metrics";
 import { type History, K } from "../lib/series";
@@ -39,17 +39,32 @@ function Cores({ cores }: { cores: number[] }) {
   if (cores.length === 0) return null;
   const top = cores.reduce((b, v, i) => (v > cores[b] ? i : b), 0);
   const busiest = t("Busiest core {n}, {v}", { n: top, v: pct(cores[top]) });
+  const ref = useRef<HTMLDivElement>(null);
+  const [bw, setBw] = useState(99);
+  // Bar width decides what fits: percent inside the bar, then every id, every 2nd, every 4th.
+  useEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    const ro = new ResizeObserver(() => setBw((el.clientWidth - 4 * (cores.length - 1)) / cores.length));
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [cores.length]);
+  const step = bw >= 16 ? 1 : bw >= 9 ? 2 : 4;
   return (
-    <figure className="chart">
+    <figure className="chart fill">
       <figcaption>
         <span>{t("Cores")}</span>
         <span className="num">{busiest}</span>
       </figcaption>
-      <div className="cores" role="img" aria-label={`${t("Cores")}: ${busiest}`}>
+      <div className="cores" ref={ref} role="img" aria-label={`${t("Cores")}: ${busiest}`}>
         {cores.map((v, i) => (
-          <span key={i} title={`${t("Core {n}", { n: i })}: ${pct(v)}`}>
-            <i style={{ height: `${Math.min(100, v)}%`, background: heat(v) }} />
-          </span>
+          <div key={i} className="core" title={`${t("Core {n}", { n: i })}: ${pct(v)}`}>
+            <span>
+              <i style={{ height: `${Math.min(100, v)}%`, background: heat(v) }} />
+              {bw >= 22 && <b className="num">{Math.round(v)}</b>}
+            </span>
+            <small className="num">{i % step === 0 ? i : ""}</small>
+          </div>
         ))}
       </div>
     </figure>
@@ -67,7 +82,7 @@ function Cpu({ s, h, open }: { s: Snapshot; h: History; open: Open }) {
           { label: t("Temperature"), value: tctl ? temp(tctl.celsius) : t("n/a"), big: true },
         ]}
       />
-      <Chart title={t("Usage")} scale="100%" tall>
+      <Chart title={t("Usage")} scale="100%">
         <Graph data={h[K.cpu] ?? []} max={100} />
       </Chart>
       <Cores cores={s.cpu.cores} />
@@ -104,7 +119,7 @@ function Gpu({ s, h, open }: { s: Snapshot; h: History; open: Open }) {
   );
 }
 
-function Memory({ s, open }: { s: Snapshot; open: Open }) {
+function Memory({ s, h, open }: { s: Snapshot; h: History; open: Open }) {
   const m = s.mem;
   return (
     <Panel title={t("Memory")} sub={bytes(m.total)} open={() => open(RES.mem)}>
@@ -115,6 +130,9 @@ function Memory({ s, open }: { s: Snapshot; open: Open }) {
         ]}
       />
       <MemSplit m={m} />
+      <Chart title={t("Memory in use")} scale="100%" grow>
+        <Graph data={h[K.mem] ?? []} max={100} />
+      </Chart>
       <Meter label={t("Committed")} value={percentOf(m.commit_used, m.commit_limit)} right={of(bytes(m.commit_used), bytes(m.commit_limit))} />
       {m.swap_total > 0 && <Meter label={t("Swap")} value={percentOf(m.swap_used, m.swap_total)} right={of(bytes(m.swap_used), bytes(m.swap_total))} />}
     </Panel>
@@ -125,7 +143,7 @@ function Memory({ s, open }: { s: Snapshot; open: Open }) {
 function Disks({ s, h, open }: { s: Snapshot; h: History; open: Open }) {
   return (
     <Panel title={t("Disks")}>
-      <div className="dlist">
+      <div className="odisks">
         {s.disks.map((d) => {
           const r = h[K.disk(d.mount, "r")] ?? [];
           const w = h[K.disk(d.mount, "w")] ?? [];
@@ -138,19 +156,36 @@ function Disks({ s, h, open }: { s: Snapshot; h: History; open: Open }) {
                 <button className="link" onClick={() => open(RES.disk(d))}>
                   {name}
                 </button>
-                <span className="muted num">{of(bytes(d.used), bytes(d.total))}</span>
+                <span className="muted num">
+                  {d.active_pct != null && `${t("Active time")} ${pct(d.active_pct)} · `}
+                  {of(bytes(d.used), bytes(d.total))}
+                </span>
               </div>
               <Bar value={used} color={heat(used)} label={`${name} ${t("Used")}`} />
-              <div className="dspark">
-                <div className="split">
-                  <Graph data={r} max={top} />
-                  <Graph data={w} max={top} flip muted />
+              <div className="dio">
+                <div className="dspark">
+                  <div className="split">
+                    <Graph data={r} max={top} />
+                    <Graph data={w} max={top} flip muted />
+                  </div>
                 </div>
+                <dl className="dvals">
+                  <div>
+                    <dt>
+                      <i className="key r" />
+                      {t("Read")}
+                    </dt>
+                    <dd className="num">{rate(d.read_bps)}</dd>
+                  </div>
+                  <div>
+                    <dt>
+                      <i className="key w" />
+                      {t("Write")}
+                    </dt>
+                    <dd className="num">{rate(d.write_bps)}</dd>
+                  </div>
+                </dl>
               </div>
-              <p className="muted num">
-                {t("read {r}, write {w}", { r: rate(d.read_bps), w: rate(d.write_bps) })}
-                {d.active_pct != null && ` · ${t("Active time")} ${pct(d.active_pct)}`}
-              </p>
             </div>
           );
         })}
@@ -173,7 +208,7 @@ function Network({ s, h, open }: { s: Snapshot; h: History; open: Open }) {
           { label: t("Send"), value: <Flow dir="up">{rate(tx)}</Flow>, big: true },
         ]}
       />
-      <Chart title={t("Throughput, receive above and send below")} scale={rate(top)}>
+      <Chart title={t("Throughput, receive above and send below")} scale={rate(top)} grow>
         <div className="split">
           <Graph data={rxs} max={top} />
           <Graph data={txs} max={top} flip muted />
@@ -248,13 +283,19 @@ export function Overview({ s, h, open }: { s: Snapshot; h: History; open: Open }
   return (
     <div className="page">
       <header className="phead">
-        <h1>{t("Overview")}</h1>
-        <p className="muted num">{t("{host} · {os} (build {build}) · up {up}", { host: s.host.name, os: s.host.os_version, build: s.host.kernel, up: dur(s.host.uptime_s) })}</p>
+        <div>
+          <h1>{t("Overview")}</h1>
+          <p className="muted num">{t("{host} · {os} (build {build})", { host: s.host.name, os: s.host.os_version, build: s.host.kernel })}</p>
+        </div>
+        <dl className="uptime">
+          <dt>{t("Up time")}</dt>
+          <dd className="num">{dur(s.host.uptime_s)}</dd>
+        </dl>
       </header>
       <div className={`ogrid${s.gpu ? "" : " nogpu"}`}>
         <Cpu s={s} h={h} open={open} />
         <Gpu s={s} h={h} open={open} />
-        <Memory s={s} open={open} />
+        <Memory s={s} h={h} open={open} />
         <Disks s={s} h={h} open={open} />
         <Network s={s} h={h} open={open} />
         <TopProcesses s={s} wide={sensors.length === 0} />

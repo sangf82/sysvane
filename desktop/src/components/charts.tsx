@@ -26,9 +26,9 @@ export function Graph({ data, max, flip, muted, refs }: { data: number[]; max?: 
 }
 
 /** A graph in a framed plot with a title, the scale maximum and a time axis. The grid under it is the measuring scale. */
-export function Chart({ title, scale, children, tall }: { title: string; scale?: string; children: React.ReactNode; tall?: boolean }) {
+export function Chart({ title, scale, children, tall, grow }: { title: string; scale?: string; children: React.ReactNode; tall?: boolean; grow?: boolean }) {
   return (
-    <figure className={`chart ${tall ? "tall" : ""}`}>
+    <figure className={`chart${tall ? " tall" : ""}${grow ? " grow" : ""}`}>
       <figcaption>
         <span>{title}</span>
         <span className="num">{scale}</span>
