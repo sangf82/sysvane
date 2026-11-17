@@ -26,6 +26,7 @@
   --md: 12px;
   --lg: 16px;
   --xl: 24px;
+  --page-max: 1360px;
   --r-xs: 4px;
   --r-sm: 6px;
   --r-md: 8px;
@@ -57,14 +58,14 @@ p { margin: 0; }
 .primary:hover, .primary:active { background: var(--primary-deep); }
 
 /* Shell: sidebar + content. The sidebar is the second neutral layer. */
-.shell { height: 100%; display: grid; grid-template-columns: 208px minmax(0, 1fr); }
+.shell { height: 100%; display: grid; grid-template-columns: 208px minmax(0, 1fr); } /* the width is set inline from the splitter */
 .sidebar { display: flex; flex-direction: column; gap: var(--lg); padding: var(--lg) var(--md); background: var(--surface); border-right: 1px solid var(--hairline); min-width: 0; }
 .sidebar nav { display: flex; flex-direction: column; gap: var(--xs); flex: 1; }
 .nav { position: relative; isolation: isolate; display: flex; align-items: center; gap: var(--md); padding: var(--sm) var(--md); background: none; border: 1px solid transparent; border-radius: var(--r-sm); color: var(--mute); cursor: pointer; text-align: left; font-size: 14px; font-weight: 500; }
 .nav:hover { color: var(--ink); background: var(--hairline-cool); }
 .nav.on { color: var(--ink); }
 /* The active surface glides between nav items (motion layoutId, spring.highlight). Behind the labels: isolation keeps it above the hover fill. */
-.nav-glide { position: absolute; inset: 0; z-index: -1; background: var(--canvas); border: 1px solid var(--hairline); border-radius: var(--r-sm); }
+.nav-glide { position: absolute; inset: 0; z-index: -1; background: var(--sel); border-radius: var(--r-sm); }
 .nav.on .icon { color: var(--primary-deep); }
 .side-foot { display: flex; flex-direction: column; gap: var(--sm); color: var(--mute); font-size: 12px; }
 .status { display: flex; align-items: center; }
@@ -96,11 +97,37 @@ p { margin: 0; }
 @media (prefers-reduced-motion: reduce) { .mark { animation: none; } .empty.waiting, .empty.late, .reveal, .sidebar, .corner { animation-duration: 1ms; animation-delay: 0s; } .sidebar { animation-name: fade-in; } }
 
 /* Pages */
-.page { padding: var(--xl); display: flex; flex-direction: column; gap: var(--xl); }
+.page { max-width: var(--page-max); margin-inline: auto; padding: var(--xl); display: flex; flex-direction: column; gap: var(--xl); }
 .page.fill { height: 100%; overflow: hidden; gap: var(--lg); }
 .phead { display: flex; flex-direction: column; gap: var(--xs); }
+/* Overview only: heading left, uptime right; wraps below the heading when narrow. */
+.phead:has(.uptime) { flex-direction: row; flex-wrap: wrap; align-items: flex-end; justify-content: space-between; gap: var(--xs) var(--lg); }
+.uptime { margin: 0; text-align: right; }
+.uptime dt { color: var(--mute); font-size: 12px; }
+.uptime dd { margin: 0; font-size: 22px; font-weight: 500; line-height: 1.25; color: var(--ink); white-space: nowrap; }
 .section { display: flex; flex-direction: column; gap: var(--md); min-width: 0; }
 .section > header { display: flex; justify-content: space-between; align-items: baseline; gap: var(--md); padding-bottom: var(--sm); border-bottom: 1px solid var(--hairline); }
+/* Settings: sticky anchor list left, one 680px column right; the anchors go under 1000px. */
+.settings { display: grid; grid-template-columns: 140px minmax(0, 680px); gap: var(--xl); align-items: start; }
+.anchors { position: sticky; top: var(--xl); display: flex; flex-direction: column; gap: var(--xxs); }
+.anchors a { padding: var(--xs) var(--sm); border-radius: var(--r-sm); color: var(--mute); text-decoration: none; }
+.anchors a:hover { color: var(--ink); background: var(--hairline-cool); }
+@media (max-width: 1000px) { .settings { grid-template-columns: minmax(0, 680px); } .anchors { display: none; } }
+.scol { display: flex; flex-direction: column; gap: var(--xl); min-width: 0; }
+.scol .section { gap: 0; scroll-margin-top: var(--xl); }
+.setting { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: var(--xs) var(--lg); padding: var(--md) 0; border-bottom: 1px solid var(--hairline); }
+.setting:last-child { border-bottom: 0; }
+.s-text { display: flex; flex-direction: column; gap: var(--xxs); min-width: 0; }
+.s-label { font-size: 14px; }
+.s-desc { font-size: 12px; }
+.s-ctl { display: flex; align-items: center; gap: var(--sm); }
+.s-val { min-width: 3ch; text-align: right; }
+.setting .problem { grid-column: 1 / -1; }
+.btn { background: none; border: 1px solid var(--hairline-strong); border-radius: var(--r-sm); padding: var(--sm) var(--lg); font-size: 14px; cursor: pointer; }
+.btn:hover:not(:disabled) { border-color: var(--ink); }
+.btn:disabled, .primary:disabled { opacity: 0.5; cursor: default; }
+.fold > summary { padding: var(--md) 0; cursor: pointer; color: var(--mute); }
+.fold[open] > summary { color: var(--ink); }
 .two { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--xl); }
 @media (max-width: 1100px) { .two { grid-template-columns: minmax(0, 1fr); } }
 
@@ -127,17 +154,35 @@ table { width: 100%; border-collapse: collapse; font-size: 13px; }
 .opanel > header { display: flex; justify-content: space-between; align-items: center; gap: var(--md); min-height: 28px; }
 .opanel > header > .muted { font-size: 12px; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .opanel .stats { grid-template-columns: repeat(auto-fit, minmax(96px, 1fr)); }
-.cores { display: grid; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); gap: var(--xs); height: 48px; }
-.cores span { position: relative; background: var(--hairline-cool); border-radius: 2px; overflow: hidden; }
-.cores i { position: absolute; inset: auto 0 0; transition: height 300ms var(--ease); }
-.dlist { display: flex; flex-direction: column; gap: var(--lg); }
-.drow { display: flex; flex-direction: column; gap: var(--xs); }
-.dspark { position: relative; height: 32px; }
+/* Value and unit stay on one line; only the arrowed Network stats get the wider column, so they stack instead of wrapping. */
+.opanel .stats:has(.flow) { grid-template-columns: repeat(auto-fit, minmax(124px, 1fr)); }
+.opanel .stats dd { overflow-wrap: normal; white-space: nowrap; }
+.drow > .row > .link { flex: none; white-space: nowrap; }
+.drow > .row > .muted { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cores { display: grid; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); gap: var(--xs); height: 66px; }
+/* CPU and GPU share the default plot height so their graphs end on one line; the Cores bars take whatever height the taller neighbour leaves. */
+.chart.fill { flex: 1; min-height: 0; }
+/* Capped (about 78 px bar + id row) so a taller neighbour leaves space below instead of stretching the bars. */
+.chart.fill .cores { flex: 1; height: auto; min-height: 66px; max-height: 92px; }
+.core { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.core > span { position: relative; flex: 1; min-height: 0; display: flex; align-items: center; justify-content: center; background: var(--hairline-cool); border-radius: 2px; overflow: hidden; }
+.core i { position: absolute; inset: auto 0 0; transition: height 300ms var(--ease); }
+/* Percent sits centred over fill and track alike: ink text with a hard canvas outline (no blur) keeps it legible on emerald, yellow, red and the empty track. */
+.core b { position: relative; font-size: 11px; font-weight: 500; line-height: 1; color: var(--ink); text-shadow: 0 0 1px var(--canvas), 0 0 1px var(--canvas), 0 0 1px var(--canvas); }
+.core small { display: flex; justify-content: center; height: 12px; font-size: 11px; line-height: 12px; color: var(--mute); white-space: nowrap; }
+/* Each disk takes an equal share of the card; its chart takes what the label rows leave. (Not .dlist: the Displays device list owns that name.) */
+.odisks { flex: 1; display: flex; flex-direction: column; gap: var(--lg); min-height: 0; }
+.drow { flex: 1; display: flex; flex-direction: column; gap: var(--xs); min-height: 72px; }
+.dspark { position: relative; align-self: stretch; min-height: 40px; }
+.opanel .chart.grow .plot { min-height: 48px; }
 /* By the content width, not the window: the sidebar changes size too. Halves, then one column. */
 @container (max-width: 1040px) { .opanel { grid-column: span 3; } .opanel.wide { grid-column: 1 / -1; } }
 @container (max-width: 720px) { .opanel { grid-column: 1 / -1; } }
 .link { background: none; border: 0; padding: 0; font-weight: 500; cursor: pointer; text-align: left; text-decoration: underline; text-decoration-color: var(--hairline-strong); text-underline-offset: 3px; }
 .link:hover { text-decoration-color: var(--ink); }
+a.link { color: var(--primary-deep); text-decoration-color: var(--primary-deep); }
+a.link:hover { text-decoration-thickness: 2px; }
+.s-desc.foot { margin: var(--sm) 0 0; }
 .mini-table td { padding: var(--xs) var(--sm) var(--xs) 0; border-bottom: 1px solid var(--hairline-cool); }
 .mini-table .bar-cell { width: 35%; }
 .mini-table .pname { max-width: 14em; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -151,6 +196,19 @@ table { width: 100%; border-collapse: collapse; font-size: 13px; }
 /* The grid is the chart's measuring scale: ten time divisions, four value divisions. */
 .plot { height: clamp(120px, 18vh, 168px); border: 1px solid var(--hairline-strong); border-radius: var(--r-sm); overflow: hidden; background-image: linear-gradient(to right, var(--hairline-cool) 1px, transparent 1px), linear-gradient(to bottom, var(--hairline-cool) 1px, transparent 1px); background-size: 10% 100%, 100% 25%; }
 .chart.tall .plot { height: clamp(160px, 28vh, 280px); }
+/* Takes the leftover height of a stretched panel so neighbouring panels end level. */
+.chart.grow { flex: 1; min-height: 0; }
+.chart.grow .plot { flex: 1; height: auto; min-height: 120px; }
+/* Disk transfer: the spark with a labelled Read and Write column beside it. */
+.dio { flex: 1; display: grid; grid-template-rows: minmax(0, 1fr); min-height: 40px; grid-template-columns: minmax(0, 1fr) auto; gap: var(--md); align-items: stretch; }
+.dio .dvals { align-self: center; }
+.dvals { margin: 0; display: flex; flex-direction: column; gap: 2px; min-width: 7.5em; }
+.dvals > div { display: flex; justify-content: space-between; align-items: baseline; gap: var(--sm); font-size: 12px; }
+.dvals dt { display: flex; align-items: center; gap: var(--xs); color: var(--mute); }
+.dvals dd { margin: 0; color: var(--ink); font-weight: 500; }
+.dvals .key { width: 8px; height: 8px; border-radius: 2px; flex: none; }
+.dvals .key.r { background: var(--accent); }
+.dvals .key.w { background: var(--series-2); }
 .split { position: absolute; inset: 0; display: flex; flex-direction: column; }
 .split .graph { flex: 1; min-height: 0; height: auto; }
 .split .graph + .graph { border-top: 1px solid var(--hairline); }
@@ -161,7 +219,7 @@ table { width: 100%; border-collapse: collapse; font-size: 13px; }
 .legend i { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: var(--xs); border: 1px solid var(--hairline); }
 
 /* Performance: resource list + detail */
-.perf { height: 100%; display: grid; grid-template-columns: 270px minmax(0, 1fr); min-height: 0; }
+.perf { position: absolute; inset: 0; display: grid; grid-template-columns: 270px minmax(0, 1fr); min-height: 0; }
 .reslist { overflow: auto; padding: var(--md); display: flex; flex-direction: column; gap: var(--xs); border-right: 1px solid var(--hairline); }
 .res { display: grid; grid-template-columns: 64px minmax(0, 1fr) auto; gap: var(--md); align-items: center; width: 100%; padding: var(--sm); background: none; border: 1px solid transparent; border-radius: var(--r-md); text-align: left; cursor: pointer; }
 .res:hover { background: var(--surface); }
@@ -172,6 +230,9 @@ table { width: 100%; border-collapse: collapse; font-size: 13px; }
 .res-text .muted { font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .res-val { font-weight: 500; }
 .detail { overflow: auto; padding: var(--xl); display: flex; flex-direction: column; gap: var(--xl); min-width: 0; }
+/* The one primary (.tall) graph takes the height the stats leave; the plot keeps its clamp as the floor, the chart is capped so it never gets absurd. Short windows: .detail scrolls. */
+.detail > .chart.tall { flex: 1 0 auto; max-height: 720px; }
+.detail > .chart.tall .plot { flex: 1; height: auto; min-height: clamp(160px, 28vh, 280px); }
 .dhead { display: flex; justify-content: space-between; align-items: baseline; gap: var(--lg); }
 .dhead h2 { font-size: 22px; line-height: 1.2; }
 .seg { display: inline-flex; align-self: flex-start; border: 1px solid var(--hairline-strong); border-radius: var(--r-sm); overflow: hidden; }
@@ -245,12 +306,8 @@ td.zero { color: var(--mute); }
 .fblock header { display: flex; justify-content: space-between; align-items: baseline; }
 .flyout .spark { height: 32px; }
 
-/* Narrow windows: the sidebar becomes an icon rail and the resource list shrinks. */
+/* Narrow windows: the resource list shrinks. */
 @media (max-width: 1000px) {
-  .shell { grid-template-columns: 56px minmax(0, 1fr); }
-  .sidebar { padding-inline: var(--sm); align-items: center; }
-  .sidebar .label { display: none; }
-  .nav, .theme { justify-content: center; padding-inline: var(--sm); }
   .short { display: inline; }
   .perf { grid-template-columns: 220px minmax(0, 1fr); }
   .page, .detail { padding: var(--lg); }
@@ -283,7 +340,7 @@ td.zero { color: var(--mute); }
 .up-popup .notes ul { margin: 0; padding-left: var(--lg); }
 .up-popup .notes p { margin: 0 0 var(--xs); }
 .alert-chip { background: var(--surface); color: var(--ink); border: 1px solid var(--hot); border-radius: var(--r-sm); padding: var(--xs) var(--md); font-size: 12px; font-weight: 500; }
-.nav.settings { margin-top: auto; }
+.nav.nav-settings { margin-top: auto; } /* not .settings: that class is the Settings page grid */
 .dd-trigger { display: inline-flex; align-items: center; justify-content: space-between; gap: var(--sm); min-width: 140px; background: var(--surface); color: var(--ink); border: 1px solid var(--hairline-strong); border-radius: var(--r-sm); padding: var(--xs) var(--sm); font: inherit; font-size: 12px; cursor: pointer; }
 .dd-trigger:hover { border-color: var(--mute); }
 .dd-lead { display: inline-flex; color: var(--mute); }
@@ -319,6 +376,44 @@ td.zero { color: var(--mute); }
 .mscreen { position: relative; display: block; height: 44px; margin-bottom: 6px; padding: 3px; border: 1px solid var(--hairline-strong); border-radius: var(--r-xs); background: var(--canvas); }
 .mscreen::after { content: ""; position: absolute; left: 50%; bottom: -6px; width: 20px; height: 2px; translate: -50% 0; border-radius: 1px; background: var(--hairline-strong); }
 .mscreen > span { display: block; height: 100%; border-radius: 2px; background: var(--hairline-cool); transition: background-color 300ms var(--ease); }
+.dcard { position: relative; display: grid; }
+.dcard .mcard { padding-right: 48px; }
+.mid { position: absolute; top: var(--sm); right: var(--sm); justify-content: center; width: 28px; height: 28px; padding: 0; }
+.mglyph { display: grid; place-items: center; height: 44px; color: var(--mute); border: 1px solid var(--hairline-strong); border-radius: var(--r-md); }
+.mtitle { display: flex; align-items: center; gap: var(--sm); min-width: 0; }
+.mtitle b { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tag { flex: none; padding: 0 var(--xs); border: 1px solid var(--hairline-strong); border-radius: var(--r-xs); color: var(--mute); font-size: 11px; line-height: 16px; }
+.landing { display: flex; flex-direction: column; gap: var(--lg); }
+.dgroup { display: flex; flex-direction: column; gap: var(--sm); }
+.dhead { font-size: 12px; font-weight: 500; color: var(--mute); text-transform: uppercase; letter-spacing: 0.04em; }
+/* Device open: a narrow list beside the main screen. */
+.devs { display: grid; grid-template-columns: 200px minmax(0, 1fr); gap: var(--lg); align-items: start; }
+.dmain { display: flex; flex-direction: column; gap: var(--md); min-width: 0; }
+.dlist { position: relative; display: flex; flex-direction: column; gap: var(--xs); min-width: 0; }
+/* Drag handle on the right edge of the sidebar and of the device list (the list's sits in the grid gap). */
+.splitter { position: absolute; top: 0; bottom: 0; right: -8px; width: 8px; z-index: 2; cursor: col-resize; touch-action: none; }
+.sidebar > .splitter { right: -3px; width: 6px; }
+.splitter::after { content: ""; position: absolute; inset: 0 auto 0 50%; width: 2px; margin-left: -1px; background: transparent; }
+.splitter:hover::after, .splitter.drag::after, .splitter:focus-visible::after { background: var(--primary-deep); }
+.splitter:focus-visible { outline: none; }
+.dtoggle { align-self: flex-start; }
+.sidebar { position: relative; }
+/* Rail vs expanded: one geometry, so icons keep their x. The label stays in flow, clipped by the nav and faded. */
+.shell.glide { transition: grid-template-columns 200ms var(--ease); }
+.sidebar nav, .sidebar .nav { overflow: hidden; }
+/* One design for both states: 37 px items (the rail is 56 - 1 border - 2 x 9 padding = 37 wide), icon at x = 9 + 1 + 8 = 18 in the rail and expanded alike. Collapsing only fades the label and narrows the column. */
+.sidebar { padding-inline: 9px; }
+.sidebar .nav { padding: 0 8px; height: 37px; flex: none; }
+.sidebar .dtoggle { display: flex; align-items: center; justify-content: flex-start; width: 37px; height: 37px; padding: 0 0 0 8px; margin-bottom: calc(var(--xs) - var(--lg)); /* chevron to first item = the item gap */ }
+.sidebar :is(.nav, .dtoggle):focus-visible { outline-offset: -2px; border-radius: var(--r-sm); }
+.sidebar .label { white-space: nowrap; transition: opacity 120ms var(--ease) 60ms; }
+.sidebar.collapsed .label { opacity: 0; transition-delay: 0s; }
+@media (prefers-reduced-motion: reduce) { .shell.glide, .sidebar .label { transition: none; } }
+.ditem { position: relative; display: flex; align-items: center; gap: var(--sm); width: 100%; min-height: 32px; padding: var(--xs) var(--sm); background: none; border: 1px solid transparent; border-radius: var(--r-sm); color: var(--ink); text-align: left; cursor: pointer; }
+.ditem:hover { background: var(--surface); }
+.ditem[aria-checked="true"] { background: var(--sel); border-color: var(--primary-deep); }
+.dname { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ditem .dot { margin: 0; }
 .mtext { display: flex; flex-direction: column; min-width: 0; }
 .mtext b { font-weight: 500; }
 .mtext > span { font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

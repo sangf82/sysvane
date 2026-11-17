@@ -1,44 +1,45 @@
 # Handoff
 
-Updated 2026-11-17. Language: vi. Đọc file này trước; cây thư mục và quy tắc: `docs/architecture.md`; milestone: `docs/plan.md`; giao thức LCD: `docs/devices/lcd/protocol.md`.
+Updated 2026-11-17. Language: vi. Đọc file này trước; cây thư mục và quy tắc: `docs/architecture.md`; milestone: `docs/plan.md`; kết quả review UI: `docs/ui-review.md`; giao thức LCD: `docs/devices/lcd/protocol.md`.
 
 ## State
-Nhánh `main`, tag `v0.0.5`, 3 commit chưa push (`be58408`, `c3a6d1f`, `b40839c`). M5 (LCD Levita Vision) xong về chức năng và đã đóng trong `docs/plan.md`; chưa commit, chưa `code-review`. Lần chạy cuối: 117 test core + 3 wire đạt, clippy debug/release sạch, `npm run build` đạt. Chủ chưa muốn phát hành `v0.0.6`.
+Nhánh `main`, tag `v0.0.5`, 4 commit chưa push (M5 LCD là `5dee092`). M5 đã test (117 core + 3 wire, clippy debug/release, `npm run build`) và commit; bỏ qua code-review theo ý chủ. Phiên này làm đợt review UI/UX từng màn: Overview, Performance, sidebar, Settings xong và chủ chấp nhận; Displays mới làm bước 1-2, chủ chưa ưng về trải nghiệm. Chủ chưa muốn phát hành `v0.0.6`.
 
-## Uncommitted (sẵn sàng review rồi commit; trail check báo 2 xung đột giả, ghi lý do vào commit)
-- LCD core: `core/src/modules/lcd/` (frame guard, usb, theme, render, display, jpegcheck), `modules/{devices,config,mod}.rs`, `main.rs`, `core/Cargo.toml`.
-- Khóa cây dữ liệu: `core/src/system/trust.rs` (thay `lcd/secure.rs`), `system/log.rs`, `system/mod.rs`, `config::write_atomic`.
-- Wire: `ControlId::ImportBackground`, `MoveCard` nhận `card,x,y[,size]`; `wire/`, `desktop/src/wire.ts`.
-- UI: `Lcd.tsx` (Edit layout/Apply/Reset/Done, tab Theme gồm Background và Overlay), `BgEditor.tsx` (căn ảnh png/jpg), `Slider.tsx`, `Displays.tsx`, `src-tauri/src/{lcd,lib}.rs` (+ `tauri-plugin-dialog`), `i18n.ts`, `styles.css`, `host.ts`.
-- Docs/khác: `docs/devices/lcd/`, `docs/plan.md`, `.gitignore`, `skills-lock.json`, 3 learning mới + 1 learning preload sửa.
+## Uncommitted (chỉ UI, chưa ai nhìn bằng mắt trừ phần chủ đã thử tay; `npm run build` đạt; chưa commit)
+- Displays: `Displays.tsx` (grid thiết bị chia nhóm Monitors/Cooler, list lớp 2 kéo đổi độ rộng, Identify), `Lcd.tsx` (`lcdState`), `glyphs.tsx`.
+- Identify kiểu Windows: `src-tauri/src/{window,lib}.rs`, `Identify.tsx`, `main.tsx`, `host.ts`.
+- Shell: `App.tsx` (sidebar collapse/resize), `Splitter.tsx`, `styles.css` (`--page-max` 1360 px căn giữa).
+- Overview/Performance: `Overview.tsx`, `charts.tsx`, `styles.css`.
+- Settings: `Settings.tsx`, `Switch.tsx`, `Dropdown.tsx`, `i18n.ts`.
+- Docs: `docs/ui-review.md`, learning `displays-page-opens-on-a-grid`.
+Gợi ý commit tách nhóm: Displays, shell và sidebar, Overview và Performance, Settings. Chạy `trail check` trước; hỏi chủ.
 
 ## Next
-1. `code-review` mức medium trên diff M5 (hỏi chủ mức nào; max/ultra chỉ khi chủ nói). Gọi advisor vì có ghi ra tản. Done khi hết lỗi nghiêm trọng.
-2. Terminal admin: `cargo test -p sysvane-core trust` (phần khóa ACL khi elevated chưa từng chạy).
-3. Hỏi chủ rồi commit; không push, không `/release` nếu chủ không bảo.
-4. Báo cáo kiểm toán bảo mật nằm ngoài repo: `C:\Users\sluon\security-audit-skill\sysvane\run-1\REPORT.md` (14 hướng `needs_validation`, 0 xác nhận, chạy không có sandbox). Sửa rẻ trước: lọc khóa `gpu_file` từ EDID (`monitor/mod.rs`), `install::register` và `tray::export_diagnostics` dùng thư mục tạm trong cây khóa với `create_new`, hạ quyền UI do tray mở (`tray.rs::launch_ui`), `SetDefaultDllDirectories` cho worker.
-5. Sau đó: theme dựng sẵn mới (chủ làm sau), thử tay UI, nợ UI cũ (`styles.css` thumb 14 px, ô số ~22 px, `.problem`).
+1. Làm kĩ Displays (phiên mới, theo `docs/ui-review.md` mục Displays): hỏi chủ chỗ chưa ưng trước, thử tay trang bằng bản mới, rồi bước 3 (LCD một tầng tab Theme | Layout | Playback) và bước 4 (panel monitor: Profiles, Picture, Colour DDC và GPU xếp chồng, Display). Mỗi bước một lô, `verify` sau mỗi lô. Done khi chủ thử tay và ưng.
+2. Thêm `model` vào wire cho LCD (tên thật thay nhãn cố định "Levita Vision"): `wire/` + `desktop/src/wire.ts` cùng lúc (agent `rust-core`).
+3. Settings bước 6: trường trạng thái core (admin, phiên bản core, PawnIO, đường dẫn log) rồi thêm lại nhóm System (đã bỏ vì chỉ là chỗ trống).
+4. Tồn từ trước: terminal admin `cargo test -p sysvane-core trust`; sửa rẻ theo báo cáo kiểm toán `C:\Users\sluon\security-audit-skill\sysvane\run-1\REPORT.md` (lọc `gpu_file` từ EDID, thư mục tạm trong cây khóa, hạ quyền UI do tray mở, `SetDefaultDllDirectories`).
 
 ## Decisions
-- Sửa thẻ chỉ gom trong UI, bấm Apply mới gửi; bản xem trước là một JPEG 800x720 gồm hai nửa (có thẻ trên, không thẻ dưới) và chế độ Edit hiện nửa dưới với từng thẻ là mảnh ảnh cắt từ nửa trên; core vẽ preview tối đa 5 lần/giây, UI hỏi mỗi 200 ms.
-- Upload ảnh nền: hộp thoại hệ thống, png/jpg qua `BgEditor` rồi core nhập đường dẫn ảnh tạm (`import_background`), GIF gửi nguyên. Thay quyết định cũ "core không đọc đường dẫn UI gửi" (đã ghi trong learning).
-- Dư ảnh trên tản là lưu ảnh của tấm màn hình, không phải lỗi gửi (bằng chứng ở `docs/devices/lcd/protocol.md`); chủ dùng nền tối. Chưa làm nút "Làm mới màn hình" (cần advisor, ghi ra phần cứng).
-- Lõi elevated khóa cả `%ProgramData%\SysVane` (config, logs, lcd, themes): khóa lại thư mục cũ bằng handle, không lan xuống con, từ chối liên kết và thư mục không thuộc SYSTEM/Administrators; lỗi khóa thì không ghi gì và LCD tắt.
+- Displays: trang đầu là lưới thiết bị chia Monitors và Cooler (USB); mở một thiết bị thì hiện list dọc lớp 2 cạnh màn chính; một thiết bị thì bỏ qua lưới. Lý do: người dùng không phân biệt được monitor và LCD (learning đã lưu).
+- Collapse chỉ ở sidebar chính (kéo đổi độ rộng, độ rộng và trạng thái lưu ở localStorage); list thiết bị chỉ kéo đổi độ rộng. Sidebar hai trạng thái dùng chung một bộ quy tắc (mục 37 px, icon x = 18).
+- Identify hiện số lên đúng màn hình (cửa sổ Tauri nhỏ, 2 s) thay vì nháy màu; lệnh `identify` ở core và `wire.ts` còn nhưng không dùng (có thể xóa).
+- Settings: một cột cuộn có danh sách neo, About chỉ giới thiệu và link GitHub, PawnIO thành chú thích nhỏ (plan M1 bắt buộc thông báo LGPL trong About); nhóm Advanced (Test device) chỉ hiện ở bản debug.
+- Nội dung trang giới hạn 1360 px và căn giữa; Performance dùng `.perf` đặt `absolute inset:0`.
 
 ## Open questions
-- Có coi "tiến trình Medium cùng user tấn công core elevated" là ranh giới bảo mật không? Quyết định mục 4 ở Next: khuyến nghị có, sửa các mục rẻ.
-- Profile có nên gồm độ sáng và carousel? Khuyến nghị: có (đổi ở core).
-- Có làm nút "Làm mới màn hình" không? Khuyến nghị: để sau, GIF màu đơn sắc đã thử chỉ giảm nhẹ vết.
+- Giấy phép của SysVane: repo chưa có LICENSE; hàng GitHub chưa nêu tên giấy phép.
+- Chủ chưa ưng điều gì ở Displays (bố cục, luồng, hay chi tiết)? Hỏi trước khi làm bước 3 và 4.
+- Còn từ trước: coi tiến trình Medium cùng user là ranh giới bảo mật (khuyến nghị có); profile gồm độ sáng và carousel (khuyến nghị có); nút "Làm mới màn hình" (để sau).
 
 ## Not verified
-- Trên máy chủ sau lần sửa cuối: preview 800x360 và 200 ms, Edit/Apply, trình căn ảnh, Upload (cần build core mới; core cũ báo `a move is "card,x,y"`).
-- Khóa ACL khi core chạy elevated; sleep/resume; rút cắm lại; GIF nền lâu dài; bản cài (Restart as administrator, pill Update, trình gỡ cài đặt).
-- 14 hướng kiểm toán đều chưa chạy thật (cần VM; xem `NEEDS-VALIDATION.md`).
+- Hầu hết thay đổi UI chưa quan sát trên màn hình thật: Identify đặt đúng màn (cần `monitor.name()` = `\\.\DISPLAYN`), kéo splitter, sidebar thu gọn và theme sáng, link GitHub có mở trong WebView không (shell chưa có plugin mở link), độ tương phản `--primary-deep` làm màu link, dòng đầu Disks khi hẹp, chiều cao thẻ Overview khi cửa sổ thấp.
+- Màn Cooler LCD và Display 2 chưa chụp được (review headless không đổi được thiết bị đang chọn).
+- Còn từ trước: khóa ACL khi core elevated, sleep/resume, rút cắm lại, GIF nền lâu dài, bản cài; 14 hướng kiểm toán chưa chạy.
 
 ## Gotchas
-- `tauri dev` chạy core thật: không bật Enable, không build core khi dev đang chạy (os error 32); core cũ còn chạy thì UI báo lỗi lạ.
-- Lõi elevated từ chối thư mục `C:\ProgramData\SysVane` do lần chạy dev (không elevated) tạo: xóa một lần (sao lưu `lcd\themes`), lõi tạo lại.
-- Tác vụ `TRCCAppStartup` còn `Ready` và `lcd.toml` đang `enabled = true`: lúc đăng nhập TRCC và SysVane có thể giành tản.
-- Bộ kiểm định của skill `security-audit` không chạy trên Node Windows (thiếu `O_NOFOLLOW`): chạy trong WSL (`val.sh` ở thư mục chạy kiểm toán).
-- `trail note` cần nêu file hoặc hàm trong repo; mỗi phiên chỉ một file learning (các note sau gộp vào đó).
-- Công cụ Edit cần Read lại file sau khi hook format sửa; `sed` theo số dòng từng làm mất một dòng test.
+- `agent-desktop` không thể chuyển thiết bị trong Displays (click headless) và không chụp được khi cửa sổ thu nhỏ; chủ mở app, agent chỉ snapshot, không tự khởi động app.
+- Tên class dễ trùng: `.settings` (lưới trang Settings) từng đè lên nút Settings của sidebar (nay là `nav-settings`); `.dlist` từng định nghĩa hai lần (nay Overview dùng `.odisks`).
+- `.perf` cần `position:absolute` vì `.content` không có chiều cao xác định (`height:100%` không giãn).
+- `tauri dev` chạy core thật: không build core khi dev đang chạy (os error 32). `TRCCAppStartup` còn `Ready` và `lcd.toml` đang `enabled = true`: TRCC và SysVane có thể giành tản lúc đăng nhập.
+- `trail note`: mỗi phiên một file learning; Edit cần Read lại file sau khi hook format sửa.
