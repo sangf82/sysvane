@@ -4,6 +4,8 @@ import { AnimatePresence, motion } from "motion/react";
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { Flyout } from "./components/Flyout";
 import { Alert } from "./components/Alert";
+import { Glyph } from "./components/glyphs";
+import { Splitter, usePersisted } from "./components/Splitter";
 import { type CoreStart, coreStartStatus, isFlyout, restartCoreElevated, startCore } from "./lib/host";
 import { type Msg, resolved, t, useLang } from "./lib/i18n";
 import { RES, cpuTemp } from "./lib/metrics";
@@ -74,6 +76,9 @@ export default function App() {
   useTheme();
   const [lang] = useLang();
   const [flyout, setFlyout] = useState(false);
+  const [rail, setRail] = usePersisted("sysvane.sidebar.collapsed", false);
+  const [sideW, setSideW] = usePersisted("sysvane.sidebar.width", 208);
+  const [glide, setGlide] = useState(false); // width eases only for the toggle; drag and arrow keys stay 1:1
   const [page, setPage] = useState<Page>("overview");
   const [resource, setResource] = useState(RES.cpu);
   const [update, recheck] = useUpdate();
@@ -159,9 +164,13 @@ export default function App() {
       </main>
     );
   return (
-    <div className="shell">
+    <div className={`shell${glide ? " glide" : ""}`} onTransitionEnd={(e) => e.target === e.currentTarget && setGlide(false)} style={{ gridTemplateColumns: `${rail ? 56 : sideW}px minmax(0, 1fr)` }}>
       <IconPathStyle />
-      <aside className="sidebar">
+      <aside className={`sidebar${rail ? " collapsed" : ""}`}>
+        <button className="iconbtn dtoggle" aria-expanded={!rail} aria-label={rail ? t("Expand") : t("Collapse")} title={rail ? t("Expand") : t("Collapse")} onClick={() => (setGlide(true), setRail(!rail))}>
+          <Glyph name={rail ? "panelOpen" : "panelClose"} size={18} />
+        </button>
+        {!rail && <Splitter value={sideW} min={160} max={320} onChange={setSideW} label={t("Sidebar width")} />}
         <nav aria-label={t("Pages")}>
           {NAV.map((n) => (
             <AnimateIcon key={n.page} animateOnHover asChild>
@@ -174,7 +183,7 @@ export default function App() {
           ))}
         </nav>
         <AnimateIcon animateOnHover asChild>
-          <button className={`nav settings ${page === "settings" ? "on" : ""}`} aria-current={page === "settings" ? "page" : undefined} aria-label={t("Settings")} title={t("Settings")} onClick={() => setPage("settings")}>
+          <button className={`nav nav-settings ${page === "settings" ? "on" : ""}`} aria-current={page === "settings" ? "page" : undefined} aria-label={t("Settings")} title={t("Settings")} onClick={() => setPage("settings")}>
             {page === "settings" && <motion.span layoutId="nav-glide" className="nav-glide" transition={spring.highlight} aria-hidden />}
             <Icon name="settings" size={18} />
             <span className="label">{t("Settings")}</span>
