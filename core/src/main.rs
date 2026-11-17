@@ -45,7 +45,8 @@ fn main() {
     log::init();
     log::info(concat!("core ", env!("CARGO_PKG_VERSION"), " started"));
     let hub = Arc::new(hub::Hub::default());
-    let devices = devices::Devices::start(install::autostart_enabled(), modules(), monitors);
+    let devices =
+        devices::Devices::start(install::autostart_enabled(), modules(hub.clone()), monitors);
     power::watch(devices.clone());
     let d = devices.clone();
     std::thread::spawn(move || commands::serve(d, sysvane_wire::COMMAND_PIPE_NAME));
@@ -73,12 +74,22 @@ fn monitors() -> Vec<modules::Host> {
         .collect()
 }
 
-/// The other compiled-in modules. The fake device exists in debug builds only.
-fn modules() -> Vec<modules::Host> {
+/// The other compiled-in modules. The fake device exists in debug builds only. The LCD is always
+/// registered but stays off, and opens nothing, until the owner enables it.
+fn modules(hub: Arc<hub::Hub>) -> Vec<modules::Host> {
+    use modules::lcd::{display::Dirs, display::Display, usb::WinUsb};
+    let feed = Arc::new(move || hub.subscribe());
+    let lcd = Display::new(
+        sysvane_wire::DeviceId::Lcd,
+        WinUsb::default(),
+        feed,
+        Dirs::system(),
+    );
+    #[allow(unused_mut)]
+    let mut all = vec![modules::Host::spawn(lcd)];
     #[cfg(debug_assertions)]
-    return vec![modules::Host::spawn(modules::fake::Fake::new(
+    all.push(modules::Host::spawn(modules::fake::Fake::new(
         modules::config::dir().join("fake.toml"),
-    ))];
-    #[cfg(not(debug_assertions))]
-    Vec::new()
+    )));
+    all
 }

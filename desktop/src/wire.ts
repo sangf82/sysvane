@@ -3,7 +3,7 @@
 
 export type TempKind = "cpu" | "ccd" | "sensor";
 
-export type DeviceId = "core" | "fake" | { monitor: number };
+export type DeviceId = "core" | "fake" | "lcd" | { monitor: number };
 
 export type ControlId =
   | "autostart"
@@ -28,6 +28,13 @@ export type ControlId =
   | "gpu_blue"
   | "gpu_reset"
   | "identify"
+  | "enable"
+  | "carousel"
+  | "carousel_themes"
+  | "background"
+  | "import_background"
+  | "move_card"
+  | "preview"
   | { vcp: number };
 
 export type ControlValue = boolean | number | string;
@@ -154,7 +161,17 @@ export type Device = {
   profiles: string[];
   modes: string[];
   presets: number[];
+  cards: LcdCard[];
   busy: boolean;
+};
+export type LcdCard = {
+  kind: string;
+  x: number;
+  y: number;
+  size: number;
+  w: number;
+  h: number;
+  label: string;
 };
 
 export type Snapshot = {

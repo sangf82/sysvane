@@ -27,11 +27,27 @@ pub fn save<T: Serialize>(path: &Path, value: &T) -> Result<(), String> {
 
 /// Writes a temporary file and renames it over `path`, so a crash leaves the old file or the new one.
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    use std::io::Write;
+    if let Some(why) = crate::system::trust::refusal() {
+        return Err(format!("the data folder is not trusted: {why}"));
+    }
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
     let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, bytes).map_err(|e| e.to_string())?;
+    // A stale or planted file (or link) of that name is removed, never written through.
+    match std::fs::remove_file(&tmp) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.to_string()),
+    }
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp)
+        .map_err(|e| e.to_string())?;
+    file.write_all(bytes).map_err(|e| e.to_string())?;
+    drop(file);
     std::fs::rename(&tmp, path).map_err(|e| e.to_string())
 }
 
@@ -58,6 +74,35 @@ mod tests {
         assert_eq!(load::<C>(&path), C::default(), "malformed file");
         std::fs::write(&path, "level = 1\nrun = \"x\"").unwrap();
         assert_eq!(load::<C>(&path), C::default(), "unknown key");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_planted_tmp_name_is_replaced_or_refused_never_written_through() {
+        let dir = std::env::temp_dir().join(format!("sysvane-config-tmp-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let target = dir.join("elsewhere");
+        std::fs::create_dir_all(&target).unwrap();
+        // A folder link named like the temporary file: removing it fails, nothing goes through it.
+        let tmp = dir.join("x.tmp");
+        let made = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&tmp)
+            .arg(&target)
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "mklink needs no rights");
+        assert!(write_atomic(&dir.join("x.toml"), b"new").is_err());
+        assert_eq!(std::fs::read_dir(&target).unwrap().count(), 0);
+        let _ = std::process::Command::new("cmd")
+            .args(["/C", "rmdir"])
+            .arg(&tmp)
+            .output();
+        // A stale file of that name is simply replaced.
+        std::fs::write(&tmp, "stale").unwrap();
+        write_atomic(&dir.join("x.toml"), b"new").unwrap();
+        assert_eq!(std::fs::read_to_string(dir.join("x.toml")).unwrap(), "new");
+        assert!(!tmp.exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

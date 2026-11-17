@@ -42,6 +42,8 @@ pub struct Device {
     pub modes: Vec<String>,
     /// Colour presets (MCCS 1..=13) `ControlId::ColorPreset` lists. Empty: the device lists none.
     pub presets: Vec<u16>,
+    /// LCD only: the cards of the shown theme, in the order `ControlId::MoveCard` numbers them. At most 32.
+    pub cards: Vec<LcdCard>,
     /// A command or read is running on the device now, such as a profile being written.
     pub busy: bool,
 }
@@ -172,4 +174,20 @@ pub struct Gpu {
     pub dec_util: Option<u32>,
     pub pcie_gen: Option<u32>,
     pub pcie_width: Option<u32>,
+}
+
+/// One overlay card of the LCD theme on screen, so the UI can place a drag handle at its true position.
+#[derive(Serialize, Clone, PartialEq, Debug)]
+pub struct LcdCard {
+    /// `value`, `text`, `clock`, `date` or `weekday`.
+    pub kind: String,
+    pub x: i32,
+    pub y: i32,
+    pub size: u32,
+    /// Drawn width and height in panel pixels, measured with the font the renderer draws with; for a value card
+    /// the current string, so it follows the digits. 0 when not known yet.
+    pub w: u32,
+    pub h: u32,
+    /// The text, or for a value card its source such as `cpu_usage`. At most 24 characters.
+    pub label: String,
 }

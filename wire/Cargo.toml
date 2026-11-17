@@ -9,3 +9,7 @@ serde = { version = "1.0.229", features = ["derive"] }
 
 [dev-dependencies]
 serde_json = "1.0.154"
+
+[features]
+# Exposes `sample()` to other crates' tests.
+sample = []

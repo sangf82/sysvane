@@ -6,6 +6,7 @@ pub mod config;
 pub mod devices;
 #[cfg(debug_assertions)]
 pub mod fake;
+pub mod lcd;
 pub mod monitor;
 
 use std::sync::mpsc::{RecvTimeoutError, SyncSender, sync_channel};
@@ -40,6 +41,10 @@ pub trait Module: Send + 'static {
     fn presets(&self) -> Vec<u16> {
         Vec::new()
     }
+    /// LCD only: the cards of the theme on screen.
+    fn cards(&self) -> Vec<sysvane_wire::LcdCard> {
+        Vec::new()
+    }
     /// How long until the module wants `tick` without a job, for work on a clock such as a revert.
     fn wake(&self) -> Option<Duration> {
         None
@@ -68,9 +73,12 @@ struct Shared {
     profiles: Vec<String>,
     modes: Vec<String>,
     presets: Vec<u16>,
+    cards: Vec<sysvane_wire::LcdCard>,
     error: Option<String>,
     /// Start of the call in progress, if any.
     busy_since: Option<Instant>,
+    /// The call in progress is a clock tick, which the UI never shows as work.
+    quiet: bool,
 }
 
 pub struct Host {
@@ -121,7 +129,11 @@ impl Host {
                     Err(RecvTimeoutError::Disconnected) => break,
                 };
                 let tick = matches!(job, Job::Tick);
-                state.lock().unwrap().busy_since = Some(Instant::now());
+                {
+                    let mut s = state.lock().unwrap();
+                    s.busy_since = Some(Instant::now());
+                    s.quiet = tick;
+                }
                 let result = match job {
                     Job::Start => module.start(),
                     Job::Set(control, value) => module.set(control, value),
@@ -131,12 +143,13 @@ impl Host {
                 if let Err(e) = &result {
                     crate::system::log::error(&format!("{id:?}: {e}"));
                 }
-                let (name, controls, profiles, modes, presets) = (
+                let (name, controls, profiles, modes, presets, cards) = (
                     module.name(),
                     module.controls(),
                     module.profiles(),
                     module.modes(),
                     module.presets(),
+                    module.cards(),
                 );
                 let mut s = state.lock().unwrap();
                 s.name = name;
@@ -144,6 +157,7 @@ impl Host {
                 s.profiles = profiles;
                 s.modes = modes;
                 s.presets = presets;
+                s.cards = cards;
                 // A quiet tick keeps the last error on show; only its own failure replaces it.
                 if !(tick && result.is_ok()) {
                     s.error = result.err();
@@ -194,7 +208,8 @@ impl Host {
             profiles: s.profiles.clone(),
             modes: s.modes.clone(),
             presets: s.presets.clone(),
-            busy: s.busy_since.is_some(),
+            cards: s.cards.clone(),
+            busy: s.busy_since.is_some() && !s.quiet,
         }
     }
 }

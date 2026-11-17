@@ -1,5 +1,6 @@
 mod core_proc;
 mod icon;
+mod lcd;
 mod relay;
 mod window;
 
@@ -10,8 +11,10 @@ pub fn run() {
     let flyout = std::env::args().any(|a| a == FLYOUT_ARG);
     tauri::Builder::default()
         .plugin(tauri_plugin_updater::Builder::new().build())
+        .plugin(tauri_plugin_dialog::init())
         .manage(window::Flyout(flyout))
         .manage(core_proc::CoreStart::default())
+        .manage(lcd::Picked::default())
         .invoke_handler(tauri::generate_handler![
             window::is_flyout,
             window::open_dashboard,
@@ -19,7 +22,11 @@ pub fn run() {
             core_proc::core_start_status,
             relay::send_command,
             core_proc::restart_core_elevated,
-            icon::exe_icon
+            icon::exe_icon,
+            lcd::lcd_preview,
+            lcd::lcd_pick_image,
+            lcd::lcd_picked_image,
+            lcd::lcd_stage_image
         ])
         .setup(move |app| {
             let handle = app.handle().clone();

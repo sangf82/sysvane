@@ -125,6 +125,7 @@ Each milestone ends with something you can run and check. Order matters: M1 and 
   - Left out on purpose: the online theme and gallery download (profiles are local only). Ship a few built-in themes instead.
 - Needs the Levita Vision USB protocol first (from source or capture only; not verified). 150 ms resend that never blocks on a sensor. Decide whether WinUSB calls can hang, which decides whether the LCD runs in a supervised child.
 - Never send OTA or firmware commands.
+- Done 2026-11-17 on the owner's Levita Vision: handshake, live frames, themes (Aurora, Dark, Mono), image and GIF backgrounds (upload with a fit editor for png/jpg), cards moved and resized in an edit mode with Apply, brightness, carousel, profiles, preview at 800x360. The ghost on light backgrounds is the panel's own image retention (`docs/devices/lcd/protocol.md`); the owner uses dark backgrounds. More built-in themes come later. Not done: angle, export and import of theme files (administrator copies a folder), disk, network and fan cards, power.
 
 **M6 RGB module (`0.3.0`)**
 - Devices: ROG Azoth keyboard, ROG Keris II Ace mouse, Corsair Vengeance RGB memory, plus the AIO and case fans' lighting.

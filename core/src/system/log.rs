@@ -23,8 +23,9 @@ pub fn dir() -> PathBuf {
     base.join("SysVane").join("logs")
 }
 
-/// Opens the log. Without it, `error` and `info` do nothing.
+/// Opens the log, after the data folder was made trusted. Without it, `error` and `info` do nothing.
 pub fn init() {
+    super::trust::prepare_data();
     *LOG.lock().unwrap() = open(&dir());
 }
 
@@ -37,11 +38,23 @@ pub fn error(message: &str) {
 }
 
 fn open(dir: &Path) -> Option<Log> {
+    // An untrusted data folder is not written to, not even by the log.
+    if super::trust::refusal().is_some() {
+        return None;
+    }
     fs::create_dir_all(dir).ok()?;
+    let path = dir.join("sysvane.log");
+    // A log file a normal user planted (a link, or theirs) is moved aside, not appended through.
+    if crate::ipc::access::is_elevated()
+        && fs::symlink_metadata(&path).is_ok()
+        && !super::trust::trusted_file(&path)
+    {
+        let _ = fs::rename(&path, dir.join("sysvane.log.untrusted"));
+    }
     let file = OpenOptions::new()
         .create(true)
         .append(true)
-        .open(dir.join("sysvane.log"))
+        .open(&path)
         .ok()?;
     Some(Log {
         dir: dir.to_owned(),

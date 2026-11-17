@@ -135,7 +135,7 @@ table { width: 100%; border-collapse: collapse; font-size: 13px; }
 .dspark { position: relative; height: 32px; }
 /* By the content width, not the window: the sidebar changes size too. Halves, then one column. */
 @container (max-width: 1040px) { .opanel { grid-column: span 3; } .opanel.wide { grid-column: 1 / -1; } }
-@container (max-width: 640px) { .opanel { grid-column: 1 / -1; } }
+@container (max-width: 720px) { .opanel { grid-column: 1 / -1; } }
 .link { background: none; border: 0; padding: 0; font-weight: 500; cursor: pointer; text-align: left; text-decoration: underline; text-decoration-color: var(--hairline-strong); text-underline-offset: 3px; }
 .link:hover { text-decoration-color: var(--ink); }
 .mini-table td { padding: var(--xs) var(--sm) var(--xs) 0; border-bottom: 1px solid var(--hairline-cool); }
@@ -364,3 +364,39 @@ td.zero { color: var(--mute); }
 .ptop td { padding: 6px 8px; border-bottom: 1px solid var(--hairline-cool); white-space: nowrap; }
 .ptop td:first-child { padding-left: 0; }
 .ptop .pname { max-width: 0; width: 40%; overflow: hidden; text-overflow: ellipsis; }
+.lpreview { position: relative; margin: 0 auto; display: grid; place-items: center; aspect-ratio: 1600 / 720; width: 100%; max-width: 640px; overflow: hidden; background: var(--canvas); border: 1px solid var(--hairline-strong); border-radius: var(--r-sm); cursor: crosshair; touch-action: none; user-select: none; }
+.lpreview:focus-visible { outline: 2px solid var(--primary); outline-offset: 2px; }
+.lpreview img { display: block; }
+.lchecks { display: flex; flex-wrap: wrap; gap: var(--xs) var(--lg); }
+.lchecks label { display: inline-flex; align-items: center; gap: var(--xs); cursor: pointer; }
+/* The box is the card's drawn size, so it is not padded out to a minimum; the hit area is wider than the outline. */
+.lhandle { position: absolute; padding: 0; background: none; border: 1px dashed rgb(255 255 255 / 0.7); border-radius: 2px; cursor: move; touch-action: none; }
+.lhandle::before { content: ""; position: absolute; inset: -5px; }
+.lhandle:hover { border-color: #fff; }
+.lhandle.on { border-style: solid; border-color: var(--primary); }
+.lgrip { position: absolute; right: -6px; bottom: -6px; z-index: 1; width: 12px; height: 12px; background: var(--primary); border: 1px solid #fff; border-radius: 2px; cursor: nwse-resize; touch-action: none; }
+.lgrip::before { content: ""; position: absolute; inset: -5px; }
+.lpart { align-self: flex-start; }
+.lchips button { padding: 2px var(--sm); background: none; color: var(--mute); border: 1px solid var(--hairline-strong); border-radius: var(--r-sm); cursor: pointer; }
+.lchips button.on { background: var(--sel); color: var(--ink); border-color: var(--primary-deep); }
+.lchips { display: flex; flex-wrap: wrap; align-items: center; gap: var(--xs); }
+.ltab { display: flex; flex-direction: column; gap: var(--md); }
+.lrow { display: grid; grid-template-columns: minmax(96px, 11em) minmax(0, 1fr); gap: var(--md); align-items: center; }
+.lrow .mfield { justify-content: flex-start; }
+.lrow .dd-trigger { width: 100%; }
+.lsecs { width: 8ch; flex: none; text-align: left; border-color: var(--hairline-strong); }
+.lhint, .lnote { font-size: 12px; }
+.lnote { margin: 0; }
+.lpos { font-variant-numeric: tabular-nums; font-weight: 500; white-space: pre; }
+.lpos .muted { font-weight: 400; }
+.lbg { display: flex; flex-direction: column; gap: var(--md); }
+.lbgcanvas { display: block; width: 100%; max-width: 640px; margin: 0 auto; aspect-ratio: 1600 / 720; border: 1px solid var(--hairline-strong); border-radius: var(--r-sm); cursor: grab; touch-action: none; user-select: none; }
+.lbgcanvas:active { cursor: grabbing; }
+/* Stands in for the preview until the first picture arrives: a soft sweep, still when motion is reduced. */
+.lskel { position: absolute; inset: 0; background: linear-gradient(100deg, transparent 30%, rgb(127 127 127 / 0.16) 50%, transparent 70%) 0 0 / 250% 100%; animation: lsweep 1.4s ease-in-out infinite; }
+@keyframes lsweep { from { background-position: 100% 0; } to { background-position: -100% 0; } }
+@media (prefers-reduced-motion: reduce) { .lskel { animation: none; background: rgb(127 127 127 / 0.08); } }
+/* The core's preview is the LCD on top and the same without its cards below; Edit mode shows the lower half. */
+.lpreview .lshot { position: absolute; left: 0; top: 0; width: 100%; height: 200%; }
+.lpreview .lshot.bare { transform: translateY(-50%); }
+.ledit { justify-content: center; margin-top: var(--md); }

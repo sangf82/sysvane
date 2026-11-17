@@ -10,6 +10,8 @@ pub enum DeviceId {
     Fake,
     /// A DDC/CI monitor, numbered in the order Windows listed them at the last scan.
     Monitor(u8),
+    /// The Levita Vision LCD. Off until `ControlId::Enable` turns it on.
+    Lcd,
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Debug)]
@@ -19,6 +21,7 @@ pub enum ControlId {
     /// 0 to 100. The fake device refuses anything else.
     Level,
     /// Monitor settings. The value is checked against the maximum the monitor reports.
+    /// LCD: brightness 0 to 100.
     Brightness,
     Contrast,
     ColorPreset,
@@ -26,10 +29,13 @@ pub enum ControlId {
     GreenGain,
     BlueGain,
     /// Apply the profile named by a `Text` value. Only the setting's own codes are written.
+    /// LCD: shows the theme named by the `Text`; `Device.profiles` lists them.
     Profile,
     /// Save the monitor's current settings as a profile named by a `Text` value.
+    /// LCD: saves the shown theme (with moved cards and background) as a local theme of that name.
     SaveProfile,
     /// Core: detect monitors again (`Bool(true)`), for one plugged in or woken after the core started.
+    /// LCD: reads the themes folder again (`Bool(true)`), after a theme folder was copied in.
     Scan,
     /// Resolution and refresh rate as `Text("2560x1440@165")`, one of `Device.modes`. Temporary until kept.
     DisplayMode,
@@ -53,6 +59,23 @@ pub enum ControlId {
     /// A monitor image setting by VCP code, for a code the monitor lists beyond the named ones, such as
     /// volume or 6-axis saturation. A percentage of its maximum; the core takes only listed, allowlisted codes.
     Vcp(u8),
+    /// LCD: `Bool` turns the module on or off and keeps the choice. Off is the default and nothing is sent.
+    Enable,
+    /// LCD: seconds between themes of the carousel, `Int` 0 (off) or 5 to 3600.
+    Carousel,
+    /// LCD: the carousel themes as `Text` names joined by commas; each must exist.
+    CarouselThemes,
+    /// LCD: a background image or GIF as `Text`, a path relative to the themes folder.
+    Background,
+    /// LCD: `Text` with the absolute path of an image the user picked. The core opens it itself, accepts only a local png, jpg or gif of
+    /// up to 8 MB, copies it into its themes folder and makes it the background; it needs write access there (administrator).
+    ImportBackground,
+    /// LCD: `Text("card,x,y")` moves a card of the shown theme; `Text("card,x,y,size")` also sets its font size (8 to 400).
+    MoveCard,
+    /// LCD: a lease, not a switch. `Bool(true)` keeps the preview on for about 10 s; the UI repeats it about every 4 s,
+    /// so a UI that died stops it. `Bool(false)` ends it now. The core then renders (the device stays closed unless `Enable` is on)
+    /// and writes a small preview file, up to about five times a second.
+    Preview,
 }
 
 #[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
