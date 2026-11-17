@@ -52,6 +52,12 @@ const MORE_COLOUR: Slide[] = [
   vcp(0xa0, "Magenta hue"),
 ];
 
+// Core label keys (vcp.rs) for the generic extras; the ones above already have their own rows and are skipped.
+const EXTRA_LABEL: Record<string, Msg> = { sharpness: "Sharpness", saturation: "Saturation", hue: "Hue", display_mode: "Picture mode", volume: "Volume" };
+const EXTRA_MODE: Record<number, Msg> = { 0: "Standard", 1: "Productivity", 2: "Mixed", 3: "Movie", 4: "User defined", 5: "Games", 6: "Sports", 7: "Professional", 0xa: "Demonstration", 0xf0: "Dynamic contrast" };
+const SHOWN_ABOVE = new Set([...MORE_PICTURE, ...MORE_COLOUR].map(({ id }) => (id as { vcp: number }).vcp));
+const modeName = (n: number) => (EXTRA_MODE[n] ? t(EXTRA_MODE[n]) : t("Mode {n}", { n }));
+
 // MCCS colour presets. A monitor ignores one it lacks, and the next read shows what it kept.
 const presets = () => ["sRGB", t("Native"), "4000K", "5000K", "6500K", "7500K", "8200K", "9300K", "10000K", "11500K", t("User {n}", { n: 1 }), t("User {n}", { n: 2 }), t("User {n}", { n: 3 })];
 
@@ -247,7 +253,8 @@ function Settings({ d, tab, setTab }: { d: Device; tab: Tab; setTab: (t: Tab) =>
   const gpuChanged = gpuColour && GPU.some(({ id }) => num(d, id) !== GPU_NEUTRAL[id as string]);
   // Both stay in force; the switch only picks which one is shown. The card's own when nothing was picked.
   const shownSource = source ?? (!ddcColour || gpuChanged ? "gpu" : "monitor");
-  const hasAdvanced = ddcColour || gpuColour || MORE_PICTURE.some(({ id }) => num(d, id) != null);
+  const extras = (d.extras ?? []).filter((x) => !SHOWN_ABOVE.has(x.code) && num(d, { vcp: x.code }) != null);
+  const hasAdvanced = ddcColour || gpuColour || MORE_PICTURE.some(({ id }) => num(d, id) != null) || extras.length > 0;
   const shown: Tab = hasAdvanced ? tab : "general";
   const tabs: Tab[] = ["general", "advanced"];
   // Arrow keys move and select, as in the device list.
@@ -374,6 +381,29 @@ function Settings({ d, tab, setTab }: { d: Device; tab: Tab; setTab: (t: Tab) =>
             <span className="muted">{t("Set in the monitor over DDC/CI")}</span>
           </div>
           {sliders(MORE_PICTURE)}
+        </div>
+      )}
+      {shown === "advanced" && read && extras.length > 0 && (
+        <div className="mpanel">
+          <div className="sechead">
+            <Glyph name="sun" size={16} />
+            <h2>{t("More controls")}</h2>
+            <span className="muted">{t("Set in the monitor over DDC/CI")}</span>
+          </div>
+          {extras.map((x) => {
+            const id: ControlId = { vcp: x.code };
+            const v = num(d, id)!;
+            const label = EXTRA_LABEL[x.label] ? t(EXTRA_LABEL[x.label]) : x.label;
+            if (x.kind === "range") return <Slider key={x.code} label={label} value={v} send={(n) => send(id, n)} />;
+            const values = x.values.includes(v) ? x.values : [...x.values, v];
+            const name = (n: number) => (x.label === "display_mode" ? modeName(n) : String(n));
+            return (
+              <div className="mslider" key={x.code}>
+                <span>{label}</span>
+                <Dropdown label={label} value={String(v)} onChange={(s) => send(id, Number(s))} options={values.map((n) => ({ value: String(n), label: name(n) }))} />
+              </div>
+            );
+          })}
         </div>
       )}
       </div>
