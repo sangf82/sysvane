@@ -11,7 +11,7 @@ import { type Msg, resolved, t, useLang } from "./lib/i18n";
 import { RES, cpuTemp } from "./lib/metrics";
 import { Overview } from "./pages/Overview";
 import { Performance } from "./pages/Performance";
-import { Displays } from "./pages/Displays";
+import { Devices } from "./pages/Devices";
 import { Processes } from "./pages/Processes";
 import { Settings } from "./pages/Settings";
 import { getState, subscribe } from "./lib/store";
@@ -22,13 +22,13 @@ import { PROTOCOL } from "./wire";
 import { Icon, type IconName } from "./components/layout";
 import "./styles.css";
 
-type Page = "overview" | "performance" | "processes" | "displays" | "settings";
+type Page = "overview" | "performance" | "processes" | "devices" | "settings";
 
 const NAV: { page: Page; label: Msg; icon: IconName }[] = [
   { page: "overview", label: "Overview", icon: "overview" },
   { page: "performance", label: "Performance", icon: "performance" },
   { page: "processes", label: "Processes", icon: "processes" },
-  { page: "displays", label: "Displays", icon: "displays" },
+  { page: "devices", label: "Devices", icon: "devices" },
 ];
 
 /** Brand symbol (branding/logo/kit/sysvane-symbol.svg); the CSS breathes its opacity. */
@@ -201,7 +201,7 @@ export default function App() {
             <div className={st.connected ? "reveal" : "reveal stale"}>
               <AnimatePresence mode="wait" initial={false}>
                 <motion.div key={page} initial={{ opacity: 0 }} animate={{ opacity: 1, transition: transition.panelIn }} exit={{ opacity: 0, transition: transition.panelOut }}>
-                  {page === "overview" ? <Overview s={s} h={st.hist} open={open} /> : page === "performance" ? <Performance s={s} h={st.hist} sel={resource} setSel={setResource} /> : page === "processes" ? <Processes list={s.processes} /> : page === "displays" ? <Displays devices={s.devices} /> : <Settings update={update} recheck={recheck} devices={s.devices} />}
+                  {page === "overview" ? <Overview s={s} h={st.hist} open={open} /> : page === "performance" ? <Performance s={s} h={st.hist} sel={resource} setSel={setResource} /> : page === "processes" ? <Processes list={s.processes} /> : page === "devices" ? <Devices devices={s.devices} /> : <Settings update={update} recheck={recheck} devices={s.devices} />}
                 </motion.div>
               </AnimatePresence>
             </div>

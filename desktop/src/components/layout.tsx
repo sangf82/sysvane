@@ -15,7 +15,7 @@ const ICONS = {
   overview: LayoutDashboardIcon,
   performance: ActivityIcon,
   processes: ListIcon,
-  displays: MonitorIcon,
+  devices: MonitorIcon,
   down: ArrowDownIcon,
   up: ArrowUpIcon,
   sortDesc: ChevronDownIcon,

@@ -192,7 +192,9 @@ function DeviceList({ all, current, pick, width, setWidth }: { all: Device[]; cu
   );
 }
 
-function Settings({ d }: { d: Device }) {
+type Tab = "general" | "advanced";
+
+function Settings({ d, tab, setTab }: { d: Device; tab: Tab; setTab: (t: Tab) => void }) {
   const [error, setError] = useState<string | null>(null);
   const [picked, setProfile] = useState("");
   // The list arrives after the first read, so the choice falls back to its first entry until one is picked.
@@ -245,6 +247,18 @@ function Settings({ d }: { d: Device }) {
   const gpuChanged = gpuColour && GPU.some(({ id }) => num(d, id) !== GPU_NEUTRAL[id as string]);
   // Both stay in force; the switch only picks which one is shown. The card's own when nothing was picked.
   const shownSource = source ?? (!ddcColour || gpuChanged ? "gpu" : "monitor");
+  const hasAdvanced = ddcColour || gpuColour || MORE_PICTURE.some(({ id }) => num(d, id) != null);
+  const shown: Tab = hasAdvanced ? tab : "general";
+  const tabs: Tab[] = ["general", "advanced"];
+  // Arrow keys move and select, as in the device list.
+  const tabKeys = (e: React.KeyboardEvent<HTMLElement>) => {
+    const k = ({ ArrowRight: 1, ArrowLeft: -1 } as Record<string, number>)[e.key];
+    if (!k) return;
+    e.preventDefault();
+    const next = tabs[(tabs.indexOf(shown) + k + tabs.length) % tabs.length];
+    setTab(next);
+    e.currentTarget.querySelector<HTMLElement>(`#mtab-${next}`)?.focus();
+  };
   return (
     <section className="mgroups" aria-label={d.name}>
       {!read && !d.error && <p className="muted">{t("Reading the monitor…")}</p>}
@@ -265,7 +279,17 @@ function Settings({ d }: { d: Device }) {
           </div>
         </div>
       )}
-      {read && now && d.modes.length > 0 && (
+      {read && hasAdvanced && (
+        <div className="seg" role="tablist" aria-label={t("Monitor settings")} onKeyDown={tabKeys}>
+          {tabs.map((id) => (
+            <button key={id} id={`mtab-${id}`} role="tab" className={shown === id ? "on" : ""} aria-selected={shown === id} aria-controls="mtabpanel" tabIndex={shown === id ? 0 : -1} onClick={() => setTab(id)}>
+              {id === "general" ? t("General") : t("Advanced")}
+            </button>
+          ))}
+        </div>
+      )}
+      <div id="mtabpanel" className="mgroups" role={hasAdvanced ? "tabpanel" : undefined} aria-labelledby={hasAdvanced ? `mtab-${shown}` : undefined}>
+      {shown === "general" && read && now && d.modes.length > 0 && (
         <div className="mpanel">
           <div className="sechead">
             <Glyph name="monitor" size={16} />
@@ -289,7 +313,7 @@ function Settings({ d }: { d: Device }) {
           )}
         </div>
       )}
-      {read && num(d, "brightness") != null && (
+      {shown === "general" && read && num(d, "brightness") != null && (
         <div className="mpanel">
           <div className="sechead">
             <Glyph name="sun" size={16} />
@@ -297,10 +321,9 @@ function Settings({ d }: { d: Device }) {
             <span className="muted">{t("Set in the monitor over DDC/CI")}</span>
           </div>
           {sliders(PICTURE)}
-          {sliders(MORE_PICTURE)}
         </div>
       )}
-      {read && (ddcColour || gpuColour) && (
+      {shown === "advanced" && read && (ddcColour || gpuColour) && (
         <div className="mpanel">
           <div className="sechead">
             <Glyph name="palette" size={16} />
@@ -343,7 +366,18 @@ function Settings({ d }: { d: Device }) {
           )}
         </div>
       )}
-      {why && <p className="problem" role="alert">{t("Could not change this: {why}", { why })}</p>}
+      {shown === "advanced" && read && MORE_PICTURE.some(({ id }) => num(d, id) != null) && (
+        <div className="mpanel">
+          <div className="sechead">
+            <Glyph name="sun" size={16} />
+            <h2>{t("Picture")}</h2>
+            <span className="muted">{t("Set in the monitor over DDC/CI")}</span>
+          </div>
+          {sliders(MORE_PICTURE)}
+        </div>
+      )}
+      </div>
+      {why &&<p className="problem" role="alert">{t("Could not change this: {why}", { why })}</p>}
       {/* The core reverts on its own when the countdown ends, even if this window is on the blank screen. */}
       <Alert open={left != null} onClose={() => send("keep_display_mode", false)} title={t("Keep these display settings?")} closeLabel={t("Revert")} confirm={{ label: t("Keep changes"), busy: false, onClick: () => send("keep_display_mode", true) }}>
         {t("The display goes back to the previous settings in {n} s.", { n: left ?? 0 })}
@@ -352,12 +386,19 @@ function Settings({ d }: { d: Device }) {
   );
 }
 
+/** A device category comes from its kind; a new kind (mouse, keyboard) is one more line here. */
+const CATEGORIES: { title: Msg; has: (d: Device) => boolean }[] = [
+  { title: "Display", has: isMonitor },
+  { title: "Cooling", has: isLcd },
+];
+
 /** Monitors over DDC/CI: one card per monitor, settings for the selected one. The core checks every value; this page only sends what the user picked. */
-export function Displays({ devices }: { devices: Device[] }) {
+export function Devices({ devices }: { devices: Device[] }) {
   const monitors = devices.filter(isMonitor);
   const [sel, setSel] = useState<string | null>(null);
   const [listW, setListW] = usePersisted("sysvane.devices.width", 200);
   const [scanning, setScanning] = useState(false);
+  const [tab, setTab] = useState<Tab>("general");
   // The cooler's LCD is one more device, listed after the monitors.
   const lcd = devices.find(isLcd);
   const all = lcd ? [...monitors, lcd] : monitors;
@@ -382,7 +423,7 @@ export function Displays({ devices }: { devices: Device[] }) {
     <div className="page" style={current && all.length > 1 ? { maxWidth: `calc(var(--page-max) + ${listW}px + var(--lg))` } : undefined}>
       <div className="row">
         <div className="phead">
-          <h1>{t("Displays")}</h1>
+          <h1>{t("Devices")}</h1>
           <p className="muted">{t("Changes go straight to the monitor and stay there. SysVane never switches the input, turns a monitor off or resets it.")}</p>
         </div>
         <button className="btn" disabled={scanning} onClick={scan}>
@@ -394,13 +435,12 @@ export function Displays({ devices }: { devices: Device[] }) {
           {all.length > 1 && <DeviceList all={all} current={current} pick={setSel} width={listW} setWidth={setListW} />}
           <div className="dmain">
             {monitors.length === 0 && <p className="muted">{t("No monitor answers over DDC/CI. Turn on DDC/CI in the monitor's own menu, then press Scan.")}</p>}
-            {current === lcd ? <LcdSettings key={key(current)} d={current} /> : <Settings key={key(current)} d={current} />}
+            {current === lcd ? <LcdSettings key={key(current)} d={current} /> : <Settings key={key(current)} d={current} tab={tab} setTab={setTab} />}
           </div>
         </div>
       ) : all.length > 1 ? (
-        <div role="radiogroup" aria-label={t("Displays")} className="landing" onKeyDown={arrows(false)}>
-          {group(t("Monitors"), monitors)}
-          {group(t("Cooler (USB)"), lcd ? [lcd] : [])}
+        <div role="radiogroup" aria-label={t("Devices")} className="landing" onKeyDown={arrows(false)}>
+          {CATEGORIES.map((c) => group(t(c.title), all.filter(c.has)))}
         </div>
       ) : (
         <p className="muted">{t("No monitor answers over DDC/CI. Turn on DDC/CI in the monitor's own menu, then press Scan.")}</p>
