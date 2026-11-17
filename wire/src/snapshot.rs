@@ -42,10 +42,32 @@ pub struct Device {
     pub modes: Vec<String>,
     /// Colour presets (MCCS 1..=13) `ControlId::ColorPreset` lists. Empty: the device lists none.
     pub presets: Vec<u16>,
+    /// Monitor settings the capability scan found beyond the named controls, set with `ControlId::Vcp(code)`.
+    pub extras: Vec<Extra>,
     /// LCD only: the cards of the shown theme, in the order `ControlId::MoveCard` numbers them. At most 32.
     pub cards: Vec<LcdCard>,
     /// A command or read is running on the device now, such as a profile being written.
     pub busy: bool,
+}
+
+/// A generic monitor setting: its value is the `Control` with id `Vcp(code)`.
+#[derive(Serialize, Clone, PartialEq, Debug)]
+pub struct Extra {
+    pub code: u8,
+    /// English key such as `sharpness`; the UI translates it.
+    pub label: String,
+    pub kind: ExtraKind,
+    /// List: the raw values the monitor declares, in its order. Empty for a range.
+    pub values: Vec<u16>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Debug)]
+#[serde(rename_all = "lowercase")]
+pub enum ExtraKind {
+    /// The control value is 0 to 100, a percentage of the monitor's maximum.
+    Range,
+    /// The control value is one of `values`.
+    List,
 }
 
 #[derive(Serialize, Clone, PartialEq, Debug)]

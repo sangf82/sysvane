@@ -55,7 +55,7 @@ impl Profile {
             })
             .collect();
         entries.sort_by_key(|&(code, _)| match code {
-            vcp::PICTURE_MODE => 0,
+            vcp::PICTURE_MODE | vcp::DISPLAY_MODE => 0,
             // A colour-temperature request can switch some scalers to their temperature mode, so it goes
             // before the preset, never between the preset and the gains.
             0x0C => 1,
@@ -68,7 +68,8 @@ impl Profile {
     /// Writes every allowlisted entry to a monitor of `model` and skips the rest (read-only codes a capture
     /// recorded, model-specific codes from another model). Writing nothing, or any write failing, is an
     /// error. A code this monitor does not support is skipped.
-    pub fn apply(&self, bus: &mut dyn Bus, model: Option<&str>) -> Result<(), String> {
+    pub fn apply(&self, bus: &mut dyn Bus, caps: &vcp::Caps) -> Result<(), String> {
+        let model = caps.model.as_deref();
         let same_model = self.model.is_some() && self.model.as_deref() == model;
         let mut written = 0;
         let mut errors = Vec::new();
@@ -77,7 +78,7 @@ impl Profile {
             .into_iter()
             .filter(|(c, _)| vcp::writable(*c) && (same_model || !vcp::model_specific(*c)))
         {
-            match vcp::write(bus, code, value) {
+            match vcp::write(bus, caps, code, value) {
                 Ok(()) => written += 1,
                 Err(vcp::WriteError::Unsupported(_)) => {}
                 Err(e) => errors.push(e.to_string()),
@@ -212,6 +213,13 @@ mod tests {
     use super::*;
     use crate::modules::monitor::vcp::{BLUE, BRIGHTNESS, Fake, PRESET, RED};
 
+    fn caps(model: Option<&str>) -> vcp::Caps {
+        vcp::Caps {
+            model: model.map(str::to_owned),
+            ..Default::default()
+        }
+    }
+
     fn profile(settings: &str) -> Profile {
         Profile::parse(&format!(
             r#"{{"schema":1,"name":"t","settings":{settings}}}"#
@@ -226,7 +234,7 @@ mod tests {
             for code in [0x60, 0xD6, 0xC6] {
                 bus.values.insert(code, (1, 255));
             }
-            let _ = p.apply(&mut bus, Some("CVTE"));
+            let _ = p.apply(&mut bus, &caps(Some("CVTE")));
             assert!(
                 bus.writes.iter().all(|(c, _)| vcp::writable(*c)),
                 "{}: {:?}",
@@ -241,10 +249,31 @@ mod tests {
         let mut bus = Fake::monitor();
         let mut p = profile(r#"{"0x16":47,"0x10":70,"0x14":11,"0xB6":1,"0x1A":51}"#);
         p.model = Some("AL258Q".into());
-        p.apply(&mut bus, Some("AL258Q")).unwrap();
+        p.apply(&mut bus, &caps(Some("AL258Q"))).unwrap();
         assert_eq!(bus.writes[..2], [(vcp::PICTURE_MODE, 1), (PRESET, 11)]);
         assert_eq!(bus.values[&RED].0, 47);
         assert_eq!(bus.values[&BLUE].0, 51);
+    }
+
+    #[test]
+    fn display_mode_and_picture_mode_are_written_before_the_preset_and_the_rest() {
+        let p = profile(r#"{"0x10":70,"0x87":50,"0xDC":3,"0x14":11,"0x0C":6500,"0xB6":1}"#);
+        let order: Vec<u8> = p.entries().into_iter().map(|(c, _)| c).collect();
+        assert_eq!(order, [0xB6, 0xDC, 0x0C, 0x14, 0x10, 0x87]);
+        let mut bus = Fake::monitor();
+        bus.values.insert(vcp::DISPLAY_MODE, (0, 5));
+        let mut caps = caps(Some("X"));
+        caps.values.insert(vcp::DISPLAY_MODE, vec![0, 3]);
+        p.apply(&mut bus, &caps).unwrap();
+        assert_eq!(
+            bus.writes[0],
+            (vcp::DISPLAY_MODE, 3),
+            "0xB6 is model specific, 0x0C unread"
+        );
+        assert!(
+            bus.writes.iter().all(|w| w.0 != 0x87),
+            "0x87 not read: skipped, not guessed"
+        );
     }
 
     #[test]
@@ -256,7 +285,7 @@ mod tests {
             let mut p = p.clone();
             p.model = profile_model.map(str::to_owned);
             let mut bus = Fake::monitor();
-            p.apply(&mut bus, monitor_model).unwrap();
+            p.apply(&mut bus, &caps(monitor_model)).unwrap();
             assert_eq!(
                 bus.writes,
                 [(PRESET, 11)],
@@ -273,7 +302,7 @@ mod tests {
         assert_eq!(p.settings["0x10"], 70, "stored as a percentage");
         assert_eq!(p.settings["0x14"], 5, "a list code stays raw");
         let mut narrow = Fake::monitor();
-        p.apply(&mut narrow, None).unwrap();
+        p.apply(&mut narrow, &caps(None)).unwrap();
         assert_eq!(narrow.values[&BRIGHTNESS].0, 70);
     }
 
@@ -283,7 +312,7 @@ mod tests {
             profile(r#"{"0x10":"high","16":5,"0xZZ":1,"0x12":-3,"0x14":70000,"0x04":1,"0x60":15}"#);
         assert!(p.entries().iter().all(|(c, _)| [0x04, 0x60].contains(c)));
         let mut bus = Fake::monitor();
-        assert!(p.apply(&mut bus, None).is_err());
+        assert!(p.apply(&mut bus, &caps(None)).is_err());
         assert!(bus.writes.is_empty());
         assert!(Profile::parse(r#"{"schema":2,"name":"x","settings":{}}"#).is_err());
         assert!(Profile::parse(r#"{"name":"x","monitors":[]}"#).is_err());
@@ -294,7 +323,7 @@ mod tests {
         let mut bus = Fake::monitor();
         bus.broken.push(RED);
         let e = profile(r#"{"0x10":60,"0x16":40}"#)
-            .apply(&mut bus, None)
+            .apply(&mut bus, &caps(None))
             .unwrap_err();
         assert!(e.contains("no reply"), "{e}");
         assert_eq!(bus.values[&BRIGHTNESS].0, 60, "the other write still lands");

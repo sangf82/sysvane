@@ -41,6 +41,10 @@ pub trait Module: Send + 'static {
     fn presets(&self) -> Vec<u16> {
         Vec::new()
     }
+    /// Generic settings the device offers beyond its named controls. Empty when it has none.
+    fn extras(&self) -> Vec<sysvane_wire::Extra> {
+        Vec::new()
+    }
     /// LCD only: the cards of the theme on screen.
     fn cards(&self) -> Vec<sysvane_wire::LcdCard> {
         Vec::new()
@@ -73,6 +77,7 @@ struct Shared {
     profiles: Vec<String>,
     modes: Vec<String>,
     presets: Vec<u16>,
+    extras: Vec<sysvane_wire::Extra>,
     cards: Vec<sysvane_wire::LcdCard>,
     error: Option<String>,
     /// Start of the call in progress, if any.
@@ -143,12 +148,13 @@ impl Host {
                 if let Err(e) = &result {
                     crate::system::log::error(&format!("{id:?}: {e}"));
                 }
-                let (name, controls, profiles, modes, presets, cards) = (
+                let (name, controls, profiles, modes, presets, extras, cards) = (
                     module.name(),
                     module.controls(),
                     module.profiles(),
                     module.modes(),
                     module.presets(),
+                    module.extras(),
                     module.cards(),
                 );
                 let mut s = state.lock().unwrap();
@@ -157,6 +163,7 @@ impl Host {
                 s.profiles = profiles;
                 s.modes = modes;
                 s.presets = presets;
+                s.extras = extras;
                 s.cards = cards;
                 // A quiet tick keeps the last error on show; only its own failure replaces it.
                 if !(tick && result.is_ok()) {
@@ -208,6 +215,7 @@ impl Host {
             profiles: s.profiles.clone(),
             modes: s.modes.clone(),
             presets: s.presets.clone(),
+            extras: s.extras.clone(),
             cards: s.cards.clone(),
             busy: s.busy_since.is_some() && !s.quiet,
         }

@@ -157,6 +157,7 @@ impl Devices {
             profiles: Vec::new(),
             modes: Vec::new(),
             presets: Vec::new(),
+            extras: Vec::new(),
             cards: Vec::new(),
             busy: false,
             status: if error.is_some() {

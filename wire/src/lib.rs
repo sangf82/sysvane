@@ -119,6 +119,12 @@ pub fn sample() -> Snapshot {
             profiles: vec![],
             modes: vec![],
             presets: vec![],
+            extras: vec![Extra {
+                code: 0,
+                label: String::new(),
+                kind: ExtraKind::Range,
+                values: vec![],
+            }],
             cards: vec![LcdCard {
                 kind: String::new(),
                 x: 0,
@@ -179,7 +185,7 @@ mod tests {
                     ty.starts_with("string")
                         || matches!(
                             ty.as_str(),
-                            "TempKind" | "DeviceId" | "ControlId" | "DeviceStatus"
+                            "TempKind" | "DeviceId" | "ControlId" | "DeviceStatus" | "ExtraKind"
                         )
                 }
                 Value::Bool(_) => ty.starts_with("boolean") || ty == "ControlValue",
@@ -216,6 +222,7 @@ mod tests {
             ("Proc", &v["processes"][0]),
             ("Device", &v["devices"][0]),
             ("Control", &v["devices"][0]["controls"][0]),
+            ("Extra", &v["devices"][0]["extras"][0]),
             ("LcdCard", &v["devices"][0]["cards"][0]),
         ] {
             check(&ts, name, value);
@@ -224,7 +231,7 @@ mod tests {
 
     #[test]
     fn commands_are_validated_by_type() {
-        let ok = r#"{"protocol":4,"device":"core","control":"autostart","value":true}"#;
+        let ok = r#"{"protocol":5,"device":"core","control":"autostart","value":true}"#;
         let c: Command = serde_json::from_str(ok).unwrap();
         assert_eq!(
             (c.device, c.control, c.value),
@@ -234,25 +241,25 @@ mod tests {
                 ControlValue::Bool(true)
             )
         );
-        let ok = r#"{"protocol":4,"device":{"monitor":1},"control":"profile","value":"Gaming"}"#;
+        let ok = r#"{"protocol":5,"device":{"monitor":1},"control":"profile","value":"Gaming"}"#;
         let c: Command = serde_json::from_str(ok).unwrap();
         assert_eq!(
             (c.device, c.value),
             (DeviceId::Monitor(1), ControlValue::Text("Gaming".into()))
         );
-        let ok = r#"{"protocol":4,"device":{"monitor":0},"control":{"vcp":98},"value":40}"#;
+        let ok = r#"{"protocol":5,"device":{"monitor":0},"control":{"vcp":98},"value":40}"#;
         assert_eq!(
             serde_json::from_str::<Command>(ok).unwrap().control,
             ControlId::Vcp(0x62)
         );
         for bad in [
-            r#"{"protocol":4,"device":"core","control":"autostart","value":true,"path":"x"}"#,
-            r#"{"protocol":4,"device":"gpu","control":"autostart","value":true}"#,
-            r#"{"protocol":4,"device":{"monitor":256},"control":"brightness","value":1}"#,
-            r#"{"protocol":4,"device":{"monitor":-1},"control":"brightness","value":1}"#,
-            r#"{"protocol":4,"device":"core","control":"format","value":true}"#,
-            r#"{"protocol":4,"device":{"monitor":0},"control":{"vcp":256},"value":1}"#,
-            r#"{"protocol":4,"device":"core","control":"autostart","value":[1]}"#,
+            r#"{"protocol":5,"device":"core","control":"autostart","value":true,"path":"x"}"#,
+            r#"{"protocol":5,"device":"gpu","control":"autostart","value":true}"#,
+            r#"{"protocol":5,"device":{"monitor":256},"control":"brightness","value":1}"#,
+            r#"{"protocol":5,"device":{"monitor":-1},"control":"brightness","value":1}"#,
+            r#"{"protocol":5,"device":"core","control":"format","value":true}"#,
+            r#"{"protocol":5,"device":{"monitor":0},"control":{"vcp":256},"value":1}"#,
+            r#"{"protocol":5,"device":"core","control":"autostart","value":[1]}"#,
             r#"{"device":"core","control":"autostart","value":true}"#,
         ] {
             assert!(serde_json::from_str::<Command>(bad).is_err(), "{bad}");

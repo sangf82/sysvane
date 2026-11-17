@@ -17,7 +17,7 @@ use mode::Mode;
 use profile::{Profile, Store};
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
-use sysvane_wire::{Control, ControlId, ControlValue, DeviceId};
+use sysvane_wire::{Control, ControlId, ControlValue, DeviceId, Extra, ExtraKind};
 use vcp::Bus;
 
 const CONTROLS: [(ControlId, u8); 6] = [
@@ -215,16 +215,17 @@ impl<B: Bus> Monitor<B> {
     }
 
     /// The named controls, then every other code the monitor lists that is kept as a percentage, such as
-    /// volume or 6-axis saturation. shortcut: 0x0C and picture mode are left out (a raw range, a model's own
-    /// values); add them when the UI can show a raw range.
+    /// volume or 6-axis saturation. A labelled code only: 0x0C and picture mode are left out (a raw range, a
+    /// model's own values), and a `vcp::listed` code needs declared values to pick from.
     fn list(&self) -> Vec<(ControlId, u8)> {
         let extra = self
             .caps
             .values
-            .keys()
-            .copied()
-            .filter(|&c| vcp::scaled(c) && !CONTROLS.iter().any(|&(_, n)| n == c))
-            .map(|c| (ControlId::Vcp(c), c));
+            .iter()
+            .filter(|&(&c, declared)| {
+                vcp::offered(c, declared) && !CONTROLS.iter().any(|&(_, n)| n == c)
+            })
+            .map(|(&c, _)| (ControlId::Vcp(c), c));
         CONTROLS.into_iter().chain(extra).collect()
     }
 
@@ -326,6 +327,27 @@ impl<B: Bus> Module for Monitor<B> {
         ddc.chain(mode).chain(turn).chain(gpu).chain(left).collect()
     }
 
+    fn extras(&self) -> Vec<Extra> {
+        self.list()
+            .into_iter()
+            .filter(|(id, code)| matches!(id, ControlId::Vcp(_)) && self.values.contains_key(code))
+            .filter_map(|(_, code)| {
+                let declared = self.caps.values.get(&code).map_or(&[][..], Vec::as_slice);
+                let (kind, values) = if vcp::listed(code) {
+                    (ExtraKind::List, declared.to_vec())
+                } else {
+                    (ExtraKind::Range, Vec::new())
+                };
+                Some(Extra {
+                    code,
+                    label: vcp::label(code)?.to_owned(),
+                    kind,
+                    values,
+                })
+            })
+            .collect()
+    }
+
     fn modes(&self) -> Vec<String> {
         self.modes.iter().map(Mode::to_string).collect()
     }
@@ -386,8 +408,7 @@ impl<B: Bus> Module for Monitor<B> {
         let result = match control {
             ControlId::Profile => {
                 let name = Self::text(value)?;
-                let model = self.caps.model.as_deref();
-                self.store.get(&name)?.apply(&mut self.bus, model)
+                self.store.get(&name)?.apply(&mut self.bus, &self.caps)
             }
             ControlId::SaveProfile => {
                 let name = Self::text(value)?;
@@ -406,7 +427,8 @@ impl<B: Bus> Module for Monitor<B> {
                     return Err("a monitor setting is a whole number".to_owned());
                 };
                 let n = u16::try_from(n).map_err(|_| format!("{n} is out of range"))?;
-                let result = vcp::write(&mut self.bus, code, n).map_err(|e| e.to_string());
+                let result =
+                    vcp::write(&mut self.bus, &self.caps, code, n).map_err(|e| e.to_string());
                 // One setting reads back only itself (each DDC read is ~50 ms); a preset can move the
                 // gains, so it reads everything.
                 if code != vcp::PRESET {
@@ -667,6 +689,59 @@ mod tests {
             );
         }
         assert_eq!(m.bus.writes, [(0x62, 50)]);
+    }
+
+    #[test]
+    fn extras_say_their_kind_and_a_list_takes_only_declared_values() {
+        let mut m = monitor();
+        m.bus.caps = Some("(vcp(10 87(01 02) 72(78 8C) 8A DC(00 03 05) E0 F0(01 02)))".into());
+        for (code, v) in [
+            (0x87, (2, 5)),
+            (0x72, (120, 255)),
+            (0x8A, (50, 100)),
+            (0xDC, (0, 5)),
+            (0xE0, (1, 1)),
+        ] {
+            m.bus.values.insert(code, v);
+        }
+        m.start().unwrap();
+        let kinds: Vec<_> = m
+            .extras()
+            .into_iter()
+            .map(|e| (e.code, e.label, e.kind, e.values))
+            .collect();
+        assert_eq!(
+            kinds,
+            [
+                (0x8A, "saturation".to_owned(), ExtraKind::Range, vec![]),
+                (
+                    0xDC,
+                    "display_mode".to_owned(),
+                    ExtraKind::List,
+                    vec![0, 3, 5]
+                ),
+            ],
+            "gamma, unknown codes and sharpness with a declared list stay hidden"
+        );
+        assert_eq!(value(&m, ControlId::Vcp(0x8A)), Some(ControlValue::Int(50)));
+        assert!(m.set(ControlId::Vcp(0x87), ControlValue::Int(50)).is_err());
+        assert_eq!(value(&m, ControlId::Vcp(0xDC)), Some(ControlValue::Int(0)));
+        assert!(
+            m.set(ControlId::Vcp(0x72), ControlValue::Int(120)).is_err(),
+            "gamma is not written"
+        );
+        assert!(
+            m.set(ControlId::Vcp(0xDC), ControlValue::Int(4)).is_err(),
+            "undeclared"
+        );
+        assert!(
+            m.set(ControlId::Vcp(0xE0), ControlValue::Int(1)).is_err(),
+            "unknown code"
+        );
+        assert!(m.bus.writes.is_empty());
+        m.set(ControlId::Vcp(0xDC), ControlValue::Int(3)).unwrap();
+        m.set(ControlId::Vcp(0x8A), ControlValue::Int(100)).unwrap();
+        assert_eq!(m.bus.writes, [(0xDC, 3), (0x8A, 100)]);
     }
 
     #[test]

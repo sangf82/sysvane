@@ -41,8 +41,10 @@ export type ControlValue = boolean | number | string;
 
 export type DeviceStatus = "ok" | "failed";
 
+export type ExtraKind = "range" | "list";
+
 // Protocol version, as `PROTOCOL` in the wire crate.
-export const PROTOCOL = 4;
+export const PROTOCOL = 5;
 
 // Seconds between snapshots, as TICK in the wire crate.
 export const TICK_S = 1;
@@ -152,6 +154,14 @@ export type Control = {
   value: ControlValue;
 };
 
+/** A generic monitor setting; its value is the control with id { vcp: code }. */
+export type Extra = {
+  code: number;
+  label: string;
+  kind: ExtraKind;
+  values: number[];
+};
+
 export type Device = {
   id: DeviceId;
   name: string;
@@ -161,6 +171,7 @@ export type Device = {
   profiles: string[];
   modes: string[];
   presets: number[];
+  extras: Extra[];
   cards: LcdCard[];
   busy: boolean;
 };

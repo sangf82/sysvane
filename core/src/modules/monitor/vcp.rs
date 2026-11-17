@@ -17,26 +17,79 @@ pub const RED: u8 = 0x16;
 pub const GREEN: u8 = 0x18;
 pub const BLUE: u8 = 0x1A;
 
+/// Display mode (MCCS 0xDC, a simple list: standard, movie, games ...): written only as a value the monitor
+/// declares in its capabilities. Gamma (0x72) is a composite, not a list, and is not written.
+pub const DISPLAY_MODE: u8 = 0xDC;
+const LISTED: [u8; 1] = [DISPLAY_MODE];
+/// Sharpness: continuous from MCCS 2.1, an algorithm selector (1..4) in 2.0. A range only when the monitor
+/// declares no value list for it; with a list it is neither offered nor written.
+pub const SHARPNESS: u8 = 0x87;
+
 /// Image settings: colour temperature request, brightness, contrast, preset, RGB gains, 6-axis saturation,
-/// volume, black levels, 6-axis hue, picture mode.
+/// volume, black levels, 6-axis hue, picture mode, then sharpness (0x87), saturation (0x8A), hue (0x90) and
+/// display mode.
 #[rustfmt::skip]
-const WRITABLE: [u8; 24] = [
+const WRITABLE: [u8; 28] = [
     0x0C, BRIGHTNESS, CONTRAST, PRESET, RED, GREEN, BLUE,
     0x59, 0x5A, 0x5B, 0x5C, 0x5D, 0x5E,
     0x62, 0x6C, 0x6E, 0x70,
     0x9B, 0x9C, 0x9D, 0x9E, 0x9F, 0xA0,
     PICTURE_MODE,
+    SHARPNESS, 0x8A, 0x90, DISPLAY_MODE,
 ];
+
+/// English label key of a code the UI may offer as a generic control (the UI translates it). A code
+/// without one stays hidden; 0x0C and picture mode are never generic, and the named controls have their own.
+pub fn label(code: u8) -> Option<&'static str> {
+    Some(match code {
+        0x59 => "saturation_red",
+        0x5A => "saturation_yellow",
+        0x5B => "saturation_green",
+        0x5C => "saturation_cyan",
+        0x5D => "saturation_blue",
+        0x5E => "saturation_magenta",
+        0x62 => "volume",
+        0x6C => "black_level_red",
+        0x6E => "black_level_green",
+        0x70 => "black_level_blue",
+        SHARPNESS => "sharpness",
+        0x8A => "saturation",
+        0x90 => "hue",
+        0x9B => "hue_red",
+        0x9C => "hue_yellow",
+        0x9D => "hue_green",
+        0x9E => "hue_cyan",
+        0x9F => "hue_blue",
+        0xA0 => "hue_magenta",
+        0xDC => "display_mode",
+        _ => return None,
+    })
+}
+
+/// Whether the generic controls offer `code` for a monitor whose capabilities declare `declared` for it.
+pub fn offered(code: u8, declared: &[u16]) -> bool {
+    label(code).is_some()
+        && match code {
+            SHARPNESS => declared.is_empty(),
+            _ if listed(code) => !declared.is_empty(),
+            _ => true,
+        }
+}
+
+/// A code written as one of the values the monitor declares, never as a percentage.
+pub fn listed(code: u8) -> bool {
+    LISTED.contains(&code)
+}
 
 pub fn writable(code: u8) -> bool {
     WRITABLE.contains(&code)
 }
 
 /// Codes kept as a percentage of the monitor's own maximum in the UI and in profiles, so 70 means the same
-/// on a monitor that counts to 100 and one that counts to 255. Lists (preset, picture mode) and the colour
+/// on a monitor that counts to 100 and one that counts to 255. Lists (preset, picture mode, `listed`) and the colour
 /// temperature request (steps of a size the monitor sets) stay raw.
 pub fn scaled(code: u8) -> bool {
-    writable(code) && ![0x0C, PRESET, PICTURE_MODE].contains(&code)
+    writable(code) && ![0x0C, PRESET, PICTURE_MODE].contains(&code) && !listed(code)
 }
 
 /// Codes whose values mean something only on one model: written only by a profile captured on that model.
@@ -171,8 +224,8 @@ impl std::fmt::Display for WriteError {
 
 /// The only way to write a VCP code. `level` is a percentage of the monitor's maximum for a `scaled` code,
 /// the raw value otherwise. Reads the code first, so an unsupported code or a value above the monitor's
-/// own maximum is refused before anything is sent.
-pub fn write(bus: &mut dyn Bus, code: u8, level: u16) -> Result<(), WriteError> {
+/// own maximum is refused before anything is sent. A `listed` code also needs a value from `caps`.
+pub fn write(bus: &mut dyn Bus, caps: &Caps, code: u8, level: u16) -> Result<(), WriteError> {
     if !writable(code) {
         return Err(WriteError::Failed(format!(
             "0x{code:02X} is not a setting SysVane writes"
@@ -182,6 +235,10 @@ pub fn write(bus: &mut dyn Bus, code: u8, level: u16) -> Result<(), WriteError> 
         return Err(WriteError::Failed(format!(
             "0x{code:02X} = {level}% is above 100%"
         )));
+    }
+    let declared = caps.values.get(&code).map_or(&[][..], Vec::as_slice);
+    if code == SHARPNESS && !declared.is_empty() {
+        return Err(WriteError::Unsupported(code));
     }
     let (_, max) = bus.read(code).map_err(|_| WriteError::Unsupported(code))?;
     let value = if scaled(code) {
@@ -193,12 +250,14 @@ pub fn write(bus: &mut dyn Bus, code: u8, level: u16) -> Result<(), WriteError> 
     // and takes 11, User 1). Only the MCCS presets 1 (sRGB) to 13 (User 3) are allowed.
     let allowed = if code == PRESET {
         (1..=PRESETS).contains(&value)
+    } else if listed(code) {
+        declared.contains(&value)
     } else {
         value <= max
     };
     if !allowed {
         return Err(WriteError::Failed(format!(
-            "0x{code:02X} = {value} is above the maximum {max}"
+            "0x{code:02X} = {value} is not a value this monitor takes (maximum {max})"
         )));
     }
     bus.write_raw(code, value)
@@ -303,7 +362,7 @@ mod tests {
             bus.values.insert(code, (1, 255));
             for value in [0, 1, 2, 4, 5, 90] {
                 assert!(
-                    write(&mut bus, code, value).is_err(),
+                    write(&mut bus, &Caps::default(), code, value).is_err(),
                     "0x{code:02X}={value}"
                 );
             }
@@ -320,12 +379,59 @@ mod tests {
     }
 
     #[test]
+    fn a_listed_code_takes_only_a_declared_value() {
+        let caps = Caps::parse("(vcp(DC(00 03)))");
+        let mut bus = Fake::monitor();
+        assert!(write(&mut bus, &caps, DISPLAY_MODE, 3).is_err(), "not read");
+        bus.values.insert(DISPLAY_MODE, (0, 5));
+        assert!(
+            write(&mut bus, &caps, DISPLAY_MODE, 1).is_err(),
+            "undeclared"
+        );
+        assert!(
+            write(&mut bus, &Caps::default(), DISPLAY_MODE, 3).is_err(),
+            "none declared"
+        );
+        write(&mut bus, &caps, DISPLAY_MODE, 3).unwrap();
+        assert_eq!(bus.writes, [(DISPLAY_MODE, 3)]);
+    }
+
+    #[test]
+    fn a_range_code_is_read_first_a_percentage_and_never_a_list() {
+        let mut bus = Fake::monitor();
+        let none = Caps::default();
+        assert!(
+            write(&mut bus, &none, 0x8A, 50).is_err(),
+            "unread: no guessed maximum"
+        );
+        bus.values.insert(SHARPNESS, (2, 5));
+        assert!(write(&mut bus, &none, SHARPNESS, 101).is_err());
+        write(&mut bus, &none, SHARPNESS, 100).unwrap();
+        assert_eq!(bus.writes, [(SHARPNESS, 5)]);
+        let list = Caps::parse("(vcp(87(01 02 03 04)))");
+        assert!(matches!(
+            write(&mut bus, &list, SHARPNESS, 50),
+            Err(WriteError::Unsupported(_))
+        ));
+        assert_eq!(bus.writes.len(), 1);
+    }
+
+    #[test]
     fn a_value_is_checked_against_what_the_monitor_reports() {
         let mut bus = Fake::monitor();
-        assert!(write(&mut bus, BRIGHTNESS, 101).is_err(), "above max");
-        assert!(write(&mut bus, 0x62, 10).is_err(), "volume not reported");
-        assert!(write(&mut bus, 0xE0, 1).is_err(), "manufacturer code");
-        write(&mut bus, BRIGHTNESS, 40).unwrap();
+        assert!(
+            write(&mut bus, &Caps::default(), BRIGHTNESS, 101).is_err(),
+            "above max"
+        );
+        assert!(
+            write(&mut bus, &Caps::default(), 0x62, 10).is_err(),
+            "volume not reported"
+        );
+        assert!(
+            write(&mut bus, &Caps::default(), 0xE0, 1).is_err(),
+            "manufacturer code"
+        );
+        write(&mut bus, &Caps::default(), BRIGHTNESS, 40).unwrap();
         assert_eq!(bus.writes, [(BRIGHTNESS, 40)]);
         assert_eq!(bus.values[&BRIGHTNESS].0, 40);
     }
@@ -334,9 +440,9 @@ mod tests {
     fn a_preset_is_checked_against_the_mccs_list_not_the_reported_maximum() {
         let mut bus = Fake::monitor();
         bus.values.insert(PRESET, (5, 5)); // what the AL258Q reports
-        write(&mut bus, PRESET, 11).unwrap();
-        assert!(write(&mut bus, PRESET, 0).is_err());
-        assert!(write(&mut bus, PRESET, 14).is_err());
+        write(&mut bus, &Caps::default(), PRESET, 11).unwrap();
+        assert!(write(&mut bus, &Caps::default(), PRESET, 0).is_err());
+        assert!(write(&mut bus, &Caps::default(), PRESET, 14).is_err());
         assert_eq!(bus.writes, [(PRESET, 11)]);
     }
 
@@ -344,11 +450,11 @@ mod tests {
     fn a_level_is_a_percentage_of_the_monitors_maximum() {
         let mut bus = Fake::monitor();
         bus.values.insert(BRIGHTNESS, (0, 255));
-        write(&mut bus, BRIGHTNESS, 70).unwrap();
+        write(&mut bus, &Caps::default(), BRIGHTNESS, 70).unwrap();
         assert_eq!(bus.values[&BRIGHTNESS].0, 179);
         assert_eq!(to_percent(179, 255), 70);
-        assert!(write(&mut bus, BRIGHTNESS, 101).is_err());
-        write(&mut bus, PRESET, 11).unwrap();
+        assert!(write(&mut bus, &Caps::default(), BRIGHTNESS, 101).is_err());
+        write(&mut bus, &Caps::default(), PRESET, 11).unwrap();
         assert_eq!(bus.values[&PRESET].0, 11, "a list code stays raw");
         assert_eq!(to_percent(5, 0), 0);
     }
