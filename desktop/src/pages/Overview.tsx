@@ -1,13 +1,13 @@
 import { useEffect, useRef, useState } from "react";
 import { t } from "../lib/i18n";
-import { RES, cpuTemp, diskName, memPercent, netTotals, netsByTraffic, percentOf } from "../lib/metrics";
+import { RES, cpuTemp, diskName, gpuFan, memPercent, netTotals, netsByTraffic, percentOf } from "../lib/metrics";
 import { type History, K } from "../lib/series";
 import { bytes, dur, ghz, pct, rate, temp, watts } from "../lib/format";
 import { Chart, Graph } from "../components/charts";
 import { Flow, Icon, Stats } from "../components/layout";
 import { ProcIcon } from "../components/ProcIcon";
 import { Bar, MemSplit, Meter, heat, heatTemp } from "../components/meters";
-import type { Snapshot } from "../wire";
+import type { Gpu as GpuInfo, Snapshot } from "../wire";
 
 type Open = (resource: string) => void;
 
@@ -90,11 +90,12 @@ function Cpu({ s, h, open }: { s: Snapshot; h: History; open: Open }) {
   );
 }
 
-function Gpu({ s, h, open }: { s: Snapshot; h: History; open: Open }) {
-  const g = s.gpu;
-  if (!g) return null;
+function Gpu({ g, index, count, h, open }: { g: GpuInfo; index: number; count: number; h: History; open: Open }) {
+  const fan = gpuFan(g);
+  const limit = g.power_limit_w && g.power_limit_w > 0 ? g.power_limit_w : null;
+  const footer = [g.clock_gr_mhz != null && `${t("Graphics clock")} ${g.clock_gr_mhz} MHz`, fan && `${t("Fan")} ${fan}`].filter(Boolean).join(" · ");
   return (
-    <Panel title="GPU" sub={g.name} open={() => open(RES.gpu)}>
+    <Panel title={count > 1 ? `GPU ${index + 1}` : "GPU"} sub={g.name} open={() => open(RES.gpu(index))}>
       <Stats
         items={[
           { label: t("Utilization"), value: pct(g.util), big: true },
@@ -102,19 +103,19 @@ function Gpu({ s, h, open }: { s: Snapshot; h: History; open: Open }) {
         ]}
       />
       <Chart title={t("Utilization")} scale="100%">
-        <Graph data={h[K.gpu] ?? []} max={100} />
+        <Graph data={h[K.gpu(index)] ?? []} max={100} />
       </Chart>
       <Meter label={t("Dedicated memory")} value={percentOf(g.mem_used, g.mem_total)} right={of(bytes(g.mem_used), bytes(g.mem_total))} />
       {g.power_w != null &&
-        (g.power_limit_w ? (
-          <Meter label={t("Power")} value={percentOf(g.power_w, g.power_limit_w)} right={t("{a} W of {b} W", { a: g.power_w.toFixed(0), b: g.power_limit_w.toFixed(0) })} />
+        (limit ? (
+          <Meter label={t("Power")} value={percentOf(g.power_w, limit)} right={t("{a} W of {b} W", { a: g.power_w.toFixed(0), b: limit.toFixed(0) })} />
         ) : (
           <p className="row">
             <span>{t("Power")}</span>
             <span className="num">{watts(g.power_w)}</span>
           </p>
         ))}
-      <p className="muted num">{[g.clock_gr_mhz != null && `${t("Graphics clock")} ${g.clock_gr_mhz} MHz`, g.fan_pct != null && `${t("Fan")} ${g.fan_pct}%`].filter(Boolean).join(" · ")}</p>
+      {footer && <p className="muted num">{footer}</p>}
     </Panel>
   );
 }
@@ -292,9 +293,11 @@ export function Overview({ s, h, open }: { s: Snapshot; h: History; open: Open }
           <dd className="num">{dur(s.host.uptime_s)}</dd>
         </dl>
       </header>
-      <div className={`ogrid${s.gpu ? "" : " nogpu"}`}>
+      <div className={`ogrid${s.gpus.length > 0 ? "" : " nogpu"}`}>
         <Cpu s={s} h={h} open={open} />
-        <Gpu s={s} h={h} open={open} />
+        {s.gpus.map((g, i) => (
+          <Gpu key={`${g.name}-${i}`} g={g} index={i} count={s.gpus.length} h={h} open={open} />
+        ))}
         <Memory s={s} h={h} open={open} />
         <Disks s={s} h={h} open={open} />
         <Network s={s} h={h} open={open} />

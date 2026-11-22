@@ -1,6 +1,6 @@
 // Numbers and names derived from a snapshot, so every page reads them the same way.
 
-import type { Disk, Net, Snapshot, Temp } from "../wire";
+import type { Disk, Gpu, Net, Snapshot, Temp } from "../wire";
 
 export const percentOf = (used: number, total: number) => (total ? (used / total) * 100 : 0);
 export const memPercent = (s: Snapshot) => percentOf(s.mem.used, s.mem.total);
@@ -20,11 +20,18 @@ export const netsByTraffic = (s: Snapshot): Net[] => [...s.nets].sort((a, b) => 
 /** "C:" from the mount point "C:\". */
 export const diskName = (d: Disk) => d.mount.replace("\\", "");
 
+/** Short model name for list rows across NVIDIA and AMD GPUs. */
+export const shortGpuName = (name: string) => name.replace(/^(NVIDIA GeForce |AMD Radeon(?:\(TM\))? )/i, "");
+
+/** Formatted fan reading when reported in percent (NVML) or RPM (ADLX). */
+export const gpuFan = (g: Gpu): string | null =>
+  g.fan_pct != null ? `${g.fan_pct}%` : g.fan_rpm != null ? `${g.fan_rpm} RPM` : null;
+
 /** Ids of the things the Performance page can show. The Overview uses them to open one. */
 export const RES = {
   cpu: "cpu",
   mem: "mem",
-  gpu: "gpu",
+  gpu: (i: number) => `gpu:${i}`,
   disk: (d: Disk) => `disk:${d.mount}`,
   net: (n: Net) => `net:${n.name}`,
 };

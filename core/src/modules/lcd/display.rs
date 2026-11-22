@@ -457,6 +457,7 @@ impl<T: Transport> Display<T> {
         let mut t = self.current.theme.clone();
         t.name = name.to_owned();
         if let Some(f) = &self.current.file {
+            use std::io::Read;
             let ext = f.extension().and_then(|e| e.to_str()).unwrap_or("png");
             std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
             let copy = format!("bg.{}", ext.to_ascii_lowercase());
@@ -466,7 +467,16 @@ impl<T: Transport> Display<T> {
                 .canonicalize()
                 .is_ok_and(|d| Some(d) == f.canonicalize().ok());
             if !same {
-                std::fs::copy(f, &to).map_err(|e| e.to_string())?;
+                let mut bytes = Vec::new();
+                std::fs::File::open(f)
+                    .map_err(|e| e.to_string())?
+                    .take(MAX_IMAGE_BYTES + 1)
+                    .read_to_end(&mut bytes)
+                    .map_err(|e| e.to_string())?;
+                if bytes.len() as u64 > MAX_IMAGE_BYTES {
+                    return Err("background file is larger than 8 MB".into());
+                }
+                config::write_atomic(&to, &bytes)?;
             }
             t.background.file = Some(copy);
         }
@@ -512,23 +522,31 @@ impl<T: Transport> Display<T> {
     }
 
     /// Copies an image the user picked into the themes folder and shows it. The path comes from the UI, so the file is checked here:
-    /// a local drive path, a png/jpg/gif by name and by its first bytes, a regular file, at most 8 MB.
+    /// a local drive path without links or alternate streams, a png/jpg/gif by name and by its first bytes, a regular file, at most 8 MB.
     fn import_background(&mut self, from: &str) -> Result<(), String> {
         use std::io::Read;
-        let p = std::path::Path::new(from);
-        // No share path (\\host\x would make Windows reach out to it) and no device path (\\.\x).
-        if !p.is_absolute() || from.starts_with(r"\\") {
-            return Err("pick a file on a local drive".into());
-        }
+        use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        const REPARSE_POINT: u32 = 0x400;
+        let p = validate_local_image_path(from)?;
         let ext = p
             .extension()
             .and_then(|e| e.to_str())
             .map(str::to_ascii_lowercase)
             .filter(|e| matches!(e.as_str(), "png" | "jpg" | "jpeg" | "gif"))
             .ok_or("a background is a png, jpg or gif")?;
-        let f = std::fs::File::open(p).map_err(|e| e.to_string())?;
-        if !f.metadata().map_err(|e| e.to_string())?.is_file() {
-            return Err("pick a file, not a folder".into());
+        // Open without following reparse points so an elevated core cannot be tricked through a symlink.
+        let f = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(&p)
+            .map_err(|e| e.to_string())?;
+        let meta = f.metadata().map_err(|e| e.to_string())?;
+        if meta.file_attributes() & REPARSE_POINT != 0 || !meta.is_file() {
+            return Err("pick a regular file, not a link or folder".into());
+        }
+        if crate::ipc::access::is_elevated() {
+            non_admin_can_read(&f)?;
         }
         let mut bytes = Vec::new();
         f.take(MAX_IMAGE_BYTES + 1)
@@ -616,6 +634,10 @@ impl<T: Transport> Module for Display<T> {
 
     fn name(&self) -> String {
         self.lcd.name()
+    }
+
+    fn model(&self) -> Option<String> {
+        self.lcd.model()
     }
 
     fn start(&mut self) -> Result<(), String> {
@@ -766,6 +788,153 @@ impl<T: Transport> Module for Display<T> {
 
     fn reapply(&mut self) -> Result<(), String> {
         self.lcd.reapply()
+    }
+}
+
+fn validate_local_image_path(from: &str) -> Result<PathBuf, String> {
+    use std::os::windows::fs::MetadataExt;
+    use std::path::{Component, Path, Prefix};
+    const REPARSE_POINT: u32 = 0x400;
+    if from.starts_with('\\') || from.starts_with('/') {
+        return Err("pick a file on a local drive".into());
+    }
+    let p = Path::new(from);
+    let mut comps = p.components();
+    let drive = match (comps.next(), comps.next()) {
+        (Some(Component::Prefix(pre)), Some(Component::RootDir)) => match pre.kind() {
+            Prefix::Disk(d) => d,
+            _ => return Err("pick a file on a local drive".into()),
+        },
+        _ => return Err("pick a file on a local drive".into()),
+    };
+    if from.get(2..).is_some_and(|rest| rest.contains(':')) {
+        return Err("pick a file on a local drive".into());
+    }
+    let rest: Vec<_> = comps.collect();
+    if rest.is_empty()
+        || rest
+            .iter()
+            .any(|c| matches!(c, Component::ParentDir | Component::CurDir))
+    {
+        return Err("pick a file on a local drive".into());
+    }
+    // Check every ancestor directory from the drive root down to the parent for reparse points (junctions/symlinks).
+    let mut cur = PathBuf::from(format!("{}:\\", drive as char));
+    for seg in &rest[..rest.len() - 1] {
+        cur.push(seg.as_os_str());
+        let m = std::fs::symlink_metadata(&cur).map_err(|e| e.to_string())?;
+        if !m.is_dir() || m.file_attributes() & REPARSE_POINT != 0 {
+            return Err("pick a regular file, not a link or folder".into());
+        }
+    }
+    Ok(p.to_path_buf())
+}
+
+fn non_admin_can_read(file: &std::fs::File) -> Result<(), String> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, LocalFree};
+    use windows_sys::Win32::Security::Authorization::{
+        ConvertStringSidToSidW, GetSecurityInfo, SE_FILE_OBJECT,
+    };
+    use windows_sys::Win32::Security::{
+        AccessCheck, CreateRestrictedToken, DACL_SECURITY_INFORMATION, DISABLE_MAX_PRIVILEGE,
+        DuplicateToken, GENERIC_MAPPING, GROUP_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION,
+        PRIVILEGE_SET, PSECURITY_DESCRIPTOR, SID_AND_ATTRIBUTES, SecurityImpersonation,
+        TOKEN_DUPLICATE, TOKEN_QUERY,
+    };
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ALL_ACCESS, FILE_GENERIC_EXECUTE, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
+    };
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    // SAFETY: Win32 security descriptors, SIDs and tokens are allocated by OS calls and freed on every exit path.
+    unsafe {
+        let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+        let rc = GetSecurityInfo(
+            file.as_raw_handle() as HANDLE,
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut sd,
+        );
+        if rc != 0 {
+            return Err("cannot check file permissions".into());
+        }
+        let mut token: HANDLE = std::ptr::null_mut();
+        if OpenProcessToken(
+            GetCurrentProcess(),
+            TOKEN_DUPLICATE | TOKEN_QUERY,
+            &mut token,
+        ) == 0
+        {
+            LocalFree(sd);
+            return Err("cannot check file permissions".into());
+        }
+        let ba_sddl = crate::system::win::wide("S-1-5-32-544");
+        let mut ba_sid = std::ptr::null_mut();
+        if ConvertStringSidToSidW(ba_sddl.as_ptr(), &mut ba_sid) == 0 {
+            CloseHandle(token);
+            LocalFree(sd);
+            return Err("cannot check file permissions".into());
+        }
+        let disable = SID_AND_ATTRIBUTES {
+            Sid: ba_sid,
+            Attributes: 0,
+        };
+        let mut restricted: HANDLE = std::ptr::null_mut();
+        let ok_res = CreateRestrictedToken(
+            token,
+            DISABLE_MAX_PRIVILEGE,
+            1,
+            &disable,
+            0,
+            std::ptr::null(),
+            0,
+            std::ptr::null(),
+            &mut restricted,
+        );
+        LocalFree(ba_sid);
+        CloseHandle(token);
+        if ok_res == 0 {
+            LocalFree(sd);
+            return Err("cannot check file permissions".into());
+        }
+        let mut imp: HANDLE = std::ptr::null_mut();
+        let ok_dup = DuplicateToken(restricted, SecurityImpersonation, &mut imp);
+        CloseHandle(restricted);
+        if ok_dup == 0 {
+            LocalFree(sd);
+            return Err("cannot check file permissions".into());
+        }
+        let mapping = GENERIC_MAPPING {
+            GenericRead: FILE_GENERIC_READ,
+            GenericWrite: FILE_GENERIC_WRITE,
+            GenericExecute: FILE_GENERIC_EXECUTE,
+            GenericAll: FILE_ALL_ACCESS,
+        };
+        let mut privs: PRIVILEGE_SET = std::mem::zeroed();
+        let mut priv_len = size_of::<PRIVILEGE_SET>() as u32;
+        let mut granted = 0u32;
+        let mut allowed = 0i32;
+        let ok_chk = AccessCheck(
+            sd,
+            imp,
+            FILE_GENERIC_READ,
+            &mapping,
+            &mut privs,
+            &mut priv_len,
+            &mut granted,
+            &mut allowed,
+        );
+        CloseHandle(imp);
+        LocalFree(sd);
+        if ok_chk == 0 || allowed == 0 {
+            return Err("file requires administrator rights to read".into());
+        }
+        Ok(())
     }
 }
 
@@ -1047,7 +1216,7 @@ mod tests {
                 kind: sysvane_wire::TempKind::Ccd,
             },
         ];
-        let g = s.gpu.as_mut().unwrap();
+        let g = &mut s.gpus[0];
         g.util = 33;
         g.temp_c = Some(44);
         let v = Values::from_line(&serde_json::to_string(&s).unwrap()).unwrap();
@@ -1055,7 +1224,7 @@ mod tests {
         assert_eq!(v.cpu_temp, Some(61.0));
         assert_eq!((v.gpu_usage, v.gpu_temp), (Some(33.0), Some(44.0)));
         assert_eq!(v.ram_usage, Some(25.0));
-        s.gpu = None;
+        s.gpus.clear();
         let v = Values::from_line(&serde_json::to_string(&s).unwrap()).unwrap();
         assert_eq!((v.gpu_usage, v.gpu_temp), (None, None));
         assert!(Values::from_line("not json").is_none());
@@ -1266,6 +1435,24 @@ mod tests {
         )
         .unwrap();
         assert!(r.dirs.themes.join("imported").join("bg.png").is_file());
+    }
+
+    #[test]
+    fn import_background_rejects_unc_slashes_parent_and_ads() {
+        for bad in [
+            r"\\server\share\bg.png",
+            "//server/share/bg.png",
+            r"/\server/share/bg.png",
+            r"\/server\share\bg.png",
+            r"\\.\C:\bg.png",
+            "//./C:/bg.png",
+            r"C:relative.png",
+            r"C:\a\..\bg.png",
+            r"C:\a\bg.png:stream.png",
+            "relative.png",
+        ] {
+            assert!(validate_local_image_path(bad).is_err(), "accepted {bad}");
+        }
     }
 
     #[test]

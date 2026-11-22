@@ -154,6 +154,7 @@ impl Devices {
         let core = Device {
             id: DeviceId::Core,
             name: String::new(),
+            model: None,
             profiles: Vec::new(),
             modes: Vec::new(),
             presets: Vec::new(),

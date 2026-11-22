@@ -1,6 +1,6 @@
 import { useEffect, useState, type ReactNode } from "react";
 import { Dropdown } from "../components/Dropdown";
-import { appVersion, sendCommand } from "../lib/host";
+import { appVersion, openLogFolder, sendCommand } from "../lib/host";
 import { install, type Update } from "../lib/update";
 import { Switch } from "../components/Switch";
 import type { Snapshot } from "../wire";
@@ -29,7 +29,7 @@ const jump = (id: string) => (e: React.MouseEvent) => {
 };
 
 /** What the user can set from the window. Startup, fans and other core-owned settings arrive with the command channel (M3). */
-export function Settings({ update, recheck, devices }: { update: Update | null; recheck: () => Promise<Update | null>; devices: Snapshot["devices"] }) {
+export function Settings({ host, update, recheck, devices }: { host: Snapshot["host"]; update: Update | null; recheck: () => Promise<Update | null>; devices: Snapshot["devices"] }) {
   const core = devices.find((d) => d.id === "core");
   const autostart = core?.controls.find((c) => c.id === "autostart")?.value === true;
   const fake = devices.find((d) => d.id === "fake");
@@ -37,6 +37,7 @@ export function Settings({ update, recheck, devices }: { update: Update | null; 
   const [autostartError, setAutostartError] = useState<string | null>(null);
   const [levelError, setLevelError] = useState<string | null>(null);
   const [updateError, setUpdateError] = useState<string | null>(null);
+  const [logError, setLogError] = useState<string | null>(null);
   const [version, setVersion] = useState("");
   const [checked, setChecked] = useState<"idle" | "busy" | "none">("idle");
   const [installing, setInstalling] = useState(false);
@@ -48,6 +49,7 @@ export function Settings({ update, recheck, devices }: { update: Update | null; 
   const sections: { id: string; title: Msg }[] = [
     { id: "general", title: "General" },
     { id: "updates", title: "Updates" },
+    { id: "system", title: "System" },
     ...(fake ? [{ id: "advanced", title: "Advanced" as Msg }] : []),
     { id: "about", title: "About" },
   ];
@@ -111,7 +113,36 @@ export function Settings({ update, recheck, devices }: { update: Update | null; 
             </Setting>
           </section>
 
-{/* No System group yet: the core does not report status fields (administrator, core version, PawnIO present, log folder). */}
+          <section className="section" id="system" aria-labelledby="system-h">
+            <header>
+              <h2 id="system-h">{t("System")}</h2>
+            </header>
+            <Setting
+              id="admin"
+              label={t("Administrator")}
+              desc={host.pawnio ? t("CPU temp: PawnIO ok") : t("CPU temp: PawnIO missing")}
+            >
+              <span className="num">{host.admin ? t("Yes") : t("No")}</span>
+            </Setting>
+            <Setting
+              id="core-logs"
+              label={t("Core {v}", { v: host.core_version || "—" })}
+              desc={<span className="num">{host.log_dir || t("Log folder")}</span>}
+              error={logError}
+            >
+              <button
+                className="btn"
+                aria-label={t("Open log folder")}
+                onClick={() => {
+                  setLogError(null);
+                  openLogFolder().catch((e) => setLogError(String(e)));
+                }}
+              >
+                {t("Open")}
+              </button>
+            </Setting>
+          </section>
+
           {fake && (
             <section className="section" id="advanced" aria-labelledby="advanced-h">
               <header>

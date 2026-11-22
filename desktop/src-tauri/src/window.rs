@@ -75,6 +75,39 @@ pub fn open_dashboard(app: AppHandle) {
     }
 }
 
+/// Opens `%ProgramData%\SysVane\logs` in Explorer as the current user. Path is fixed in Rust, never taken from the webview.
+#[tauri::command]
+pub fn open_log_folder() -> Result<(), String> {
+    use std::os::windows::fs::MetadataExt;
+    const REPARSE_POINT: u32 = 0x400;
+    let is_real_dir = |p: &std::path::Path| -> Result<(), String> {
+        let meta = std::fs::symlink_metadata(p).map_err(|e| e.to_string())?;
+        if !meta.is_dir() || meta.file_attributes() & REPARSE_POINT != 0 {
+            return Err("log folder is missing or not a regular folder".into());
+        }
+        Ok(())
+    };
+    let base = std::env::var_os("ProgramData").map_or_else(
+        || std::path::PathBuf::from(r"C:\ProgramData"),
+        std::path::PathBuf::from,
+    );
+    let sysvane = base.join("SysVane");
+    is_real_dir(&sysvane)?;
+    let dir = sysvane.join("logs");
+    is_real_dir(&dir)?;
+    let explorer = std::env::var_os("SystemRoot")
+        .map_or_else(
+            || std::path::PathBuf::from(r"C:\Windows"),
+            std::path::PathBuf::from,
+        )
+        .join("explorer.exe");
+    Command::new(explorer)
+        .arg(&dir)
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
 /// Small frameless window above the taskbar, closed when it loses focus.
 pub fn place_flyout(app: &AppHandle, win: &WebviewWindow) {
     let _ = win.set_decorations(false);

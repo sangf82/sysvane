@@ -44,7 +44,7 @@ export type DeviceStatus = "ok" | "failed";
 export type ExtraKind = "range" | "list";
 
 // Protocol version, as `PROTOCOL` in the wire crate.
-export const PROTOCOL = 5;
+export const PROTOCOL = 6;
 
 // Seconds between snapshots, as TICK in the wire crate.
 export const TICK_S = 1;
@@ -58,6 +58,10 @@ export type Host = {
   processes: number;
   threads: number;
   handles: number;
+  admin: boolean;
+  core_version: string;
+  pawnio: boolean;
+  log_dir: string;
 };
 
 export type Cpu = {
@@ -117,6 +121,8 @@ export type Temp = {
 
 export type Gpu = {
   name: string;
+  vendor: string;
+  integrated: boolean;
   driver: string | null;
   util: number;
   mem_used: number;
@@ -127,6 +133,7 @@ export type Gpu = {
   clock_gr_mhz: number | null;
   clock_mem_mhz: number | null;
   fan_pct: number | null;
+  fan_rpm: number | null;
   enc_util: number | null;
   dec_util: number | null;
   pcie_gen: number | null;
@@ -165,6 +172,7 @@ export type Extra = {
 export type Device = {
   id: DeviceId;
   name: string;
+  model: string | null;
   status: DeviceStatus;
   error: string | null;
   controls: Control[];
@@ -192,7 +200,7 @@ export type Snapshot = {
   mem: Mem;
   disks: Disk[];
   nets: Net[];
-  gpu: Gpu | null;
+  gpus: Gpu[];
   temps: Temp[];
   processes: Proc[];
   devices: Device[];

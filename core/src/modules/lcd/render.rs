@@ -60,6 +60,8 @@ impl Values {
         struct Gpu {
             util: u32,
             temp_c: Option<u32>,
+            #[serde(default)]
+            integrated: bool,
         }
         #[derive(serde::Deserialize)]
         struct Temp {
@@ -70,15 +72,21 @@ impl Values {
         struct Line {
             cpu: Cpu,
             mem: Mem,
-            gpu: Option<Gpu>,
+            #[serde(default)]
+            gpus: Vec<Gpu>,
             temps: Vec<Temp>,
         }
         let s: Line = serde_json::from_str(line).ok()?;
+        let primary_gpu = s
+            .gpus
+            .iter()
+            .find(|g| !g.integrated)
+            .or_else(|| s.gpus.first());
         Some(Self {
             cpu_usage: Some(s.cpu.usage),
             cpu_temp: s.temps.iter().find(|t| t.kind == "cpu").map(|t| t.celsius),
-            gpu_usage: s.gpu.as_ref().map(|g| g.util as f32),
-            gpu_temp: s.gpu.as_ref().and_then(|g| g.temp_c).map(|t| t as f32),
+            gpu_usage: primary_gpu.map(|g| g.util as f32),
+            gpu_temp: primary_gpu.and_then(|g| g.temp_c).map(|t| t as f32),
             ram_usage: (s.mem.total > 0).then(|| s.mem.used as f32 * 100.0 / s.mem.total as f32),
         })
     }

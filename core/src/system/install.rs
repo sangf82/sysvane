@@ -55,6 +55,7 @@ fn schtasks(args: &[&str]) -> Result<String, String> {
 
 /// Registers (or replaces) the task for the current user, pointing at this exe. Needs administrator rights.
 pub fn register(autostart: bool) -> Result<(), String> {
+    use std::io::Write;
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let user = format!(
         "{}\\{}",
@@ -62,18 +63,48 @@ pub fn register(autostart: bool) -> Result<(), String> {
         std::env::var("USERNAME").unwrap_or_default()
     );
     let xml = task_xml(&exe.display().to_string(), &user, autostart);
-    let path = std::env::temp_dir().join("sysvane-core-task.xml");
     let mut bytes = vec![0xFF, 0xFE];
     bytes.extend(xml.encode_utf16().flat_map(u16::to_le_bytes));
-    std::fs::write(&path, bytes).map_err(|e| e.to_string())?;
-    let done = schtasks(&[
-        "/create",
-        "/tn",
-        CORE_TASK,
-        "/xml",
-        &path.display().to_string(),
-        "/f",
-    ]);
+    let dir = if crate::ipc::access::is_elevated() {
+        crate::system::trust::prepare_data();
+        if let Some(why) = crate::system::trust::refusal() {
+            return Err(why);
+        }
+        let cfg = crate::modules::config::dir();
+        if !cfg.exists() {
+            return Err(format!("{} does not exist", cfg.display()));
+        }
+        cfg
+    } else if crate::system::trust::refusal().is_none() && crate::modules::config::dir().exists() {
+        crate::modules::config::dir()
+    } else {
+        std::env::temp_dir()
+    };
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let path = dir.join(format!(
+        "sysvane-core-task-{}-{nanos}.xml",
+        std::process::id()
+    ));
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)
+        .map_err(|e| e.to_string())?;
+    let wrote = file.write_all(&bytes).and_then(|_| file.flush());
+    drop(file);
+    let done = match wrote {
+        Ok(()) => schtasks(&[
+            "/create",
+            "/tn",
+            CORE_TASK,
+            "/xml",
+            &path.display().to_string(),
+            "/f",
+        ]),
+        Err(e) => Err(e.to_string()),
+    };
     let _ = std::fs::remove_file(&path);
     done.map(drop)
 }

@@ -142,6 +142,12 @@ impl Drop for PawnIo {
     }
 }
 
+/// True when the PawnIO runtime DLL is installed under Program Files.
+pub fn pawnio_installed() -> bool {
+    let dir = std::env::var("ProgramFiles").unwrap_or_else(|_| r"C:\Program Files".into());
+    std::path::Path::new(&format!(r"{dir}\PawnIO\PawnIOLib.dll")).exists()
+}
+
 /// Worker entry point: see `worker::run`. Without administrator rights PawnIO cannot be opened and the reading stays `null`.
 pub fn worker_main() {
     let io = PawnIo::open();

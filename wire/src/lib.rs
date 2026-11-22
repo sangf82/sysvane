@@ -10,7 +10,7 @@ pub use command::*;
 pub use consts::*;
 pub use snapshot::*;
 
-/// A snapshot with every `Option` empty and `gpu` set; the wire test and core tests build on it.
+/// A snapshot with every `Option` empty and `gpus` holding one sample entry; the wire test and core tests build on it.
 #[cfg(any(test, feature = "sample"))]
 pub fn sample() -> Snapshot {
     Snapshot {
@@ -24,6 +24,10 @@ pub fn sample() -> Snapshot {
             processes: 0,
             threads: 0,
             handles: 0,
+            admin: false,
+            core_version: String::new(),
+            pawnio: false,
+            log_dir: String::new(),
         },
         cpu: Cpu {
             name: String::new(),
@@ -70,8 +74,10 @@ pub fn sample() -> Snapshot {
             rx_total: 0,
             tx_total: 0,
         }],
-        gpu: Some(Gpu {
+        gpus: vec![Gpu {
             name: String::new(),
+            vendor: String::new(),
+            integrated: false,
             driver: None,
             util: 0,
             mem_used: 0,
@@ -82,11 +88,12 @@ pub fn sample() -> Snapshot {
             clock_gr_mhz: None,
             clock_mem_mhz: None,
             fan_pct: None,
+            fan_rpm: None,
             enc_util: None,
             dec_util: None,
             pcie_gen: None,
             pcie_width: None,
-        }),
+        }],
         temps: vec![Temp {
             label: String::new(),
             celsius: 0.0,
@@ -110,6 +117,7 @@ pub fn sample() -> Snapshot {
         devices: vec![Device {
             id: DeviceId::Core,
             name: String::new(),
+            model: None,
             status: DeviceStatus::Ok,
             error: None,
             controls: vec![Control {
@@ -209,7 +217,7 @@ mod tests {
         .expect("desktop/src/wire.ts");
         let v = serde_json::to_value(sample()).unwrap();
         let mut without_gpu = sample();
-        without_gpu.gpu = None;
+        without_gpu.gpus.clear();
         check(&ts, "Snapshot", &serde_json::to_value(without_gpu).unwrap());
         for (name, value) in [
             ("Host", &v["host"]),
@@ -217,7 +225,7 @@ mod tests {
             ("Mem", &v["mem"]),
             ("Disk", &v["disks"][0]),
             ("Net", &v["nets"][0]),
-            ("Gpu", &v["gpu"]),
+            ("Gpu", &v["gpus"][0]),
             ("Temp", &v["temps"][0]),
             ("Proc", &v["processes"][0]),
             ("Device", &v["devices"][0]),

@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { t } from "../lib/i18n";
-import { RES, cpuTemp, cpuTemps, diskName, memPercent, netsByTraffic } from "../lib/metrics";
+import { RES, cpuTemp, cpuTemps, diskName, gpuFan, memPercent, netsByTraffic, shortGpuName } from "../lib/metrics";
 import { type History, K } from "../lib/series";
 import { bytes, dur, ghz, pct, rate, temp, watts } from "../lib/format";
 import { Chart, Graph, PercentChart, TempChart } from "../components/charts";
@@ -18,7 +18,17 @@ function items(s: Snapshot, h: History): Item[] {
     { key: RES.cpu, title: "CPU", sub: `${s.cpu.mhz != null ? ghz(s.cpu.mhz) : t("clock n/a")}${tctl ? `, ${temp(tctl.celsius)}` : ""}`, value: pct(s.cpu.usage), hist: h[K.cpu] ?? [], max: 100, detail: <CpuDetail s={s} h={h} /> },
     { key: RES.mem, title: t("Memory"), sub: of(bytes(s.mem.used), bytes(s.mem.total)), value: pct(memPercent(s)), hist: h[K.mem] ?? [], max: 100, detail: <MemDetail s={s} h={h} /> },
   ];
-  if (s.gpu) list.push({ key: RES.gpu, title: "GPU", sub: s.gpu.name.replace("NVIDIA GeForce ", ""), value: pct(s.gpu.util), hist: h[K.gpu] ?? [], max: 100, detail: <GpuDetail g={s.gpu} h={h} /> });
+  s.gpus.forEach((g, i) =>
+    list.push({
+      key: RES.gpu(i),
+      title: s.gpus.length > 1 ? `GPU ${i + 1}` : "GPU",
+      sub: shortGpuName(g.name),
+      value: pct(g.util),
+      hist: h[K.gpu(i)] ?? [],
+      max: 100,
+      detail: <GpuDetail g={g} index={i} count={s.gpus.length} h={h} />,
+    }),
+  );
   s.disks.forEach((d) => list.push({ key: RES.disk(d), title: t("Disk {d}", { d: diskName(d) }), sub: `${d.kind}, ${d.fs}`, value: d.active_pct != null ? pct(d.active_pct) : t("n/a"), hist: h[K.disk(d.mount, "act")] ?? [], max: 100, detail: <DiskDetail d={d} h={h} /> }));
   netsByTraffic(s).forEach((n) => list.push({ key: RES.net(n), title: n.name, sub: t("down {r}, up {t}", { r: rate(n.rx_bps), t: rate(n.tx_bps) }), value: rate(n.rx_bps + n.tx_bps), hist: h[K.net(n.name, "rx")] ?? [], detail: <NetDetail n={n} h={h} /> }));
   return list;
@@ -123,10 +133,14 @@ function MemDetail({ s, h }: { s: Snapshot; h: History }) {
   );
 }
 
-function GpuDetail({ g, h }: { g: Gpu; h: History }) {
+function GpuDetail({ g, index, count, h }: { g: Gpu; index: number; count: number; h: History }) {
+  const fan = gpuFan(g);
+  const powerHist = h[K.gpuPower(index)] ?? [];
+  const powerLimit = g.power_limit_w && g.power_limit_w > 0 ? g.power_limit_w : null;
+  const powerMax = powerLimit ?? Math.max(50, ...powerHist);
   return (
     <>
-      <Head title="GPU" sub={g.name} />
+      <Head title={count > 1 ? `GPU ${index + 1}` : "GPU"} sub={g.name} />
       <Stats
         items={[
           { label: t("Utilization"), value: pct(g.util), big: true },
@@ -134,22 +148,23 @@ function GpuDetail({ g, h }: { g: Gpu; h: History }) {
           { label: t("Temperature"), value: g.temp_c != null ? temp(g.temp_c) : t("n/a"), big: true },
         ]}
       />
-      <PercentChart title={t("Utilization")} data={h[K.gpu] ?? []} tall />
+      <PercentChart title={t("Utilization")} data={h[K.gpu(index)] ?? []} tall />
       <Chart title={t("Dedicated memory")} scale={bytes(g.mem_total)}>
-        <Graph data={h[K.gpuVram] ?? []} max={100} muted />
+        <Graph data={h[K.gpuVram(index)] ?? []} max={100} muted />
       </Chart>
-      {g.temp_c != null && <TempChart title={t("Temperature")} data={h[K.gpuTemp] ?? []} />}
+      {g.temp_c != null && <TempChart title={t("Temperature")} data={h[K.gpuTemp(index)] ?? []} />}
       {g.power_w != null && (
-        <Chart title={t("Power draw")} scale={g.power_limit_w ? t("{w} W limit", { w: g.power_limit_w.toFixed(0) }) : undefined}>
-          <Graph data={h[K.gpuPower] ?? []} max={g.power_limit_w ?? undefined} muted />
+        <Chart title={t("Power draw")} scale={powerLimit ? t("{w} W limit", { w: powerLimit.toFixed(0) }) : watts(powerMax)}>
+          <Graph data={powerHist} max={powerMax} muted />
         </Chart>
       )}
       <Stats
         items={[
-          { label: t("Power"), value: g.power_w != null ? (g.power_limit_w ? t("{a} W of {b} W", { a: g.power_w.toFixed(0), b: g.power_limit_w.toFixed(0) }) : watts(g.power_w)) : t("n/a") },
+          { label: t("Type"), value: g.integrated ? t("Integrated") : t("Discrete") },
+          { label: t("Power"), value: g.power_w != null ? (powerLimit ? t("{a} W of {b} W", { a: g.power_w.toFixed(0), b: powerLimit.toFixed(0) }) : watts(g.power_w)) : t("n/a") },
           { label: t("Graphics clock"), value: g.clock_gr_mhz != null ? `${g.clock_gr_mhz} MHz` : t("n/a") },
           { label: t("Memory clock"), value: g.clock_mem_mhz != null ? `${g.clock_mem_mhz} MHz` : t("n/a") },
-          { label: t("Fan"), value: g.fan_pct != null ? `${g.fan_pct}%` : t("n/a") },
+          { label: t("Fan"), value: fan ?? t("n/a") },
           { label: t("Video encode"), value: g.enc_util != null ? pct(g.enc_util) : t("n/a") },
           { label: t("Video decode"), value: g.dec_util != null ? pct(g.dec_util) : t("n/a") },
           { label: "PCI Express", value: g.pcie_gen != null ? `Gen ${g.pcie_gen} x${g.pcie_width ?? "?"}` : t("n/a") },

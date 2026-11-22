@@ -11,8 +11,7 @@ import { Switch } from "./Switch";
 // The panel is 1600x720; the core's preview is the same picture at 800x360, twice (with and without the cards). Card positions are in panel pixels.
 const W = 1600;
 const H = 720;
-type Tab = "theme" | "playback" | "profiles";
-type Part = "background" | "overlay";
+type Tab = "theme" | "layout" | "playback";
 type Over = { card: number; x: number; y: number; size: number };
 const MIN_SIZE = 8;
 const MAX_SIZE = 400;
@@ -74,7 +73,7 @@ function usePreview(live: boolean) {
   return src;
 }
 
-export function LcdSettings({ d }: { d: Device }) {
+export function LcdSettings({ d, admin }: { d: Device; admin: boolean }) {
   const [error, setError] = useState<string | null>(null);
   const send = (control: ControlId, value: ControlValue) => {
     setError(null);
@@ -105,8 +104,6 @@ export function LcdSettings({ d }: { d: Device }) {
   const failed = d.status === "failed" || !!d.error;
 
   const [tab, setTab] = useState<Tab>("theme");
-  const [part, setPart] = useState<Part>("overlay");
-  const [editing, setEditing] = useState(false);
   const [card, setCard] = useState(0);
   const [draftSecs, setDraftSecs] = useState<string | null>(null);
   const [draftSize, setDraftSize] = useState<string | null>(null);
@@ -179,34 +176,52 @@ export function LcdSettings({ d }: { d: Device }) {
 
   const tabs: { id: Tab; label: string }[] = [
     { id: "theme", label: t("Theme") },
-    { id: "playback", label: t("Brightness and carousel") },
-    { id: "profiles", label: t("Profiles") },
+    { id: "layout", label: t("Layout") },
+    { id: "playback", label: t("Playback") },
   ];
-  const parts: { id: Part; label: string }[] = [
-    { id: "background", label: t("Background") },
-    { id: "overlay", label: t("Overlay") },
-  ];
-  // Handles only in the theme's overlay, so the picture stays clean while the other settings are changed.
-  // Edit mode: the preview shows the picture without its cards and every card is a movable patch of its own pixels.
-  const handles = tab === "theme" && part === "overlay" && editing;
+  const active = on(d) && !failed;
+  // Layout tab enters card-move mode directly, so the preview picture stays clean on Theme and Playback.
+  const handles = tab === "layout" && active && d.cards.length > 0;
   const picked = d.cards[sel];
+
+  const onTabKey = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    const dir = e.key === "ArrowRight" ? 1 : e.key === "ArrowLeft" ? -1 : 0;
+    if (!dir) return;
+    e.preventDefault();
+    const next = tabs[(tabs.findIndex((t) => t.id === tab) + dir + tabs.length) % tabs.length].id;
+    setTab(next);
+    document.getElementById(`lcd-tab-${next}`)?.focus();
+  };
 
   return (
     <section className="mgroups" aria-label={t("Cooler LCD")}>
       <div className="mpanel">
         <div className="sechead">
-          <Glyph name="monitor" size={16} />
+          <Glyph name="cooler" size={16} />
           <h2>{t("Cooler LCD")}</h2>
           <span className="muted">{t("Shows themes with live values on the cooler's screen")}</span>
           <Switch checked={on(d)} label={t("Show on the LCD")} onChange={(v) => send("enable", v)} />
         </div>
-        {failed && d.error && <p className="problem" role="alert">{t("The LCD is not working: {why}", { why: d.error })}</p>}
+        {failed ? (
+          <div className="lbanner">
+            <p className="problem" role="alert">{t("The LCD is not working: {why}", { why: d.error ?? "" })}</p>
+            <button className="btn" onClick={() => send("enable", true)}>
+              {t("Retry")}
+            </button>
+          </div>
+        ) : (
+          !on(d) && <p className="muted">{t("Turn on Show on the LCD above to show themes on the cooler.")}</p>
+        )}
+        <p id="lcd-preview-help" className="sr">
+          {t("Preview. Drag a card, or select one and press W A S D to nudge it by 1 pixel, with Shift by 10. Press - or = to resize it.")}
+        </p>
         <div
           ref={box}
           className="lpreview"
-          tabIndex={0}
+          tabIndex={handles ? 0 : -1}
           role="application"
-          aria-label={t("Preview. Drag a card, or select one and press W A S D to nudge it by 1 pixel, with Shift by 10. Press - or = to resize it.")}
+          aria-label={t("LCD preview")}
+          aria-describedby={handles ? "lcd-preview-help" : undefined}
           onKeyDown={(e) => {
             if (!at || !handles) return;
             const dir = { w: [0, -1], a: [-1, 0], s: [0, 1], d: [1, 0] }[e.key.toLowerCase()];
@@ -283,55 +298,50 @@ export function LcdSettings({ d }: { d: Device }) {
               );
             })}
         </div>
-        {/* Under the preview on every tab, so editing starts where the picture is. */}
-        {d.cards.length > 0 && (
+        {/* Under the preview while Layout is active, so Apply/Reset stay beside the picture. */}
+        {handles && (
           <div className="mfield ledit">
-            {editing ? (
-              <>
-                <button className="btn" disabled={!dirty} onClick={apply}>
-                  {t("Apply")}
-                </button>
-                <button className="btn" disabled={!dirty} onClick={() => setDraft({})}>
-                  {t("Reset")}
-                </button>
-                <button
-                  className="btn"
-                  onClick={() => {
-                    setDraft({});
-                    setEditing(false);
-                  }}
-                >
-                  {t("Done")}
-                </button>
-                <span className="muted lhint">{t("Edits show on the LCD after Apply. Done drops edits not applied.")}</span>
-              </>
-            ) : (
-              <button
-                className="btn"
-                onClick={() => {
-                  setTab("theme");
-                  setPart("overlay");
-                  setEditing(true);
-                }}
-              >
-                {t("Edit layout")}
-              </button>
-            )}
+            <button className="btn" disabled={!dirty} onClick={apply}>
+              {t("Apply")}
+            </button>
+            <button className="btn" disabled={!dirty} onClick={() => setDraft({})}>
+              {t("Reset")}
+            </button>
+            <button
+              className="btn"
+              onClick={() => {
+                setDraft({});
+                setTab("theme");
+              }}
+            >
+              {t("Done")}
+            </button>
+            <span className="muted lhint">{t("Edits show on the LCD after Apply. Done drops edits not applied.")}</span>
           </div>
         )}
       </div>
 
-      <div className="mpanel">
-        <div className="seg" role="tablist" aria-label={t("LCD settings")}>
-          {tabs.map(({ id, label }) => (
-            <button key={id} role="tab" aria-selected={tab === id} className={tab === id ? "on" : ""} onClick={() => setTab(id)}>
-              {label}
-            </button>
-          ))}
-        </div>
+      <div className={`mpanel${active ? "" : " ldim"}`} inert={!active || undefined}>
+        <fieldset className="lfieldset" disabled={!active}>
+          <div className="seg" role="tablist" aria-label={t("LCD settings")} onKeyDown={onTabKey}>
+            {tabs.map(({ id, label }) => (
+              <button
+                key={id}
+                id={`lcd-tab-${id}`}
+                role="tab"
+                aria-selected={tab === id}
+                aria-controls={`lcd-panel-${id}`}
+                tabIndex={active && tab === id ? 0 : -1}
+                className={tab === id ? "on" : ""}
+                onClick={() => setTab(id)}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
 
         {tab === "theme" && (
-          <div role="tabpanel" className="ltab">
+          <div id="lcd-panel-theme" role="tabpanel" aria-labelledby="lcd-tab-theme" className="ltab">
             {themes.length > 0 && (
               <div className="lrow">
                 <span>{t("Theme")}</span>
@@ -344,114 +354,119 @@ export function LcdSettings({ d }: { d: Device }) {
                 <span className="muted lhint">{t("After copying a theme folder in, scan to list it")}</span>
                 <button className="btn" onClick={() => send("scan", true)}>
                   <Glyph name="scan" />
-                  {t("Scan")}
+                  {t("Rescan themes folder")}
                 </button>
               </div>
             </div>
-            <div className="seg lpart" role="tablist" aria-label={t("Theme part")}>
-              {parts.map(({ id, label }) => (
-                <button key={id} role="tab" aria-selected={part === id} className={part === id ? "on" : ""} onClick={() => setPart(id)}>
-                  {label}
+            <div className="lrow">
+              <span>{t("Save theme as")}</span>
+              <div className="mfield">
+                <input className="minput" aria-label={t("Theme name")} placeholder={t("Name for the shown theme")} maxLength={40} value={name} onChange={(e) => setName(e.target.value)} />
+                <button
+                  className="btn"
+                  disabled={!name.trim()}
+                  onClick={() => {
+                    send("save_profile", name.trim());
+                    setName("");
+                  }}
+                >
+                  {t("Save")}
                 </button>
-              ))}
+              </div>
             </div>
+            <div className="lrow">
+              <span>{t("Image or GIF")}</span>
+              <div className="mfield">
+                <button
+                  className="btn"
+                  disabled={!active || !admin || !!fitting}
+                  onClick={() =>
+                    lcdPickImage()
+                      .then(async (path) => {
+                        if (!path) return;
+                        // A GIF keeps its frames, so it goes to the core as it is; a png or jpg is fitted to the panel first.
+                        if (/\.gif$/i.test(path)) send("import_background", path);
+                        else setFitting(await lcdPickedImage());
+                      })
+                      .catch((e) => setError(String(e)))
+                  }
+                >
+                  {t("Upload image")}
+                </button>
+              </div>
+            </div>
+            {fitting && (
+              <BgEditor
+                bytes={fitting}
+                done={async (jpeg) => {
+                  setFitting(null);
+                  if (!jpeg) return;
+                  try {
+                    send("import_background", await lcdStageImage(new Uint8Array(await jpeg.arrayBuffer())));
+                  } catch (e) {
+                    setError(String(e));
+                  }
+                }}
+              />
+            )}
+            <p className="muted lnote">{t("A png or jpg is fitted to the panel here before it is sent; a GIF should be 1600 × 720, up to 8 MB. The image is copied into the themes folder, which needs the app to run as administrator.")}</p>
+          </div>
+        )}
 
-            {part === "background" && (
+        {tab === "layout" && (
+          <div id="lcd-panel-layout" role="tabpanel" aria-labelledby="lcd-tab-layout" className="ltab">
+            {d.cards.length === 0 ? (
+              <p className="muted">{t("This theme has no cards to move.")}</p>
+            ) : (
               <>
                 <div className="lrow">
-                  <span>{t("Image or GIF")}</span>
-                  <div className="mfield">
-                    <button
-                      className="btn"
-                      disabled={!!fitting}
-                      onClick={() =>
-                        lcdPickImage()
-                          .then(async (path) => {
-                            if (!path) return;
-                            // A GIF keeps its frames, so it goes to the core as it is; a png or jpg is fitted to the panel first.
-                            if (/\.gif$/i.test(path)) send("import_background", path);
-                            else setFitting(await lcdPickedImage());
-                          })
-                          .catch((e) => setError(String(e)))
-                      }
-                    >
-                      {t("Upload image")}
-                    </button>
+                  <span>{t("Card")}</span>
+                  <div className="lchips" role="group" aria-label={t("Cards")}>
+                    {d.cards.map((c, i) => (
+                      <button key={i} className={i === sel ? "on" : ""} aria-pressed={i === sel} onClick={() => setCard(i)}>
+                        {c.label || c.kind}
+                      </button>
+                    ))}
                   </div>
                 </div>
-                {fitting && (
-                  <BgEditor
-                    bytes={fitting}
-                    done={async (jpeg) => {
-                      setFitting(null);
-                      if (!jpeg) return;
-                      try {
-                        send("import_background", await lcdStageImage(new Uint8Array(await jpeg.arrayBuffer())));
-                      } catch (e) {
-                        setError(String(e));
-                      }
-                    }}
-                  />
-                )}
-                <p className="muted lnote">{t("A png or jpg is fitted to the panel here before it is sent; a GIF should be 1600 × 720, up to 8 MB. The image is copied into the themes folder, which needs the app to run as administrator.")}</p>
+                <div className="lrow">
+                  <span>{t("Position")}</span>
+                  <b className="lpos">{at ? `x ${at.x}   y ${at.y}` : ""}{picked ? <span className="muted"> · {picked.label || picked.kind}</span> : null}</b>
+                </div>
+                <div className="lrow">
+                  <span>{t("Size")}</span>
+                  <div className="mfield">
+                    <input
+                      className="mnum lsecs"
+                      type="number"
+                      inputMode="numeric"
+                      aria-label={t("Size")}
+                      min={MIN_SIZE}
+                      max={MAX_SIZE}
+                      value={draftSize ?? (at ? at.size : "")}
+                      onChange={(e) => setDraftSize(e.target.value)}
+                      onFocus={(e) => e.target.select()}
+                      onBlur={commitSize}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter") commitSize();
+                        if (e.key === "Escape") setDraftSize(null);
+                      }}
+                    />
+                    <span className="muted lhint">{t("Font size in pixels, 8 to 400. Drag the corner of the selected card, or press - and =.")}</span>
+                  </div>
+                </div>
+                <div className="lrow">
+                  <span>{t("Move")}</span>
+                  <span className="muted">{t("Drag it on the preview, or click the preview and press W A S D. Shift moves 10 pixels.")}</span>
+                </div>
               </>
             )}
-
-            {part === "overlay" &&
-              (d.cards.length === 0 ? (
-                <p className="muted">{t("This theme has no cards to move.")}</p>
-              ) : !editing ? (
-                <p className="muted lnote">{t("The preview shows the LCD as it is. Edit layout, under the preview, hides the text so you can place the cards.")}</p>
-              ) : (
-                <>
-                  <div className="lrow">
-                    <span>{t("Card")}</span>
-                    <div className="lchips" role="group" aria-label={t("Cards")}>
-                      {d.cards.map((c, i) => (
-                        <button key={i} className={i === sel ? "on" : ""} aria-pressed={i === sel} onClick={() => setCard(i)}>
-                          {c.label || c.kind}
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-                  <div className="lrow">
-                    <span>{t("Position")}</span>
-                    <b className="lpos">{at ? `x ${at.x}   y ${at.y}` : ""}{picked ? <span className="muted"> · {picked.label || picked.kind}</span> : null}</b>
-                  </div>
-                  <div className="lrow">
-                    <span>{t("Size")}</span>
-                    <div className="mfield">
-                      <input
-                        className="mnum lsecs"
-                        type="number"
-                        inputMode="numeric"
-                        aria-label={t("Size")}
-                        min={MIN_SIZE}
-                        max={MAX_SIZE}
-                        value={draftSize ?? (at ? at.size : "")}
-                        onChange={(e) => setDraftSize(e.target.value)}
-                        onFocus={(e) => e.target.select()}
-                        onBlur={commitSize}
-                        onKeyDown={(e) => {
-                          if (e.key === "Enter") commitSize();
-                          if (e.key === "Escape") setDraftSize(null);
-                        }}
-                      />
-                      <span className="muted lhint">{t("Font size in pixels, 8 to 400. Drag the corner of the selected card, or press - and =.")}</span>
-                    </div>
-                  </div>
-                  <div className="lrow">
-                    <span>{t("Move")}</span>
-                    <span className="muted">{t("Drag it on the preview, or click the preview and press W A S D. Shift moves 10 pixels.")}</span>
-                  </div>
-                </>
-              ))}
           </div>
         )}
 
         {tab === "playback" && (
-          <div role="tabpanel" className="ltab">
-            {typeof brightness === "number" && <Slider label={t("Brightness")} value={brightness} send={(n) => send("brightness", n)} />}
+          <div id="lcd-panel-playback" role="tabpanel" aria-labelledby="lcd-tab-playback" className="ltab">
+            {typeof brightness === "number" && <Slider label={t("LCD brightness")} value={brightness} send={(n) => send("brightness", n)} />}
             <div className="lrow">
               <span>{t("Carousel seconds")}</span>
               <div className="mfield">
@@ -492,38 +507,7 @@ export function LcdSettings({ d }: { d: Device }) {
             </div>
           </div>
         )}
-
-        {tab === "profiles" && (
-          <div role="tabpanel" className="ltab">
-            <div className="lrow">
-              <span>{t("Save as")}</span>
-              <div className="mfield">
-                <input className="minput" aria-label={t("Profile name")} placeholder={t("Name for the shown theme")} maxLength={48} value={name} onChange={(e) => setName(e.target.value)} />
-                <button
-                  className="btn"
-                  disabled={!name.trim()}
-                  onClick={() => {
-                    send("save_profile", name.trim());
-                    setName("");
-                  }}
-                >
-                  {t("Save")}
-                </button>
-              </div>
-            </div>
-            <div className="lrow">
-              <span>{t("Apply")}</span>
-              <div className="lchips" role="group" aria-label={t("Profiles")}>
-                {themes.map((p) => (
-                  <button key={p} className={p === theme ? "on" : ""} aria-pressed={p === theme} onClick={() => p !== theme && send("profile", p)}>
-                    {p}
-                  </button>
-                ))}
-              </div>
-            </div>
-            <p className="muted lnote">{t("A profile is a saved theme: its background and the cards where you moved them. Brightness and the carousel are not part of it; they stay as set in their own tab.")}</p>
-          </div>
-        )}
+        </fieldset>
       </div>
       {error && <p className="problem" role="alert">{t("Could not change this: {why}", { why: error })}</p>}
     </section>

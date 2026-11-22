@@ -106,7 +106,8 @@ const isLcd = (d: Device) => d.id === "lcd";
 function info(d: Device) {
   if (isLcd(d)) {
     const { failed, on } = lcdState(d);
-    return { short: t("Cooler LCD"), sub: `${t("Levita Vision")} · 1600 × 720`, ok: on, status: failed ? t("Not working") : on ? t("On") : t("Off"), hint: d.name };
+    const model = d.model || t("Levita Vision");
+    return { short: t("Cooler LCD"), sub: `${model} · 1600 × 720`, ok: on, status: failed ? t("Not working") : on ? t("On") : t("Off"), hint: d.name };
   }
   const [model, display] = d.name.includes(" · ") ? d.name.split(" · ") : [d.name, ""];
   const b = num(d, "brightness");
@@ -423,7 +424,7 @@ const CATEGORIES: { title: Msg; has: (d: Device) => boolean }[] = [
 ];
 
 /** Monitors over DDC/CI: one card per monitor, settings for the selected one. The core checks every value; this page only sends what the user picked. */
-export function Devices({ devices }: { devices: Device[] }) {
+export function Devices({ devices, admin }: { devices: Device[]; admin: boolean }) {
   const monitors = devices.filter(isMonitor);
   const [sel, setSel] = useState<string | null>(null);
   const [listW, setListW] = usePersisted("sysvane.devices.width", 200);
@@ -465,7 +466,7 @@ export function Devices({ devices }: { devices: Device[] }) {
           {all.length > 1 && <DeviceList all={all} current={current} pick={setSel} width={listW} setWidth={setListW} />}
           <div className="dmain">
             {monitors.length === 0 && <p className="muted">{t("No monitor answers over DDC/CI. Turn on DDC/CI in the monitor's own menu, then press Scan.")}</p>}
-            {current === lcd ? <LcdSettings key={key(current)} d={current} /> : <Settings key={key(current)} d={current} tab={tab} setTab={setTab} />}
+            {current === lcd ? <LcdSettings key={key(current)} d={current} admin={admin} /> : <Settings key={key(current)} d={current} tab={tab} setTab={setTab} />}
           </div>
         </div>
       ) : all.length > 1 ? (

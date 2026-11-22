@@ -72,16 +72,41 @@ pub fn lcd_picked_image(picked: tauri::State<Picked>) -> Result<tauri::ipc::Resp
     ))
 }
 
-/// Writes the fitted 1600x720 JPEG the editor made to one fixed temp file and returns its path, for the core to import.
+static STAGED: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+
+/// Removes any staged JPEG temp file from a previous crop or upload.
+pub fn cleanup_staged() {
+    if let Ok(mut guard) = STAGED.lock()
+        && let Some(prev) = guard.take()
+    {
+        let _ = std::fs::remove_file(prev);
+    }
+}
+
+/// Writes the fitted 1600x720 JPEG the editor made to a new temp file and returns its path, for the core to import.
 #[tauri::command]
 pub fn lcd_stage_image(request: tauri::ipc::Request<'_>) -> Result<String, String> {
+    use std::io::Write;
     let tauri::ipc::InvokeBody::Raw(bytes) = request.body() else {
         return Err("expected image bytes".into());
     };
     if bytes.len() as u64 > MAX_IMAGE || !bytes.starts_with(&[0xff, 0xd8, 0xff]) {
         return Err("not a JPEG".into());
     }
-    let path = std::env::temp_dir().join("sysvane-lcd-bg.jpg");
-    std::fs::write(&path, bytes).map_err(|e| e.to_string())?;
+    cleanup_staged();
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let path =
+        std::env::temp_dir().join(format!("sysvane-lcd-bg-{}-{nanos}.jpg", std::process::id()));
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)
+        .map_err(|e| e.to_string())?;
+    file.write_all(bytes).map_err(|e| e.to_string())?;
+    if let Ok(mut guard) = STAGED.lock() {
+        *guard = Some(path.clone());
+    }
     Ok(path.to_string_lossy().into_owned())
 }

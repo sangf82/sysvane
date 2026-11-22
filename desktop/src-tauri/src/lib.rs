@@ -18,6 +18,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             window::is_flyout,
             window::open_dashboard,
+            window::open_log_folder,
             window::identify_monitor,
             core_proc::start_core,
             core_proc::core_start_status,
@@ -49,6 +50,11 @@ pub fn run() {
             }
             Ok(())
         })
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while building tauri application")
+        .run(|_, event| {
+            if matches!(event, tauri::RunEvent::Exit) {
+                lcd::cleanup_staged();
+            }
+        });
 }

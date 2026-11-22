@@ -10,8 +10,8 @@ pub struct Snapshot {
     pub mem: Mem,
     pub disks: Vec<Disk>,
     pub nets: Vec<Net>,
-    /// First NVIDIA GPU only. None when NVML is missing or the read failed.
-    pub gpu: Option<Gpu>,
+    /// All detected GPUs (discrete first, then integrated). Empty when none is readable.
+    pub gpus: Vec<Gpu>,
     /// Empty when no sensor is readable.
     pub temps: Vec<Temp>,
     /// The busiest ones, the most CPU first.
@@ -33,6 +33,8 @@ pub struct Device {
     pub id: DeviceId,
     /// What the user sees, such as "AL258Q · Display 2". Empty for the core and the fake device.
     pub name: String,
+    /// Device model name when separate from `name` (e.g., "Levita Vision" for the cooler LCD).
+    pub model: Option<String>,
     pub status: DeviceStatus,
     pub error: Option<String>,
     pub controls: Vec<Control>,
@@ -86,6 +88,10 @@ pub struct Host {
     pub processes: u32,
     pub threads: u32,
     pub handles: u32,
+    pub admin: bool,
+    pub core_version: String,
+    pub pawnio: bool,
+    pub log_dir: String,
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -182,6 +188,8 @@ pub struct Proc {
 #[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
 pub struct Gpu {
     pub name: String,
+    pub vendor: String,
+    pub integrated: bool,
     pub driver: Option<String>,
     pub util: u32,
     pub mem_used: u64,
@@ -192,6 +200,7 @@ pub struct Gpu {
     pub clock_gr_mhz: Option<u32>,
     pub clock_mem_mhz: Option<u32>,
     pub fan_pct: Option<u32>,
+    pub fan_rpm: Option<u32>,
     pub enc_util: Option<u32>,
     pub dec_util: Option<u32>,
     pub pcie_gen: Option<u32>,

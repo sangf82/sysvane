@@ -25,6 +25,10 @@ pub trait Module: Send + 'static {
     fn name(&self) -> String {
         String::new()
     }
+    /// Optional hardware model name separate from `name` (such as "Levita Vision").
+    fn model(&self) -> Option<String> {
+        None
+    }
     /// First call on the module's own thread, under the watchdog: read the device here, not in `new`.
     fn start(&mut self) -> Result<(), String> {
         Ok(())
@@ -73,6 +77,7 @@ enum Job {
 #[derive(Default)]
 struct Shared {
     name: String,
+    model: Option<String>,
     controls: Vec<Control>,
     profiles: Vec<String>,
     modes: Vec<String>,
@@ -148,8 +153,9 @@ impl Host {
                 if let Err(e) = &result {
                     crate::system::log::error(&format!("{id:?}: {e}"));
                 }
-                let (name, controls, profiles, modes, presets, extras, cards) = (
+                let (name, model, controls, profiles, modes, presets, extras, cards) = (
                     module.name(),
+                    module.model(),
                     module.controls(),
                     module.profiles(),
                     module.modes(),
@@ -159,6 +165,7 @@ impl Host {
                 );
                 let mut s = state.lock().unwrap();
                 s.name = name;
+                s.model = model;
                 s.controls = controls;
                 s.profiles = profiles;
                 s.modes = modes;
@@ -205,6 +212,7 @@ impl Host {
         Device {
             id: self.id,
             name: s.name.clone(),
+            model: s.model.clone(),
             status: if error.is_some() {
                 DeviceStatus::Failed
             } else {

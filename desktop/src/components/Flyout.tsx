@@ -30,13 +30,13 @@ export function Flyout({ s, h }: { s: Snapshot; h: History }) {
           <Graph data={h[K.cpu] ?? []} max={100} />
         </div>
       </Block>
-      {s.gpu && (
-        <Block title="GPU" right={`${pct(s.gpu.util)}${s.gpu.temp_c != null ? `, ${temp(s.gpu.temp_c)}` : ""}`}>
+      {s.gpus.map((g, i) => (
+        <Block key={`${g.name}-${i}`} title={s.gpus.length > 1 ? `GPU ${i + 1}` : "GPU"} right={`${pct(g.util)}${g.temp_c != null ? `, ${temp(g.temp_c)}` : ""}`}>
           <div className="spark">
-            <Graph data={h[K.gpu] ?? []} max={100} />
+            <Graph data={h[K.gpu(i)] ?? []} max={100} />
           </div>
         </Block>
-      )}
+      ))}
       <Block title={t("Memory")}>
         <Meter label="RAM" value={memPercent(s)} right={t("{a} of {b}", { a: bytes(s.mem.used), b: bytes(s.mem.total) })} />
       </Block>

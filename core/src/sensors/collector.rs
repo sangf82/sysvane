@@ -43,6 +43,10 @@ fn host(totals: &SysTotals) -> Host {
         processes: totals.processes,
         threads: totals.threads,
         handles: totals.handles,
+        admin: crate::ipc::access::is_elevated(),
+        core_version: env!("CARGO_PKG_VERSION").to_owned(),
+        pawnio: crate::sensors::cputemp::pawnio_installed(),
+        log_dir: crate::system::log::dir().display().to_string(),
     }
 }
 
@@ -53,7 +57,7 @@ pub struct Collector {
     nets: Networks,
     comps: Components,
     users: Users,
-    gpu: Option<Worker<Gpu>>,
+    gpu: Option<Worker<Vec<Gpu>>>,
     cpu_temp: Option<Worker<Vec<Temp>>>,
     perf: Option<Perf>,
     devices: Arc<Devices>,
@@ -91,7 +95,11 @@ impl Collector {
             mem: self.mem(&totals),
             disks: self.disks(&perf, elapsed_s),
             nets: self.nets(elapsed_s),
-            gpu: self.gpu.as_mut().and_then(Worker::latest),
+            gpus: self
+                .gpu
+                .as_mut()
+                .and_then(Worker::latest)
+                .unwrap_or_default(),
             temps: self.temps(),
             processes: self.processes(elapsed_s),
             devices: self.devices.snapshot(),

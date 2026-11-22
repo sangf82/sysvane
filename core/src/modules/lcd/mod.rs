@@ -172,6 +172,10 @@ impl<T: Transport> Module for Lcd<T> {
             .map_or_else(String::new, |(pm, sub)| format!("PM {pm}, SUB {sub}"))
     }
 
+    fn model(&self) -> Option<String> {
+        Some("Levita Vision".to_owned())
+    }
+
     fn controls(&self) -> Vec<Control> {
         Vec::new()
     }

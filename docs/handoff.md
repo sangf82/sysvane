@@ -1,45 +1,36 @@
 # Handoff
 
-Updated 2026-11-17. Language: vi. Đọc file này trước; cây thư mục và quy tắc: `docs/architecture.md`; milestone: `docs/plan.md`; kết quả review UI: `docs/ui-review.md`; giao thức LCD: `docs/devices/lcd/protocol.md`.
+Updated 2026-11-22. Language: vi. Đọc file này trước; kiến trúc: `docs/architecture.md`; milestone: `docs/plan.md`; review UI: `docs/ui-review.md`; nghiên cứu scaling GPU: `docs/devices/monitor/gpu-scaling.md`.
 
 ## State
-Nhánh `main`, tag `v0.0.5`, 4 commit chưa push (M5 LCD là `5dee092`). M5 đã test (117 core + 3 wire, clippy debug/release, `npm run build`) và commit; bỏ qua code-review theo ý chủ. Phiên này làm đợt review UI/UX từng màn: Overview, Performance, sidebar, Settings xong và chủ chấp nhận; Displays mới làm bước 1-2, chủ chưa ưng về trải nghiệm. Chủ chưa muốn phát hành `v0.0.6`.
+Nhánh `main`, tag `v0.0.5`. M5 LCD xong. Phiên này xong: đa GPU (NVML + AMD ADLX, `gpus: Vec<Gpu>`, `PROTOCOL = 6`), review Cooler LCD (1 tầng tab `Theme | Layout | Playback`, `Device.model`), Settings bước 6 (`System` + `open_log_folder`), và vá bảo mật (`install.rs`, `import_background`, `lcd_stage_image`, `open_log_folder`, CSP). Chưa phát hành `v0.0.6`.
 
-## Uncommitted (chỉ UI, chưa ai nhìn bằng mắt trừ phần chủ đã thử tay; `npm run build` đạt; chưa commit)
-- Displays: `Displays.tsx` (grid thiết bị chia nhóm Monitors/Cooler, list lớp 2 kéo đổi độ rộng, Identify), `Lcd.tsx` (`lcdState`), `glyphs.tsx`.
-- Identify kiểu Windows: `src-tauri/src/{window,lib}.rs`, `Identify.tsx`, `main.tsx`, `host.ts`.
-- Shell: `App.tsx` (sidebar collapse/resize), `Splitter.tsx`, `styles.css` (`--page-max` 1360 px căn giữa).
-- Overview/Performance: `Overview.tsx`, `charts.tsx`, `styles.css`.
-- Settings: `Settings.tsx`, `Switch.tsx`, `Dropdown.tsx`, `i18n.ts`.
-- Docs: `docs/ui-review.md`, learning `displays-page-opens-on-a-grid`.
-Gợi ý commit tách nhóm: Displays, shell và sidebar, Overview và Performance, Settings. Chạy `trail check` trước; hỏi chủ.
+## Uncommitted
+Giữ nguyên để commit sau khi chủ chạy probe trên máy thật:
+- `core/src/modules/monitor/scaling.rs`, `monitor/mod.rs`, `core/src/system/mode.rs`, `core/src/main.rs`, `docs/devices/monitor/gpu-scaling.md`, `.trail/learnings/2026-11-17-displays-becomes-devices-grouped-by-category-sangf82.md`.
+- `settings/graft/.cache/`: cache cục bộ do `trail` tạo (không commit).
 
 ## Next
-1. Làm kĩ Displays (phiên mới, theo `docs/ui-review.md` mục Displays): hỏi chủ chỗ chưa ưng trước, thử tay trang bằng bản mới, rồi bước 3 (LCD một tầng tab Theme | Layout | Playback) và bước 4 (panel monitor: Profiles, Picture, Colour DDC và GPU xếp chồng, Display). Mỗi bước một lô, `verify` sau mỗi lô. Done khi chủ thử tay và ưng.
-2. Thêm `model` vào wire cho LCD (tên thật thay nhãn cố định "Levita Vision"): `wire/` + `desktop/src/wire.ts` cùng lúc (agent `rust-core`).
-3. Settings bước 6: trường trạng thái core (admin, phiên bản core, PawnIO, đường dẫn log) rồi thêm lại nhóm System (đã bỏ vì chỉ là chỗ trống).
-4. Tồn từ trước: terminal admin `cargo test -p sysvane-core trust`; sửa rẻ theo báo cáo kiểm toán `C:\Users\sluon\security-audit-skill\sysvane\run-1\REPORT.md` (lọc `gpu_file` từ EDID, thư mục tạm trong cây khóa, hạ quyền UI do tray mở, `SetDefaultDllDirectories`).
+1. Chủ chạy `cargo run -p sysvane-core -- --probe-scaling` (tắt `tauri dev` trước), đổi độ phân giải + "Perform scaling on" Display/GPU trong NVIDIA Control Panel, chạy lại. Done khi giá trị NVAPI/CCD đổi theo control panel.
+2. Lô ghi GPU scaling (`rust-core` + advisor): setter NVAPI/ADLX qua đếm ngược giữ/hoàn tác ở core, lưu giá trị cũ trước khi ghi; thêm dropdown trong tab Advanced (`wire/` và `desktop/src/wire.ts` cùng lúc).
+3. Chủ thử tay trên phần cứng thật: đa GPU (NVIDIA + AMD ADLX), Cooler LCD (tab mới, Upload image khi non-admin/admin), Settings `#system` + nút `Mở` thư mục log, và tab General/Advanced (`extras`).
+4. Xem lại phần còn lại của `docs/ui-review.md` (Settings bước 7 nếu còn) hoặc `/release v0.0.6` khi chủ yêu cầu.
 
 ## Decisions
-- Displays: trang đầu là lưới thiết bị chia Monitors và Cooler (USB); mở một thiết bị thì hiện list dọc lớp 2 cạnh màn chính; một thiết bị thì bỏ qua lưới. Lý do: người dùng không phân biệt được monitor và LCD (learning đã lưu).
-- Collapse chỉ ở sidebar chính (kéo đổi độ rộng, độ rộng và trạng thái lưu ở localStorage); list thiết bị chỉ kéo đổi độ rộng. Sidebar hai trạng thái dùng chung một bộ quy tắc (mục 37 px, icon x = 18).
-- Identify hiện số lên đúng màn hình (cửa sổ Tauri nhỏ, 2 s) thay vì nháy màu; lệnh `identify` ở core và `wire.ts` còn nhưng không dùng (có thể xóa).
-- Settings: một cột cuộn có danh sách neo, About chỉ giới thiệu và link GitHub, PawnIO thành chú thích nhỏ (plan M1 bắt buộc thông báo LGPL trong About); nhóm Advanced (Test device) chỉ hiện ở bản debug.
-- Nội dung trang giới hạn 1360 px và căn giữa; Performance dùng `.perf` đặt `absolute inset:0`.
+- Đa GPU dùng `gpus: Vec<Gpu>` (`PROTOCOL = 6`); AMD nạp `amdadlx64.dll` theo đúng C `*Vtbl` (`IADLXSystemVtbl`, `IADLXGPU*`, `IADLXPerformanceMonitoringServices`), phân biệt iGPU qua `GPUTYPE_INTEGRATED`.
+- `import_background` giữ đường dẫn nội bộ nhưng khóa ở core: chỉ ổ đĩa cục bộ (`Prefix::Disk` + `RootDir`, chặn forward/mixed UNC, `..`, NTFS ADS), duyệt từng thư mục cha chống reparse, và khi elevated kiểm tra `AccessCheck` qua `CreateRestrictedToken` (bỏ `S-1-5-32-544` + `DISABLE_MAX_PRIVILEGE`); `install.rs` fail-closed khi elevated nếu thư mục data không trusted.
+- `C:\Users\sluon\security-audit-skill\sysvane\run-1\REPORT.md` không tồn tại trên máy; vá bảo mật theo kiểm tra trực tiếp trust boundary và review Gemini 4 Neon.
 
 ## Open questions
-- Giấy phép của SysVane: repo chưa có LICENSE; hàng GitHub chưa nêu tên giấy phép.
-- Chủ chưa ưng điều gì ở Displays (bố cục, luồng, hay chi tiết)? Hỏi trước khi làm bước 3 và 4.
-- Còn từ trước: coi tiến trình Medium cùng user là ranh giới bảo mật (khuyến nghị có); profile gồm độ sáng và carousel (khuyến nghị có); nút "Làm mới màn hình" (để sau).
+- Giấy phép SysVane (chưa có `LICENSE`).
+- Coi tiến trình Medium cùng user là ranh giới bảo mật (khuyến nghị có); profile gồm độ sáng và carousel (khuyến nghị có).
 
 ## Not verified
-- Hầu hết thay đổi UI chưa quan sát trên màn hình thật: Identify đặt đúng màn (cần `monitor.name()` = `\\.\DISPLAYN`), kéo splitter, sidebar thu gọn và theme sáng, link GitHub có mở trong WebView không (shell chưa có plugin mở link), độ tương phản `--primary-deep` làm màu link, dòng đầu Disks khi hẹp, chiều cao thẻ Overview khi cửa sổ thấp.
-- Màn Cooler LCD và Display 2 chưa chụp được (review headless không đổi được thiết bị đang chọn).
-- Còn từ trước: khóa ACL khi core elevated, sleep/resume, rút cắm lại, GIF nền lâu dài, bản cài; 14 hướng kiểm toán chưa chạy.
+- `--probe-scaling`, đa GPU (NVML + AMD ADLX) và nhiệt độ trên driver/phần cứng thật.
+- Cooler LCD UI mới, Settings `#system` + `open_log_folder`, CSP trong `tauri dev` / bản cài đặt thực tế.
+- Từ trước: Identify, kéo splitter, theme sáng, ACL khi core elevated, sleep/resume, bản cài đặt.
 
 ## Gotchas
-- `agent-desktop` không thể chuyển thiết bị trong Displays (click headless) và không chụp được khi cửa sổ thu nhỏ; chủ mở app, agent chỉ snapshot, không tự khởi động app.
-- Tên class dễ trùng: `.settings` (lưới trang Settings) từng đè lên nút Settings của sidebar (nay là `nav-settings`); `.dlist` từng định nghĩa hai lần (nay Overview dùng `.odisks`).
-- `.perf` cần `position:absolute` vì `.content` không có chiều cao xác định (`height:100%` không giãn).
-- `tauri dev` chạy core thật: không build core khi dev đang chạy (os error 32). `TRCCAppStartup` còn `Ready` và `lcd.toml` đang `enabled = true`: TRCC và SysVane có thể giành tản lúc đăng nhập.
-- `trail note`: mỗi phiên một file learning; Edit cần Read lại file sau khi hook format sửa.
+- Build core khi `tauri dev` đang chạy gây `os error 32`; tắt dev trước.
+- Trên Windows, `Path::is_absolute()` trả `true` cho `//host/share` hoặc `/\host/share`, và `FILE_FLAG_OPEN_REPARSE_POINT` chỉ chặn link ở file cuối; phải kiểm tra `Prefix::Disk` + `RootDir` + duyệt thư mục cha.
+- `trail check` báo 4 conflict pre-existing ở `main.rs`, `monitor/mod.rs`, `profile.rs`, `vcp.rs` từ các commit trước.

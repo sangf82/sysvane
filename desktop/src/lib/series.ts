@@ -16,10 +16,10 @@ export const K = {
   commit: "commit",
   netRx: "net.rx",
   netTx: "net.tx",
-  gpu: "gpu",
-  gpuVram: "gpu.vram",
-  gpuTemp: "gpu.temp",
-  gpuPower: "gpu.power",
+  gpu: (i: number) => `gpu:${i}`,
+  gpuVram: (i: number) => `gpu:${i}.vram`,
+  gpuTemp: (i: number) => `gpu:${i}.temp`,
+  gpuPower: (i: number) => `gpu:${i}.power`,
   core: (i: number) => `core:${i}`,
   disk: (mount: string, series: "act" | "r" | "w") => `disk:${mount}.${series}`,
   net: (name: string, dir: "rx" | "tx") => `net:${name}.${dir}`,
@@ -46,11 +46,11 @@ export function record(prev: History, s: Snapshot): History {
     samples.push([K.disk(d.mount, "act"), d.active_pct ?? 0], [K.disk(d.mount, "r"), d.read_bps], [K.disk(d.mount, "w"), d.write_bps]);
   });
   s.nets.forEach((n) => samples.push([K.net(n.name, "rx"), n.rx_bps], [K.net(n.name, "tx"), n.tx_bps]));
-  if (s.gpu) {
-    samples.push([K.gpu, s.gpu.util], [K.gpuVram, percentOf(s.gpu.mem_used, s.gpu.mem_total)]);
-    if (s.gpu.temp_c != null) samples.push([K.gpuTemp, s.gpu.temp_c]);
-    if (s.gpu.power_w != null) samples.push([K.gpuPower, s.gpu.power_w]);
-  }
+  s.gpus.forEach((g, i) => {
+    samples.push([K.gpu(i), g.util], [K.gpuVram(i), percentOf(g.mem_used, g.mem_total)]);
+    if (g.temp_c != null) samples.push([K.gpuTemp(i), g.temp_c]);
+    if (g.power_w != null) samples.push([K.gpuPower(i), g.power_w]);
+  });
   const next = { ...prev };
   for (const [key, v] of samples) next[key] = push(prev[key], v);
   return next;
