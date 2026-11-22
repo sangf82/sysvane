@@ -1,0 +1,11 @@
+{
+  "name": "sysvane",
+  "displayName": "SysVane Harness",
+  "version": "1.0.0",
+  "description": "SysVane development harness for Antigravity: hardware safety & lint hooks, project subagents, workflow slash commands, trail learnings context, and shadcn MCP.",
+  "suggestedPrompts": [
+    "/status",
+    "/milestone",
+    "/handoff"
+  ]
+}
