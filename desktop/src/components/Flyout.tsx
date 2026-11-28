@@ -5,9 +5,10 @@ import { cpuTemp, diskName, memPercent, netTotals, shortGpuName } from "../lib/m
 import { type History, K } from "../lib/series";
 import { bytes, pct, rate, temp } from "../lib/format";
 import { Graph } from "./charts";
+import { lcdState } from "./Lcd";
 import { Flow } from "./layout";
 import { Meter } from "./meters";
-import type { Snapshot } from "../wire";
+import type { Device, Snapshot } from "../wire";
 
 type Tab = "system" | "graphics" | "devices";
 
@@ -82,6 +83,12 @@ function Graphics({ s, h }: { s: Snapshot; h: History }) {
   );
 }
 
+/** The LCD is on or off by the owner's switch; a monitor has no such state, so only a fault is shown. */
+const devState = (d: Device) => {
+  const { failed, on } = lcdState(d);
+  return failed ? t("Not working") : d.id === "lcd" ? (on ? t("On") : t("Off")) : "";
+};
+
 function Devices({ s }: { s: Snapshot }) {
   return (
     <>
@@ -93,7 +100,7 @@ function Devices({ s }: { s: Snapshot }) {
               {d.name}
               {d.model && <span className="muted"> · {d.model}</span>}
             </span>
-            <span className={d.status === "ok" ? "num muted" : "num"}>{d.status === "ok" ? t("On") : (d.error ?? t("Off"))}</span>
+            <span className="num muted">{devState(d)}</span>
           </div>
         ))}
     </>
