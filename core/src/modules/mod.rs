@@ -6,6 +6,7 @@ pub mod config;
 pub mod devices;
 #[cfg(debug_assertions)]
 pub mod fake;
+pub mod fan;
 pub mod lcd;
 pub mod monitor;
 pub mod rgb;
