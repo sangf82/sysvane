@@ -37,6 +37,7 @@ fn main() {
         Some(Mode::TempWorker) => return cputemp::worker_main(),
         Some(Mode::RegisterTask) => return install::run_register(),
         Some(Mode::UnregisterTask) => return install::run_unregister(),
+        Some(Mode::ProbeScaling) => return probe_scaling(),
         None => {}
     }
     if already_running() {
@@ -62,6 +63,25 @@ fn main() {
         })
     });
     tray::run(for_tray);
+}
+
+/// `--probe-scaling`: a GUI-subsystem exe has no console, so the report goes to the terminal when there
+/// is one and to a file.
+fn probe_scaling() {
+    let text = modules::monitor::scaling::report();
+    // The log folder when this user can write there, else the temp folder.
+    let in_log = system::log::dir();
+    let _ = std::fs::create_dir_all(&in_log);
+    let file = [
+        in_log.join("gpu-scaling.txt"),
+        std::env::temp_dir().join("sysvane-gpu-scaling.txt"),
+    ]
+    .into_iter()
+    .find(|f| std::fs::write(f, &text).is_ok());
+    println!("{text}");
+    if let Some(file) = file {
+        println!("saved to {}", file.display());
+    }
 }
 
 /// The monitors connected now, numbered in the order Windows lists them.

@@ -9,14 +9,17 @@ pub enum Mode {
     /// Elevated one-shot run by the installer: registers the scheduled task that starts the core.
     RegisterTask,
     UnregisterTask,
+    /// Read-only one-shot: prints each display's GPU scaling, then exits. Never writes to a driver.
+    ProbeScaling,
 }
 
 impl Mode {
-    const ALL: [Mode; 4] = [
+    const ALL: [Mode; 5] = [
         Mode::GpuWorker,
         Mode::TempWorker,
         Mode::RegisterTask,
         Mode::UnregisterTask,
+        Mode::ProbeScaling,
     ];
 
     pub fn flag(self) -> &'static str {
@@ -25,6 +28,7 @@ impl Mode {
             Mode::TempWorker => "--temp-worker",
             Mode::RegisterTask => "--register-task",
             Mode::UnregisterTask => "--unregister-task",
+            Mode::ProbeScaling => "--probe-scaling",
         }
     }
 

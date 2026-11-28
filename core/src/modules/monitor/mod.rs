@@ -10,6 +10,7 @@ pub mod edid;
 pub mod gamma;
 pub mod mode;
 pub mod profile;
+pub mod scaling;
 pub mod vcp;
 
 use crate::modules::Module;
