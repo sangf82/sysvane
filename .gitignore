@@ -30,3 +30,6 @@ Desktop.ini
 .idea/
 
 captures/
+
+# trail cache created when it runs from settings/
+settings/graft/
