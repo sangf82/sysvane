@@ -18,6 +18,7 @@ const VI = {
   OK: "OK",
   "CPU temperature unavailable": "Không đọc được nhiệt độ CPU",
   "Needs administrator rights.": "Cần quyền quản trị.",
+  "PawnIO is not installed. Reinstall SysVane to restore CPU temperature.": "Chưa cài đặt PawnIO. Hãy cài lại SysVane để khôi phục nhiệt độ CPU.",
   "sysvane-core.exe could not be started. Reinstall SysVane, or check that the file is next to sysvane-ui.exe.": "Không khởi động được sysvane-core.exe. Hãy cài lại SysVane hoặc kiểm tra file này nằm cạnh sysvane-ui.exe.",
   "Not now": "Để sau",
   "Restarting…": "Đang khởi động lại…",

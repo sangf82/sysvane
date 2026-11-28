@@ -578,7 +578,8 @@ mod adlx {
                         mem_used,
                         mem_total: g.mem_total,
                         temp_c,
-                        power_w,
+                        // An integrated GPU showed 130 W while idle, so its power reading is not trusted (likely package power); left out.
+                        power_w: power_w.filter(|_| !g.integrated),
                         power_limit_w: None,
                         clock_gr_mhz,
                         clock_mem_mhz,

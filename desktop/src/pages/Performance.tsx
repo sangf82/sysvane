@@ -140,18 +140,20 @@ function GpuDetail({ g, index, count, h }: { g: Gpu; index: number; count: numbe
   const powerMax = powerLimit ?? Math.max(50, ...powerHist);
   return (
     <>
-      <Head title={count > 1 ? `GPU ${index + 1}` : "GPU"} sub={g.name} />
+      <Head title={count > 1 ? `GPU ${index + 1} Â· ${t(g.integrated ? "Integrated" : "Discrete")}` : "GPU"} sub={g.name} />
       <Stats
         items={[
           { label: t("Utilization"), value: pct(g.util), big: true },
-          { label: t("Dedicated memory"), value: of(bytes(g.mem_used), bytes(g.mem_total)), big: true },
+          ...(g.mem_total > 0 ? [{ label: t("Dedicated memory"), value: of(bytes(g.mem_used), bytes(g.mem_total)), big: true }] : []),
           { label: t("Temperature"), value: g.temp_c != null ? temp(g.temp_c) : t("n/a"), big: true },
         ]}
       />
       <PercentChart title={t("Utilization")} data={h[K.gpu(index)] ?? []} tall />
-      <Chart title={t("Dedicated memory")} scale={bytes(g.mem_total)}>
-        <Graph data={h[K.gpuVram(index)] ?? []} max={100} muted />
-      </Chart>
+      {g.mem_total > 0 && (
+        <Chart title={t("Dedicated memory")} scale={bytes(g.mem_total)}>
+          <Graph data={h[K.gpuVram(index)] ?? []} max={100} muted />
+        </Chart>
+      )}
       {g.temp_c != null && <TempChart title={t("Temperature")} data={h[K.gpuTemp(index)] ?? []} />}
       {g.power_w != null && (
         <Chart title={t("Power draw")} scale={powerLimit ? t("{w} W limit", { w: powerLimit.toFixed(0) }) : watts(powerMax)}>

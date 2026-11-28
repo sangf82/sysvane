@@ -8,25 +8,48 @@ use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System};
 use sysvane_wire::{FLYOUT_ARG, UI_EXE};
 use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use windows_sys::Win32::Foundation::{HWND, LPARAM};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    AllowSetForegroundWindow, DispatchMessageW, GetMessageW, MSG, TranslateMessage,
+    AllowSetForegroundWindow, DispatchMessageW, EnumWindows, GetMessageW, GetWindowThreadProcessId,
+    IsIconic, IsWindowVisible, MSG, SW_RESTORE, SetForegroundWindow, ShowWindow, TranslateMessage,
 };
 
-/// Whether any UI window is open, however it was started. The flyout opens the dashboard itself,
+/// The process id of an open UI window, however it was started. The flyout opens the dashboard itself,
 /// so the core cannot track the windows it launched.
-fn ui_running() -> bool {
-    let Ok(mut sys) = System::new() else {
-        return false;
-    };
+fn ui_pid() -> Option<u32> {
+    let mut sys = System::new().ok()?;
     sys.refresh_processes_specifics(ProcessesToUpdate::All, true, ProcessRefreshKind::nothing());
     sys.processes_by_exact_name(OsStr::new(UI_EXE))
         .next()
-        .is_some()
+        .map(|p| p.pid().as_u32())
 }
 
-/// Starts the UI next to this exe, as the flyout or the dashboard, unless one is already open.
+/// Brings the first visible window of `pid` to the front, restoring it when minimized.
+fn raise_window(pid: u32) {
+    unsafe extern "system" fn each(hwnd: HWND, pid: LPARAM) -> i32 {
+        let mut owner = 0;
+        // SAFETY: `hwnd` comes from EnumWindows and `owner` outlives the call.
+        unsafe {
+            GetWindowThreadProcessId(hwnd, &mut owner);
+            if owner == pid as u32 && IsWindowVisible(hwnd) != 0 {
+                if IsIconic(hwnd) != 0 {
+                    ShowWindow(hwnd, SW_RESTORE);
+                }
+                SetForegroundWindow(hwnd);
+                return 0;
+            }
+        }
+        1
+    }
+    // SAFETY: the callback only reads its arguments.
+    unsafe { EnumWindows(Some(each), pid as LPARAM) };
+}
+
+/// Starts the UI next to this exe, as the flyout or the dashboard. When one is already open, it is
+/// brought to the front instead (a minimized dashboard would otherwise ignore the tray click).
 fn launch_ui(flyout: bool) {
-    if ui_running() {
+    if let Some(pid) = ui_pid() {
+        raise_window(pid);
         return;
     }
     let Some(exe) = std::env::current_exe()

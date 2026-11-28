@@ -18,6 +18,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             window::is_flyout,
             window::open_dashboard,
+            window::close_flyout,
             window::open_log_folder,
             window::identify_monitor,
             core_proc::start_core,

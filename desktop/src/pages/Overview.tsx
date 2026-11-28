@@ -12,9 +12,9 @@ import type { Gpu as GpuInfo, Snapshot } from "../wire";
 type Open = (resource: string) => void;
 
 /** One module of the machine. The title opens its Performance page. */
-function Panel({ title, sub, open, wide, children }: { title: string; sub?: string; open?: () => void; wide?: boolean; children: React.ReactNode }) {
+function Panel({ title, sub, open, wide, cls, children }: { title: string; sub?: string; open?: () => void; wide?: boolean; cls?: string; children: React.ReactNode }) {
   return (
-    <section className={`opanel${wide ? " wide" : ""}`} aria-label={title}>
+    <section className={`opanel${wide ? " wide" : ""}${cls ? ` ${cls}` : ""}`} aria-label={title}>
       <header>
         <h2>
           {open ? (
@@ -95,7 +95,7 @@ function Gpu({ g, index, count, h, open }: { g: GpuInfo; index: number; count: n
   const limit = g.power_limit_w && g.power_limit_w > 0 ? g.power_limit_w : null;
   const footer = [g.clock_gr_mhz != null && `${t("Graphics clock")} ${g.clock_gr_mhz} MHz`, fan && `${t("Fan")} ${fan}`].filter(Boolean).join(" · ");
   return (
-    <Panel title={count > 1 ? `GPU ${index + 1}` : "GPU"} sub={g.name} open={() => open(RES.gpu(index))}>
+    <Panel title={count > 1 ? `GPU ${index + 1} · ${t(g.integrated ? "Integrated" : "Discrete")}` : "GPU"} sub={g.name} cls="gpu" open={() => open(RES.gpu(index))}>
       <Stats
         items={[
           { label: t("Utilization"), value: pct(g.util), big: true },
@@ -105,7 +105,7 @@ function Gpu({ g, index, count, h, open }: { g: GpuInfo; index: number; count: n
       <Chart title={t("Utilization")} scale="100%">
         <Graph data={h[K.gpu(index)] ?? []} max={100} />
       </Chart>
-      <Meter label={t("Dedicated memory")} value={percentOf(g.mem_used, g.mem_total)} right={of(bytes(g.mem_used), bytes(g.mem_total))} />
+      {g.mem_total > 0 && <Meter label={t("Dedicated memory")} value={percentOf(g.mem_used, g.mem_total)} right={of(bytes(g.mem_used), bytes(g.mem_total))} />}
       {g.power_w != null &&
         (limit ? (
           <Meter label={t("Power")} value={percentOf(g.power_w, limit)} right={t("{a} W of {b} W", { a: g.power_w.toFixed(0), b: limit.toFixed(0) })} />
@@ -293,7 +293,7 @@ export function Overview({ s, h, open }: { s: Snapshot; h: History; open: Open }
           <dd className="num">{dur(s.host.uptime_s)}</dd>
         </dl>
       </header>
-      <div className={`ogrid${s.gpus.length > 0 ? "" : " nogpu"}`}>
+      <div className={`ogrid${s.gpus.length === 0 ? " nogpu" : s.gpus.length > 1 ? " multigpu" : ""}`}>
         <Cpu s={s} h={h} open={open} />
         {s.gpus.map((g, i) => (
           <Gpu key={`${g.name}-${i}`} g={g} index={i} count={s.gpus.length} h={h} open={open} />

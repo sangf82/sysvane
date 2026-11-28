@@ -65,6 +65,14 @@ pub async fn identify_monitor(app: AppHandle, number: u32) -> Result<(), String>
     Ok(())
 }
 
+/// Esc in the flyout. Does nothing in the dashboard window.
+#[tauri::command]
+pub fn close_flyout(app: AppHandle, mode: State<Flyout>) {
+    if mode.0 {
+        app.exit(0);
+    }
+}
+
 /// Opens the full dashboard as a new process, then closes the flyout.
 #[tauri::command]
 pub fn open_dashboard(app: AppHandle) {

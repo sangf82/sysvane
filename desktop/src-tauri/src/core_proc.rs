@@ -61,8 +61,15 @@ pub fn start_core(app: AppHandle) -> &'static str {
 /// Restarts the core with administrator rights after the user accepts the Windows prompt: an elevated
 /// PowerShell enables the scheduled task (or registers it when it is missing), then the unelevated core
 /// is stopped and the task starts the elevated one. Nothing here takes a value from the webview.
+/// Async so it runs off the main thread: waiting for the Windows prompt there would freeze the window.
 #[tauri::command]
-pub fn restart_core_elevated(app: AppHandle) -> &'static str {
+pub async fn restart_core_elevated(app: AppHandle) -> &'static str {
+    tauri::async_runtime::spawn_blocking(move || restart_elevated(&app))
+        .await
+        .unwrap_or("failed")
+}
+
+fn restart_elevated(app: &AppHandle) -> &'static str {
     let core = std::env::current_exe()
         .ok()
         .map(|p| p.with_file_name(CORE_EXE))
@@ -87,7 +94,7 @@ pub fn restart_core_elevated(app: AppHandle) -> &'static str {
         .creation_flags(CREATE_NO_WINDOW)
         .status();
     std::thread::sleep(Duration::from_secs(1));
-    spawn_core(&app)
+    spawn_core(app)
 }
 
 #[tauri::command]

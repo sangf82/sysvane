@@ -54,7 +54,7 @@ p { margin: 0; }
 .icon { flex: none; }
 .row { display: flex; justify-content: space-between; align-items: center; gap: var(--sm); }
 .flow { display: inline-flex; align-items: center; gap: var(--xs); }
-.primary { background: var(--primary); color: var(--on-primary); border: 0; border-radius: var(--r-sm); padding: var(--sm) var(--lg); font-size: 14px; font-weight: 500; cursor: pointer; }
+.primary { background: var(--primary); color: var(--on-primary); border: 0; border-radius: var(--r-sm); padding: var(--sm) var(--lg); font-size: 13px; font-weight: 500; cursor: pointer; }
 .primary:hover, .primary:active { background: var(--primary-deep); }
 
 /* Shell: sidebar + content. The sidebar is the second neutral layer. */
@@ -151,6 +151,9 @@ table { width: 100%; border-collapse: collapse; font-size: 13px; }
 .opanel { grid-column: span 2; display: flex; flex-direction: column; gap: var(--md); min-width: 0; padding: var(--lg); border: 1px solid var(--hairline); border-radius: 12px; background: var(--canvas); }
 .opanel.wide { grid-column: span 4; }
 .opanel.full, .ogrid.nogpu .opanel:first-child { grid-column: 1 / -1; }
+/* Several GPUs: the CPU takes a row and the GPUs share the next, so a small integrated GPU leaves no hole beside the others. */
+.ogrid.multigpu .opanel:first-child { grid-column: 1 / -1; }
+.ogrid.multigpu .opanel.gpu { grid-column: span 3; }
 .opanel > header { display: flex; justify-content: space-between; align-items: center; gap: var(--md); min-height: 28px; }
 .opanel > header > .muted { font-size: 12px; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .opanel .stats { grid-template-columns: repeat(auto-fit, minmax(96px, 1fr)); }
@@ -177,7 +180,7 @@ table { width: 100%; border-collapse: collapse; font-size: 13px; }
 .opanel .chart.grow .plot { min-height: 48px; }
 /* By the content width, not the window: the sidebar changes size too. Halves, then one column. */
 @container (max-width: 1040px) { .opanel { grid-column: span 3; } .opanel.wide { grid-column: 1 / -1; } }
-@container (max-width: 720px) { .opanel { grid-column: 1 / -1; } }
+@container (max-width: 720px) { .opanel, .ogrid.multigpu .opanel.gpu { grid-column: 1 / -1; } }
 .link { background: none; border: 0; padding: 0; font-weight: 500; cursor: pointer; text-align: left; text-decoration: underline; text-decoration-color: var(--hairline-strong); text-underline-offset: 3px; }
 .link:hover { text-decoration-color: var(--ink); }
 a.link { color: var(--primary-deep); text-decoration-color: var(--primary-deep); }
@@ -300,11 +303,22 @@ td.zero { color: var(--mute); }
 .paths code { display: block; padding: var(--sm) var(--md); background: #1c1c1c; color: #ffffff; border: 1px solid var(--hairline); border-radius: var(--r-sm); font: 12px/1.5 var(--mono); overflow-wrap: anywhere; }
 
 /* Flyout (320x480) */
-.flyout-main { padding: var(--md); max-height: 100vh; overflow-y: auto; }
-.flyout { display: flex; flex-direction: column; gap: var(--md); }
+.flyout-main { padding: var(--md); height: 100vh; overflow: hidden; }
+.flyout { display: flex; flex-direction: column; gap: var(--md); height: 100%; }
+/* Tabs at the top, the dashboard button at the bottom; only the middle scrolls, with no visible bar. */
+.ftabs { display: flex; border: 1px solid var(--hairline-strong); border-radius: var(--r-sm); overflow: hidden; flex: none; }
+.ftabs button { flex: 1; padding: var(--xs) var(--sm); background: none; border: 0; color: var(--mute); cursor: pointer; }
+.ftabs button:hover { color: var(--ink); }
+.ftabs button.on { background: var(--sel); color: var(--ink); font-weight: 500; }
+.fscroll { display: flex; flex-direction: column; gap: var(--md); flex: 1; min-height: 0; overflow-y: auto; scrollbar-width: none; }
+.fscroll::-webkit-scrollbar { display: none; }
 .fblock { display: flex; flex-direction: column; gap: var(--sm); padding-bottom: var(--md); border-bottom: 1px solid var(--hairline); }
-.fblock header { display: flex; justify-content: space-between; align-items: baseline; }
+.fblock:last-child { border-bottom: 0; padding-bottom: 0; }
+.fblock header { display: flex; justify-content: space-between; align-items: baseline; gap: var(--sm); }
+.fblock h2 { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .flyout .spark { height: 32px; }
+.fnote { font-size: 12px; }
+.fdev { padding-bottom: var(--sm); border-bottom: 1px solid var(--hairline); }
 
 /* Narrow windows: the resource list shrinks. */
 @media (max-width: 1000px) {
@@ -360,7 +374,7 @@ td.zero { color: var(--mute); }
 .al-body { margin: 0 0 var(--lg); color: var(--mute); }
 .al-body .notes { max-height: 40vh; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
 .al-actions { justify-content: flex-end; }
-.al-actions button:not(.primary) { background: none; border: 1px solid var(--hairline-strong); border-radius: var(--r-sm); padding: var(--sm) var(--lg); font-size: 14px; cursor: pointer; }
+.al-actions button:not(.primary) { background: none; border: 1px solid var(--hairline-strong); border-radius: var(--r-sm); padding: var(--sm) var(--lg); font-size: 13px; cursor: pointer; }
 .switch { position: relative; width: 36px; height: 20px; padding: 2px; border: 1px solid var(--hairline-strong); border-radius: 999px; background: var(--hairline-cool); cursor: pointer; display: inline-flex; align-items: center; }
 .switch[data-checked] { background: var(--primary); border-color: var(--primary); justify-content: flex-end; }
 .switch[data-disabled] { opacity: 0.5; cursor: default; }
@@ -385,7 +399,7 @@ td.zero { color: var(--mute); }
 .tag { flex: none; padding: 0 var(--xs); border: 1px solid var(--hairline-strong); border-radius: var(--r-xs); color: var(--mute); font-size: 11px; line-height: 16px; }
 .landing { display: flex; flex-direction: column; gap: var(--lg); }
 .dgroup { display: flex; flex-direction: column; gap: var(--sm); }
-.dhead { font-size: 12px; font-weight: 500; color: var(--mute); text-transform: uppercase; letter-spacing: 0.04em; }
+.dhead { font-size: 12px; font-weight: 500; color: var(--mute); }
 /* Device open: a narrow list beside the main screen. */
 .devs { display: grid; grid-template-columns: 200px minmax(0, 1fr); gap: var(--lg); align-items: start; }
 .dmain { display: flex; flex-direction: column; gap: var(--md); min-width: 0; }

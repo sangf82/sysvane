@@ -145,15 +145,21 @@ export default function App() {
     if (hasTemp()) setProblemSeen(true);
     else setElevateFailed(true);
   };
+  const needsAdmin = st.snap ? !st.snap.host.admin : coreProblem === "unelevated";
+  const missingPawnio = !!st.snap && st.snap.host.admin && !st.snap.host.pawnio;
   const alertEl = (
     <Alert
-      open={revealed && (elevating || elevateFailed || (noTemp && !!st.snap && !cpuTemp(st.snap)) || coreProblem === "unelevated") && !problemSeen}
+      open={revealed && (elevating || elevateFailed || (noTemp && !!st.snap && !cpuTemp(st.snap)) || needsAdmin) && !problemSeen}
       onClose={() => setProblemSeen(true)}
       title={t("CPU temperature unavailable")}
-      closeLabel={t("Not now")}
-      confirm={{ label: elevating ? t("Restarting…") : elevateFailed ? t("Try again") : t("Restart as administrator"), busy: elevating, onClick: elevate }}
+      closeLabel={needsAdmin || elevating ? t("Not now") : undefined}
+      confirm={
+        needsAdmin || elevating
+          ? { label: elevating ? t("Restarting…") : elevateFailed ? t("Try again") : t("Restart as administrator"), busy: elevating, onClick: elevate }
+          : undefined
+      }
     >
-      <p>{elevateFailed ? t("Still unavailable.") : t("Needs administrator rights.")}</p>
+      <p>{missingPawnio && !elevating ? t("PawnIO is not installed. Reinstall SysVane to restore CPU temperature.") : elevateFailed ? t("Still unavailable.") : needsAdmin ? t("Needs administrator rights.") : t("Still unavailable.")}</p>
     </Alert>
   );
   // Phases: no snapshot -> only the mark (or the calm disconnected message); first snapshot -> sidebar, content, then corner chips (CSS stagger).

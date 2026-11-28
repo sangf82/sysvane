@@ -10,6 +10,7 @@ const call = <T>(command: string, fallback: T): Promise<T> => (isTauri() ? invok
 
 export const isFlyout = () => call("is_flyout", false);
 export const openDashboard = () => call("open_dashboard", undefined);
+export const closeFlyout = () => call("close_flyout", undefined);
 export const openLogFolder = () => (isTauri() ? invoke<void>("open_log_folder") : Promise.resolve());
 /** Shows `number` big on Windows display `number` for about 2 s (a shell window; no hardware, no core command). */
 export const identifyMonitor = (number: number) => (isTauri() ? invoke<void>("identify_monitor", { number }) : Promise.resolve());
