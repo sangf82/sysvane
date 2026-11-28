@@ -94,10 +94,11 @@ fn monitors() -> Vec<modules::Host> {
         .collect()
 }
 
-/// The other compiled-in modules. The fake device exists in debug builds only. The LCD is always
-/// registered but stays off, and opens nothing, until the owner enables it.
+/// The other compiled-in modules. The fake device exists in debug builds only. The LCD and RGB are always
+/// registered but stay off, and run nothing, until the owner enables them.
 fn modules(hub: Arc<hub::Hub>) -> Vec<modules::Host> {
     use modules::lcd::{display::Dirs, display::Display, usb::WinUsb};
+    use modules::rgb::{Rgb, backend::OpenRgbCli, conflicts::WinConflicts};
     let feed = Arc::new(move || hub.subscribe());
     let lcd = Display::new(
         sysvane_wire::DeviceId::Lcd,
@@ -105,8 +106,15 @@ fn modules(hub: Arc<hub::Hub>) -> Vec<modules::Host> {
         feed,
         Dirs::system(),
     );
+    let rgb = Rgb::new(
+        sysvane_wire::DeviceId::Rgb,
+        OpenRgbCli,
+        WinConflicts,
+        modules::config::dir().join("rgb.toml"),
+        system::trust::data_dir().join("rgb").join("profiles"),
+    );
     #[allow(unused_mut)]
-    let mut all = vec![modules::Host::spawn(lcd)];
+    let mut all = vec![modules::Host::spawn(lcd), modules::Host::spawn(rgb)];
     #[cfg(debug_assertions)]
     all.push(modules::Host::spawn(modules::fake::Fake::new(
         modules::config::dir().join("fake.toml"),

@@ -40,7 +40,15 @@ const ADMINISTRATORS: &str = "S-1-5-32-544";
 /// P: no inheritance from ProgramData. SY and BA full; BU read and execute, for the UI to read the preview.
 const LOCKED: &str = "D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)";
 /// The folders under `SysVane` the core uses, parents first.
-pub const FOLDERS: [&str; 5] = ["config", "logs", "lcd", "lcd/themes", "config/monitor"];
+pub const FOLDERS: [&str; 7] = [
+    "config",
+    "logs",
+    "lcd",
+    "lcd/themes",
+    "config/monitor",
+    "rgb",
+    "rgb/profiles",
+];
 /// shortcut: a tree deeper or wider than this is refused, not walked; raise if a real theme needs it.
 const MAX_DEPTH: u32 = 6;
 const MAX_ENTRIES: usize = 5000;
@@ -348,12 +356,20 @@ mod tests {
         let r = root("ok");
         let data = r.join("SysVane");
         prepare(&data, &FOLDERS).unwrap();
-        for f in ["config", "logs", "lcd", "lcd/themes"] {
+        for f in ["config", "logs", "lcd", "lcd/themes", "rgb", "rgb/profiles"] {
             assert!(data.join(f).is_dir(), "{f}");
         }
         prepare(&data, &FOLDERS).unwrap();
         if is_elevated() {
-            for f in ["", "config", "logs", "lcd", "lcd/themes"] {
+            for f in [
+                "",
+                "config",
+                "logs",
+                "lcd",
+                "lcd/themes",
+                "rgb",
+                "rgb/profiles",
+            ] {
                 let text = acl(&data.join(f));
                 assert!(text.contains("(OI)(CI)(RX)"), "Users read only: {text}");
                 assert!(!text.contains("(I)"), "inheritance cut: {text}");

@@ -3,6 +3,7 @@ import { Alert } from "../components/Alert";
 import { Dropdown } from "../components/Dropdown";
 import { Glyph } from "../components/glyphs";
 import { LcdSettings, lcdState } from "../components/Lcd";
+import { RgbSettings } from "../components/Rgb";
 import { Slider } from "../components/Slider";
 import { Splitter, usePersisted } from "../components/Splitter";
 import { identifyMonitor, sendCommand } from "../lib/host";
@@ -101,6 +102,7 @@ function seen(d: Device) {
 }
 
 const isLcd = (d: Device) => d.id === "lcd";
+const isRgb = (d: Device) => d.id === "rgb";
 
 /** What a card and a list row show for one device. The LCD's name stays a fixed label: the wire only carries the handshake (PM/SUB), kept as a tooltip. */
 function info(d: Device) {
@@ -108,6 +110,10 @@ function info(d: Device) {
     const { failed, on } = lcdState(d);
     const model = d.model || t("Levita Vision");
     return { short: t("Cooler LCD"), sub: `${model} · 1600 × 720`, ok: on, status: failed ? t("Not working") : on ? t("On") : t("Off"), hint: d.name };
+  }
+  if (isRgb(d)) {
+    const on = d.controls.find((c) => c.id === "enable")?.value === true;
+    return { short: t("Lighting"), sub: t("OpenRGB"), ok: on && !d.error, status: d.error ? t("Not working") : on ? t("On") : t("Off"), hint: d.error ?? undefined };
   }
   const [model, display] = d.name.includes(" · ") ? d.name.split(" · ") : [d.name, ""];
   const b = num(d, "brightness");
@@ -138,13 +144,14 @@ const arrows = (follow: boolean) => (e: React.KeyboardEvent<HTMLElement>) => {
 function Card({ d, on, pick }: { d: Device; on: boolean; pick: () => void }) {
   const i = info(d);
   const lcd = isLcd(d);
+  const rgb = isRgb(d);
   const number = Number(/Display (\d+)/.exec(d.name)?.[1]) || undefined;
   return (
     <div className="dcard">
       <button className={`mcard${on ? " on" : ""}`} role="radio" aria-checked={on} title={i.hint} onClick={pick}>
-        {lcd ? (
+        {lcd || rgb ? (
           <span className="mglyph" aria-hidden>
-            <Glyph name="cooler" size={24} />
+            <Glyph name={lcd ? "cooler" : "palette"} size={24} />
           </span>
         ) : (
           <span className="mscreen" aria-hidden>
@@ -163,7 +170,7 @@ function Card({ d, on, pick }: { d: Device; on: boolean; pick: () => void }) {
           </span>
         </span>
       </button>
-      {!lcd && (
+      {!lcd && !rgb && (
         // Shows the Windows display number big on that monitor for 2 s (a shell window, not a monitor command).
         <button className="btn mid" aria-label={t("Identify {name}", { name: i.short })} title={t("Identify")} disabled={!number} onClick={() => identifyMonitor(number!).catch(() => {})}>
           <Glyph name="scan" />
@@ -188,7 +195,7 @@ function DeviceList({ all, current, pick, width, setWidth }: { all: Device[]; cu
           const on = d === current;
           return (
             <button key={key(d)} className="ditem" role="radio" aria-checked={on} tabIndex={on ? 0 : -1} title={`${i.short}: ${i.status}`} onClick={() => pick(key(d))}>
-              <Glyph name={isLcd(d) ? "cooler" : "monitor"} />
+              <Glyph name={isLcd(d) ? "cooler" : isRgb(d) ? "palette" : "monitor"} />
               <span className="dname">{i.short}</span>
               <i className={`dot${i.ok ? " on" : ""}`} />
             </button>
@@ -421,6 +428,7 @@ function Settings({ d, tab, setTab }: { d: Device; tab: Tab; setTab: (t: Tab) =>
 const CATEGORIES: { title: Msg; has: (d: Device) => boolean }[] = [
   { title: "Display", has: isMonitor },
   { title: "Cooling", has: isLcd },
+  { title: "Lighting", has: isRgb },
 ];
 
 /** Monitors over DDC/CI: one card per monitor, settings for the selected one. The core checks every value; this page only sends what the user picked. */
@@ -430,9 +438,10 @@ export function Devices({ devices, admin }: { devices: Device[]; admin: boolean 
   const [listW, setListW] = usePersisted("sysvane.devices.width", 200);
   const [scanning, setScanning] = useState(false);
   const [tab, setTab] = useState<Tab>("general");
-  // The cooler's LCD is one more device, listed after the monitors.
+  // The cooler's LCD and the RGB lighting are more devices, listed after the monitors.
   const lcd = devices.find(isLcd);
-  const all = lcd ? [...monitors, lcd] : monitors;
+  const rgb = devices.find(isRgb);
+  const all = [...monitors, ...[lcd, rgb].filter((d): d is Device => !!d)];
   // One device skips the landing; with more, nothing is open until a card is picked.
   const current = all.find((d) => key(d) === sel) ?? (all.length === 1 ? all[0] : undefined);
   const group = (title: string, list: Device[]) =>
@@ -466,7 +475,7 @@ export function Devices({ devices, admin }: { devices: Device[]; admin: boolean 
           {all.length > 1 && <DeviceList all={all} current={current} pick={setSel} width={listW} setWidth={setListW} />}
           <div className="dmain">
             {monitors.length === 0 && <p className="muted">{t("No monitor answers over DDC/CI. Turn on DDC/CI in the monitor's own menu, then press Scan.")}</p>}
-            {current === lcd ? <LcdSettings key={key(current)} d={current} admin={admin} /> : <Settings key={key(current)} d={current} tab={tab} setTab={setTab} />}
+            {current === lcd ? <LcdSettings key={key(current)} d={current} admin={admin} /> : current === rgb ? <RgbSettings key={key(current)} d={current} /> : <Settings key={key(current)} d={current} tab={tab} setTab={setTab} />}
           </div>
         </div>
       ) : all.length > 1 ? (

@@ -3,7 +3,7 @@
 
 export type TempKind = "cpu" | "ccd" | "sensor";
 
-export type DeviceId = "core" | "fake" | "lcd" | { monitor: number };
+export type DeviceId = "core" | "fake" | "lcd" | "rgb" | { monitor: number };
 
 export type ControlId =
   | "autostart"
@@ -44,7 +44,7 @@ export type DeviceStatus = "ok" | "failed";
 export type ExtraKind = "range" | "list";
 
 // Protocol version, as `PROTOCOL` in the wire crate.
-export const PROTOCOL = 6;
+export const PROTOCOL = 7;
 
 // Seconds between snapshots, as TICK in the wire crate.
 export const TICK_S = 1;

@@ -12,6 +12,8 @@ pub enum DeviceId {
     Monitor(u8),
     /// The Levita Vision LCD. Off until `ControlId::Enable` turns it on.
     Lcd,
+    /// OpenRGB lighting, run as an external `openrgb.exe`. Off until `ControlId::Enable` turns it on.
+    Rgb,
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Debug)]
@@ -30,12 +32,14 @@ pub enum ControlId {
     BlueGain,
     /// Apply the profile named by a `Text` value. Only the setting's own codes are written.
     /// LCD: shows the theme named by the `Text`; `Device.profiles` lists them.
+    /// RGB: applies the `.orp` profile named by the `Text` (saved as the choice); `Device.profiles` lists them.
     Profile,
     /// Save the monitor's current settings as a profile named by a `Text` value.
     /// LCD: saves the shown theme (with moved cards and background) as a local theme of that name.
     SaveProfile,
     /// Core: detect monitors again (`Bool(true)`), for one plugged in or woken after the core started.
     /// LCD: reads the themes folder again (`Bool(true)`), after a theme folder was copied in.
+    /// RGB: reads the profiles folder again (`Bool(true)`), after a `.orp` file was copied in.
     Scan,
     /// Resolution and refresh rate as `Text("2560x1440@165")`, one of `Device.modes`. Temporary until kept.
     DisplayMode,
@@ -59,7 +63,7 @@ pub enum ControlId {
     /// A monitor image setting by VCP code, for a code the monitor lists beyond the named ones, such as
     /// volume or 6-axis saturation. A percentage of its maximum; the core takes only listed, allowlisted codes.
     Vcp(u8),
-    /// LCD: `Bool` turns the module on or off and keeps the choice. Off is the default and nothing is sent.
+    /// LCD and RGB: `Bool` turns the module on or off and keeps the choice. Off is the default and nothing is sent.
     Enable,
     /// LCD: seconds between themes of the carousel, `Int` 0 (off) or 5 to 3600.
     Carousel,

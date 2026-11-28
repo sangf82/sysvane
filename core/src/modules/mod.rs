@@ -8,6 +8,7 @@ pub mod devices;
 pub mod fake;
 pub mod lcd;
 pub mod monitor;
+pub mod rgb;
 
 use std::sync::mpsc::{RecvTimeoutError, SyncSender, sync_channel};
 use std::sync::{Arc, Mutex};

@@ -367,6 +367,14 @@ const VI = {
   "Moves a simulated device. For testing only.": "Điều khiển một thiết bị giả lập. Chỉ để thử nghiệm.",
   "A very low-RAM, tray-first Windows app for monitoring your PC and controlling its devices.": "Ứng dụng Windows rất nhẹ RAM, chạy trên khay hệ thống, để theo dõi máy tính và điều khiển thiết bị.",
   "CPU temperature: PawnIO by namazso (driver GPL-2.0, modules LGPL-2.1)": "Nhiệt độ CPU: PawnIO của namazso (driver GPL-2.0, module LGPL-2.1)",
+  Lighting: "Ánh sáng",
+  OpenRGB: "OpenRGB",
+  "Runs the OpenRGB profile you copied in": "Chạy hồ sơ OpenRGB bạn đã chép vào",
+  "Turn on the lighting profile": "Bật hồ sơ ánh sáng",
+  "No lighting profiles yet. Copy an .orp file exported from OpenRGB into %ProgramData%\\SysVane\\rgb\\profiles\\, then press Scan.": "Chưa có hồ sơ ánh sáng. Hãy chép tệp .orp xuất từ OpenRGB vào %ProgramData%\\SysVane\\rgb\\profiles\\, rồi bấm Quét.",
+  "After copying a profile in, scan to list it": "Sau khi chép hồ sơ vào, bấm Quét để hiện danh sách",
+  "Lighting did not run: {why}": "Ánh sáng không chạy: {why}",
+  "Other lighting software or Windows Dynamic Lighting holds the lights. Stop it or turn Dynamic Lighting off, then turn the profile off and on again.": "Phần mềm chiếu sáng khác hoặc Windows Dynamic Lighting đang giữ đèn. Hãy tắt phần mềm đó hoặc tắt Dynamic Lighting, rồi tắt và bật lại hồ sơ.",
 } satisfies Record<string, string>;
 
 export type Msg = keyof typeof VI;
