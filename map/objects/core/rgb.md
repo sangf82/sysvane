@@ -28,7 +28,7 @@ Multiple suites touching SMBus/HID RGB buses corrupt writes; OpenRGB also prints
 - **owns:** `rgb.toml`, `.orp` profile discovery, service stop/restore state
 - **owned-by:** `Host` (`core/src/modules/devices.rs`)
 - **joins:** `desktop/src/components/Rgb.tsx`, `core/src/system/trust.rs`, `desktop/src-tauri/installer-hooks.nsh`
-- **looks-like-but-is-not:** `docs/_archive/rgb-phase1-design.md` (superseded pre-code spec)
+- **looks-like-but-is-not:** `core/src/modules/fan/` (unwired engine; RGB is live)
 
 ## If you change this
 

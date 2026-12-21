@@ -13,7 +13,7 @@ Updated 2026-12-21. Reflects the repository as built (`M0`–`M6` live, `M7` Fan
 ```text
 sysvane/
 ├─ AGENTS.md  LICENSE  README.md  Cargo.toml  rust-toolchain.toml  skills-lock.json
-├─ DESIGN.md  PRODUCT.md         kept at root (referenced by CSS & frontend agent)
+├─ DESIGN.md                     kept at root (referenced by CSS & frontend agent)
 │
 ├─ core/                         sysvane-core
 │  ├─ assets/                    tray-32.rgba, pawnio/ (AMDFamily17.bin + COPYING)
@@ -46,8 +46,7 @@ sysvane/
 │  ├─ plan.md                    milestones & Armoury Crate parity roadmap
 │  ├─ devices/                   monitor/, lcd/, rgb/, fan/ (live specs & safety reviews)
 │  ├─ releases/                  vX.Y.Z.md (hardcoded by .github/workflows/release.yml)
-│  ├─ research/                  dated historical research notes
-│  └─ _archive/                  superseded specs, one-off reviews, old DDC dual profile
+│  └─ research/                  dated historical research notes
 │
 ├─ branding/logo/                logo kit and icon generator scripts
 ├─ tools/                        read-only hardware probes (probe-ddc, probe-temp)

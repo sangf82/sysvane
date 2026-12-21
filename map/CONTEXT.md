@@ -7,7 +7,7 @@ Read `map/AGENTS.md` first, then open either `effects/CONTEXT.md` (for a change)
 | Universe | Meaning |
 |---|---|
 | `live` | In force. Implement and verify against these. |
-| `leftover` | Still on disk (often in `docs/_archive/`), not the active path. Do not treat as spec. |
+| `leftover` | Still on disk, not the active path. Do not treat as spec. |
 | `ghost` | Compiled or drafted, not wired end-to-end (e.g., `core/src/modules/fan/`). Do not wire to UI/hardware without owner sign-off. |
 
 ## Maintenance

@@ -1,10 +1,10 @@
 # Handoff
 
-Updated 2026-12-21. Language: vi. Đọc file này trước; kiến trúc: `docs/architecture.md`; bản đồ hệ thống/tác động: `map/AGENTS.md`; milestone: `docs/plan.md`; RGB: `docs/devices/rgb/research.md` (spec cũ: `docs/_archive/rgb-phase1-design.md`); Fan: `docs/devices/fan/research.md`, `docs/devices/fan/safety-review.md`.
+Updated 2026-12-21. Language: vi. Đọc file này trước; kiến trúc: `docs/architecture.md`; bản đồ hệ thống/tác động: `map/AGENTS.md`; milestone: `docs/plan.md`; RGB: `docs/devices/rgb/research.md`; Fan: `docs/devices/fan/research.md`, `docs/devices/fan/safety-review.md`.
 
 ## State
 Nhánh `main`, tag mới nhất `v0.0.6`, đã push lên `origin/main` (gồm `265917e` M6 RGB nền, `59dbde9` M7 Fan Phase 2A, commit M6 RGB wire v9 + LCD reconnect + sửa lỗi review, merge `origin/chore/add-mit-license` thêm MIT `LICENSE`, và cập nhật `AGENTS.md` Pane context). M0–M5 xong; M6 RGB (Take control/Restore, 3 tab All/Per-device/Profile, tự cài OpenRGB 1.1 + PawnIO trong NSIS, animation Apply, ẩn chọn màu cho mode không màu, kiểm tra `first_cli_error` khi quét) và sửa LCD tự reconnect 3 lần + `WinUsb_ResetPipe` + `just_recovered` đã được commit; `fmt`, `clippy --all-targets -D warnings`, 210+3 test, `tsc && vite build` đều xanh.
-- **Cập nhật kế hoạch (2026-12-01):** `docs/plan.md` và `PRODUCT.md` đã chuyển sang lộ trình **Armoury Crate Hardware & Control Parity** (giữ M0–M6, mở rộng M6.5–M11) theo quy trình parity từng đơn vị của `rust-anything` (`record` -> `front-door`/`TakeControl` -> `diff`/`gate` -> `lift`), kèm kiểm kê service/port Armoury Crate thực tế trên máy.
+- **Cập nhật kế hoạch (2026-12-01):** `docs/plan.md` đã chuyển sang lộ trình **Armoury Crate Hardware & Control Parity** (giữ M0–M6, mở rộng M6.5–M11) theo quy trình parity từng đơn vị của `rust-anything` (`record` -> `front-door`/`TakeControl` -> `diff`/`gate` -> `lift`), kèm kiểm kê service/port Armoury Crate thực tế trên máy.
 
 ## Uncommitted
 - Không có. Working tree sạch; các branch cũ (`t3/*`, `ao/*`, `backup/pre-rewrite`), dead worktrees và thư mục `crate/` đã dọn sạch; `CLAUDE.md` đã khôi phục.

@@ -30,16 +30,13 @@ Tài liệu ghi nhận quy trình cân chỉnh màu sắc phần cứng (DDC/CI)
 
 ## 3. Danh Sách File Profile Đã Tạo
 
-Các profile live hiện nằm tại `core/src/modules/monitor/profiles/`. Bản dual-setup cũ được lưu tham khảo tại `docs/_archive/ddc-profiles/Calibrated-Dual-Setup.json`:
+Các profile live hiện nằm tại `core/src/modules/monitor/profiles/`:
 
-1. **`docs/_archive/ddc-profiles/Calibrated-Dual-Setup.json`** *(lưu trữ)*:
-   - Chứa cấu hình độc lập cho cả 2 màn hình (Trái & Phải) từ CLI Python cũ.
-   - Mặc định **bỏ qua cổng vào (0x60)** để tránh màn hình đen khi thứ tự cổng thay đổi. Chỉ thêm `--include-input` khi bạn chắc chắn cách đấu dây.
-2. **`core/src/modules/monitor/profiles/Calibrated-Left.json`**:
+1. **`core/src/modules/monitor/profiles/Calibrated-Left.json`**:
    - Profile riêng cho Màn hình Trái (DP1 - 20 thanh ghi).
-3. **`core/src/modules/monitor/profiles/Calibrated-Right.json`**:
+2. **`core/src/modules/monitor/profiles/Calibrated-Right.json`**:
    - Profile riêng cho Màn hình Phải (DP2 - 32 thanh ghi).
-4. **`core/src/modules/monitor/profiles/Color-Accurate-D65.json`**:
+3. **`core/src/modules/monitor/profiles/Color-Accurate-D65.json`**:
    - Profile chuẩn 6500K sRGB tổng quát.
 
 ---

@@ -10,10 +10,10 @@ A very low-RAM, tray-first Windows app for hardware monitoring, displays, periph
 - `wire/` — shared IPC contract (`sysvane-wire`): pipe names, protocol version, command & snapshot types.
 - `desktop/` — on-demand flyout and dashboard (`sysvane-ui.exe`, Tauri 2 + React/Vite) and TS mirror `desktop/src/wire.ts`.
 - `map/` — ICM system map of objects, processes, and change-impact waterfalls (`map/AGENTS.md`).
-- `docs/` — architecture, plan, handoff, device specs, release notes, dated research, and `_archive/`.
+- `docs/` — architecture, plan, handoff, device specs, release notes, and dated research.
 - `branding/logo/` — logo kit and icon build scripts.
 - `tools/` — read-only hardware probes; `scripts/` — release helpers (`bump-version.ps1`).
-- `DESIGN.md`, `PRODUCT.md` — design system and product brief.
+- `DESIGN.md` — design system.
 - `AGENTS.md`, `skills-lock.json`, `.agents/skills/` — shared agent instructions and `skills.sh` skills.
 
 ## Requirements
