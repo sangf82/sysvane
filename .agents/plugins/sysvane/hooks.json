@@ -31,14 +31,5 @@
         "timeout": 180
       }
     ]
-  },
-  "sysvane-trail": {
-    "SessionStart": [
-      {
-        "type": "command",
-        "command": "powershell -NoProfile -ExecutionPolicy Bypass -File hooks\\trail-session-start.ps1",
-        "timeout": 10
-      }
-    ]
   }
 }

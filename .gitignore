@@ -11,7 +11,8 @@ dist/
 *.p12
 *.snk
 
-# local Claude Code state; skills are third-party, restore from skills-lock.json
+# local agent state; third-party skills live in .agents/skills/ (restore from skills-lock.json)
+.agents/skills/
 .claude/settings.local.json
 .claude/worktrees/
 .claude/skills/
@@ -30,6 +31,3 @@ Desktop.ini
 .idea/
 
 captures/
-
-# trail cache created when it runs from settings/
-settings/graft/

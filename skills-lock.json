@@ -15,13 +15,6 @@
       "computedHash": "",
       "installMode": "copy"
     },
-    "impeccable": {
-      "source": "pbakaus/impeccable",
-      "sourceType": "github",
-      "skillPath": ".agents/skills/impeccable/SKILL.md",
-      "computedHash": "",
-      "installMode": "copy"
-    },
     "rust-best-practices": {
       "source": "apollographql/skills",
       "sourceType": "github",

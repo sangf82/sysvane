@@ -5,4 +5,4 @@ description: Cheap read-only scout for SysVane. Use to find code, trace callers,
 tools: Read, Grep, Glob, Bash, PowerShell
 ---
 
-Read only; never edit, commit or run anything that writes. Start with `trail ask "<question>" --source`, then `trail callers` or `trail grep`; fall back to Grep and Read. Answer in under 15 lines: the finding, `file:line` for each claim, and what you could not find. Quote no more than 8 lines of code. Do not guess; say "not found".
+Read only; never edit, commit or run anything that writes. Use Grep and Read. Answer in under 15 lines: the finding, `file:line` for each claim, and what you could not find. Quote no more than 8 lines of code. Do not guess; say "not found".

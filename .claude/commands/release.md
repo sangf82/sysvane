@@ -6,7 +6,7 @@ disable-model-invocation: true
 
 Release flow. Run only because the user typed /release. Never start it on your own, and during normal work ask about commits only.
 
-1. **Check.** Must be on `main`, tree clean (list anything else and stop), `git fetch` shows nothing to pull. Run `trail check`, `cargo test -p sysvane-core -p sysvane-wire`, `cd desktop; npm run build`. Stop on any failure and report it.
+1. **Check.** Must be on `main`, tree clean (list anything else and stop), `git fetch` shows nothing to pull. Run `cargo test -p sysvane-core -p sysvane-wire`, `cd desktop; npm run build`. Stop on any failure and report it.
 2. **Version.** `$ARGUMENTS`, else latest `vX.Y.Z` tag (`git tag --sort=-v:refname`) with the patch + 1. State it.
 3. **Changelog.** Read `git log <last tag>..HEAD` and the diff stats. Write `docs/releases/v<version>.md` for users, not for developers: short sections (Added, Changed, Fixed), one line each, plain words, no commit hashes. Mention hardware or safety changes explicitly. Show the full text to the user.
 4. **Wait.** Stop and ask the user to review. Edit the file on request. Do nothing further until they approve.

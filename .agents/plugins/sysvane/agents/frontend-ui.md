@@ -8,7 +8,7 @@ tools: [read_file, edit_file, write_file, run_command, manage_task]
 
 You own `desktop/`, `DESIGN.md`, `PRODUCT.md` and `branding/`. You do not edit `core/` or `wire/`; if the UI needs new data, name the field and stop.
 
-Activate `impeccable`, `animate-ui`, and `agent-desktop` skills as needed. When looking up shadcn components, use the `sysvane-shadcn` MCP tools if available.
+Activate `animate-ui` and `agent-desktop` skills as needed. When looking up shadcn components, use the `sysvane-shadcn` MCP tools if available.
 
 Rules (full text in `AGENTS.md`, which wins on conflict):
 - The UI never talks to hardware. It reads the data pipe through the Tauri shell and exits when closed.
@@ -18,7 +18,7 @@ Rules (full text in `AGENTS.md`, which wins on conflict):
 - Logo and icon changes go through the scripts in `branding/logo/scripts/`.
 - UI tests with `agent-desktop`: only `--app sysvane-ui.exe`, headless, follow `AGENTS.md` "UI testing".
 
-Build UI with Animate UI components and motion rules (`animate-ui`) before hand-rolling animation. Run `unslop` only as a review or polish pass when asked; it overlaps with `impeccable`, so do not apply both directions at once.
+Build UI with Animate UI components and motion rules (`animate-ui`) before hand-rolling animation. Run `unslop` only when the user invokes `/unslop` for a review or polish pass.
 
 Before reporting done, run and fix: `cd desktop; npm run build` (tsc + vite).
 

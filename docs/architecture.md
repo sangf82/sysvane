@@ -1,61 +1,67 @@
 # Architecture and file tree
 
-Decided 2026-11-15. Marked **[later]** = created only when real code for it exists (no empty folders).
+Updated 2026-12-21. Reflects the repository as built (`M0`–`M6` live, `M7` Fan Phase 2A pure engine). For edit-impact waterfalls and colliding terms, open [`../map/AGENTS.md`](../map/AGENTS.md).
 
 ## Processes
 
-- `sysvane-core.exe` (`core/`) — the only background process. Sensors, tray, pipes and every device module (fan, RGB, LCD, monitor…) run here. Target: elevated from a scheduled task (M1).
+- `sysvane-core.exe` (`core/`) — the only background process. Sensors, tray, pipes, trust checks, and every device module run here, elevated from the `SysVane Core` scheduled task.
 - `sysvane-ui.exe` (`desktop/`) — started on demand, exits when closed, never touches hardware. Talks to the core over named pipes only.
-- `wire/` — the contract between the two: pipe and process names, commands, snapshot types. Both Rust sides depend on it; `desktop/src/wire.ts` mirrors it and a test fails on drift. A future web UI would use the same contract.
+- `wire/` — shared IPC contract (`PROTOCOL = 9`): pipe/process names, commands, snapshot types. `desktop/src/wire.ts` mirrors it and a Rust test fails on drift.
 
 ## Tree
 
-```
+```text
 sysvane/
-├─ AGENTS.md  README.md  Cargo.toml  rust-toolchain.toml  skills-lock.json
-├─ DESIGN.md  PRODUCT.md        root on purpose: the impeccable skill and the design.md lint expect them here
+├─ AGENTS.md  LICENSE  README.md  Cargo.toml  rust-toolchain.toml  skills-lock.json
+├─ DESIGN.md  PRODUCT.md         kept at root (referenced by CSS & frontend agent)
 │
 ├─ core/                         sysvane-core
-│  ├─ assets/                    tray-32.rgba, pawnio/ (driver module + COPYING)
+│  ├─ assets/                    tray-32.rgba, pawnio/ (AMDFamily17.bin + COPYING)
 │  └─ src/
-│     ├─ sensors/                generic monitoring: cputemp, gpu, perf, collector, latest
-│     ├─ modules/                device modules, compiled in
-│     │  ├─ mod.rs               Module trait, host, static detect() list
-│     │  ├─ config.rs  devices.rs  fake.rs
-│     │  ├─ monitor/             M4: mod (Module), vcp (allowlist + guarded write, caps), profile, ddc (dxva2, EDID), mode, gamma, edid, profiles/*.json
-│     │  ├─ fan/ rgb/ lcd/ mouse/ keyboard/ headset/   [later] <vendor>.rs each
-│     │  └─ vendors/<vendor>/    [later] protocol shared across kinds (e.g. an AIO's pump, fan, LCD, RGB); no Module impl
-│     ├─ ipc/                    pipe, commands, access, hub
-│     └─ system/                 tray, install, power, mode, worker, log, win
+│     ├─ ipc/                    access, commands, hub, pipe
+│     ├─ sensors/                collector, cputemp, gpu, latest, perf
+│     ├─ system/                 install, log, mode, power, tray, trust, win, worker
+│     └─ modules/
+│        ├─ mod.rs               Module trait, Host thread & watchdog
+│        ├─ config.rs  devices.rs  fake.rs
+│        ├─ monitor/             M4 live: DDC/CI, EDID, modes, gamma, scaling, profiles/*.json
+│        ├─ lcd/                 M5 live: frame, usb (WinUSB), display, render, theme, jpegcheck
+│        ├─ rgb/                 M6 live: backend (OpenRGB CLI), config, conflicts (TakeControl/Restore)
+│        └─ fan/                 M7 Phase 2A (unwired): backend, config, curve, safety
 │
-├─ wire/src/                     consts, command, snapshot
+├─ wire/src/                     consts, command, snapshot, lib (mirror test)
 │
 ├─ desktop/                      sysvane-ui
-│  ├─ src-tauri/src/             lib, core_proc (starts the core), relay (pipe → UI), window
+│  ├─ src-tauri/                 Tauri shell, core_proc, relay, lcd, window, installer-hooks.nsh
 │  └─ src/
-│     ├─ pages/                  Overview, Performance, Processes, Settings
-│     ├─ components/             Alert, Dropdown, Flyout, Switch, charts, layout, meters
-│     ├─ lib/                    host.ts + update.ts (the only places that call Tauri), i18n, format, metrics, series, store, theme
+│     ├─ pages/                  Overview, Performance, Processes, Devices, Settings
+│     ├─ components/             Lcd, Rgb, BgEditor, Flyout, Alert, Dropdown, Slider, Splitter, Switch, charts, meters, layout
+│     ├─ lib/                    host.ts + update.ts (only Tauri callers), i18n, format, metrics, series, store, theme
 │     └─ wire.ts                 TS mirror of wire/
 │
-├─ branding/logo/                logo kit and the scripts that build it and the Tauri icons
-│
+├─ map/                          ICM System map: objects, processes, effects/CONTEXT.md, _tools/
 ├─ docs/
 │  ├─ architecture.md            this file
-│  ├─ handoff.md                 current work in progress; read before starting, update when a step ends
-│  ├─ plan.md                    plan and status
-│  ├─ devices/ddc/               calibration, VCP notes, profiles/ (move next to the DDC code at M4)
-│  └─ research/                  dated, historical notes
+│  ├─ handoff.md                 current WIP and next steps
+│  ├─ plan.md                    milestones & Armoury Crate parity roadmap
+│  ├─ devices/                   monitor/, lcd/, rgb/, fan/ (live specs & safety reviews)
+│  ├─ releases/                  vX.Y.Z.md (hardcoded by .github/workflows/release.yml)
+│  ├─ research/                  dated historical research notes
+│  └─ _archive/                  superseded specs, one-off reviews, old DDC dual profile
 │
-├─ tools/                        read-only hardware probes, usable without the core
+├─ branding/logo/                logo kit and icon generator scripts
+├─ tools/                        read-only hardware probes (probe-ddc, probe-temp)
 ├─ scripts/                      release helpers (bump-version.ps1)
-└─ .github/  .claude/  .trail/
+├─ .agents/                      skills.sh canonical .agents/skills/ (gitignored) + Antigravity plugin
+├─ .claude/                      hooks, agents, slash commands, .claude/skills/ junctions (gitignored)
+└─ .github/workflows/            ci.yml, release.yml
 ```
 
 ## Rules
 
-- A new device = one `.rs` file under `core/src/modules/<kind>/` + one data profile. The UI draws one panel per kind from the module's descriptor, so it does not change.
-- Sensors stay generic; no sensor trait until a second source exists. Bus/transport abstraction waits for a second vendor on the same bus.
-- No dynamic plugins, no per-module cargo features. Board variants are data, never code.
-- React code calls Tauri only through `desktop/src/lib/host.ts` (and `lib/update.ts` for the updater plugin). That keeps a later split into a shared `ui/` + `desktop/` shell + `web/` shell to a folder move.
-- Do not split `desktop/` into Tauri shell and React until a second shell exists: Tauri expects them together, and the move touches `tauri.conf.json`, CI, `bump-version.ps1`, the lint hook and the `wire.ts` path test.
+- **No dynamic plugins, no per-module cargo features.** Device modules compile in; board variants are data.
+- **Safety lives in the core.** Every hardware write goes through one guarded path per module.
+- **React calls Tauri only through** `desktop/src/lib/host.ts` and `desktop/src/lib/update.ts`.
+- **Single entry file:** `AGENTS.md` is shared by Claude Code, Antigravity, Pi, and other agents (no `CLAUDE.md` or `GEMINI.md` duplicates).
+- **Third-party skills (`skills.sh`):** canonical copies live in `.agents/skills/` (restored from `skills-lock.json`); `.claude/skills/` links via NTFS junctions.
+- **Do not split `desktop/`** into separate shell and UI packages until a second shell exists.

@@ -7,7 +7,7 @@ description: Prepare a SysVane release: verify checks, draft docs/releases/vX.Y.
 
 Release flow for `/release [X.Y.Z, default: next patch]`. Run only when the user explicitly invokes `/release`. Never start it unasked, and during normal work ask about commits only.
 
-1. **Check.** Must be on `main`, tree clean (list anything else and stop), and `git fetch` shows nothing to pull. Run `trail check`, `cargo test -p sysvane-core -p sysvane-wire`, `cd desktop; npm run build` (optionally via a stronger verification agent with `delegate_task`). Stop on any failure and report it.
+1. **Check.** Must be on `main`, tree clean (list anything else and stop), and `git fetch` shows nothing to pull. Run `cargo test -p sysvane-core -p sysvane-wire`, `cd desktop; npm run build` (optionally via a stronger verification agent with `delegate_task`). Stop on any failure and report it.
 2. **Version.** Use the version argument if provided; otherwise take the latest `vX.Y.Z` tag (`git tag --sort=-v:refname`) and increment patch by 1. State it.
 3. **Changelog.** Read `git log <last tag>..HEAD` and diff stats. Write `docs/releases/v<version>.md` for users, not developers: short sections (`Added`, `Changed`, `Fixed`), one line each, plain words, no commit hashes. Mention hardware or safety changes explicitly. Show the full text to the user.
 4. **Wait.** Stop and ask the user to review. Edit the file on request. Do nothing further until they approve.

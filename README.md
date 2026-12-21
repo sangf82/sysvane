@@ -1,18 +1,20 @@
 # SysVane
 
-A very low-RAM, tray-first Windows app for hardware monitoring, displays, peripherals, RGB, fans and AIO LCD screens. It is built to replace ASUS Armoury Crate and vendor device suites.
+A very low-RAM, tray-first Windows app for hardware monitoring, displays, peripherals, RGB, fans, and AIO LCD screens — replacing ASUS Armoury Crate and vendor device suites. Licensed under the [MIT License](LICENSE).
 
-Early stage: monitoring works (CPU, memory, GPU, disks, network, processes, a tray icon, a flyout and a dashboard). Device control (displays, LCD, RGB, fans) is not built yet. See [docs/plan.md](docs/plan.md).
+**Status:** Monitoring, installer/auto-update, DDC/CI monitor control, Thermalright Levita Vision LCD, and M6 RGB (OpenRGB CLI + `TakeControl`/`Restore`) are implemented (`M0`–`M6`). M7 Fan safety logic (`SafeDuty`) is compiled without UI wiring yet. See [docs/plan.md](docs/plan.md) and [docs/handoff.md](docs/handoff.md).
 
 ## Layout
 
-- `core/` — background program, Rust.
-- `desktop/` — flyout and dashboard, Tauri 2 + React/Vite.
-- `wire/` — what the core and the UI share: pipe name, process names, snapshot types.
-- `branding/logo/` — logo kit and the scripts that build it.
-- `DESIGN.md` — design system; `PRODUCT.md` — product brief.
-- `docs/` — architecture, plan and status, work in progress (`handoff.md`), monitor calibration notes, dated research.
-- `tools/` — read-only hardware probes; `scripts/` — release helpers.
+- `core/` — background daemon (`sysvane-core.exe`, Rust): sensors, tray, IPC pipes, trust checks, and device modules.
+- `wire/` — shared IPC contract (`sysvane-wire`): pipe names, protocol version, command & snapshot types.
+- `desktop/` — on-demand flyout and dashboard (`sysvane-ui.exe`, Tauri 2 + React/Vite) and TS mirror `desktop/src/wire.ts`.
+- `map/` — ICM system map of objects, processes, and change-impact waterfalls (`map/AGENTS.md`).
+- `docs/` — architecture, plan, handoff, device specs, release notes, dated research, and `_archive/`.
+- `branding/logo/` — logo kit and icon build scripts.
+- `tools/` — read-only hardware probes; `scripts/` — release helpers (`bump-version.ps1`).
+- `DESIGN.md`, `PRODUCT.md` — design system and product brief.
+- `AGENTS.md`, `skills-lock.json`, `.agents/skills/` — shared agent instructions and `skills.sh` skills.
 
 ## Requirements
 

@@ -1,6 +1,6 @@
 # Handoff
 
-Updated 2026-12-21. Language: vi. Đọc file này trước; kiến trúc: `docs/architecture.md`; milestone: `docs/plan.md`; RGB: `docs/devices/rgb/research.md`, `docs/devices/rgb/design.md`; Fan: `docs/devices/fan/research.md`, `docs/devices/fan/safety-review.md`.
+Updated 2026-12-21. Language: vi. Đọc file này trước; kiến trúc: `docs/architecture.md`; bản đồ hệ thống/tác động: `map/AGENTS.md`; milestone: `docs/plan.md`; RGB: `docs/devices/rgb/research.md` (spec cũ: `docs/_archive/rgb-phase1-design.md`); Fan: `docs/devices/fan/research.md`, `docs/devices/fan/safety-review.md`.
 
 ## State
 Nhánh `main`, tag mới nhất `v0.0.6`, đã push lên `origin/main` (gồm `265917e` M6 RGB nền, `59dbde9` M7 Fan Phase 2A, commit M6 RGB wire v9 + LCD reconnect + sửa lỗi review, merge `origin/chore/add-mit-license` thêm MIT `LICENSE`, và cập nhật `AGENTS.md` Pane context). M0–M5 xong; M6 RGB (Take control/Restore, 3 tab All/Per-device/Profile, tự cài OpenRGB 1.1 + PawnIO trong NSIS, animation Apply, ẩn chọn màu cho mode không màu, kiểm tra `first_cli_error` khi quét) và sửa LCD tự reconnect 3 lần + `WinUsb_ResetPipe` + `just_recovered` đã được commit; `fmt`, `clippy --all-targets -D warnings`, 210+3 test, `tsc && vite build` đều xanh.
@@ -29,7 +29,7 @@ Nhánh `main`, tag mới nhất `v0.0.6`, đã push lên `origin/main` (gồm `2
 ## Not verified
 - Phản hồi trực tiếp của người dùng sau bản build RAM `Direct` cuối cùng (log `15:07–15:08Z` chạy sạch `Direct`/`Static`/`Breathing`/`Rainbow` không lỗi, nhưng chưa xác nhận bằng mắt).
 - `ROG OMNI RECEIVER` khi thiết bị không dây đang thức (lúc quét `LEDs:` rỗng), RGB giữ màu qua S3 sleep, và nút **Restore** sau phiên mới.
-- Super I/O thật (`NCT6701D`?), `--probe-scaling`, `trail check` (`trail` không có trên PATH của shell này).
+- Super I/O thật (`NCT6701D`?), `--probe-scaling`.
 
 ## Gotchas
 - OpenRGB 1.1: `--list-devices` không in `Modes:` (phải dùng `--list-detailed`); CLI in lỗi `Error:`/`Wrong number of colors` ra `stdout` nhưng vẫn trả `exit(0)`; chạy `openrgb.exe` không quyền Admin sẽ abort vì PawnIO.

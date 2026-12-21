@@ -12,4 +12,4 @@ Run only because the user typed /milestone. Lead (you, Sonnet) decides and write
 4. **Develop.** Rust in `core/` or `wire/`: delegate to `rust-core`; UI in `desktop/`: delegate to `frontend-ui`; small single-file edits you do yourself. One task at a time; code that writes to hardware gets an advisor check before it is declared done.
 5. **Test.** `verify` runs the checks after each task. Fix failures yourself or send them back to the writer agent. Tests use fake devices only; real-hardware checks are listed for the owner to run and are never run by an agent.
 6. **Review.** `code-review` on the diff; advisor on safety-relevant changes.
-7. **Close.** Update `docs/handoff.md` (State, Next, Not verified), `trail note` for decisions and dead ends, then ask the owner whether to commit. Do not mention release; that is `/release`.
+7. **Close.** Update `docs/handoff.md` (State, Next, Not verified), then ask the owner whether to commit. Do not mention release; that is `/release`.

@@ -6,7 +6,7 @@ disable-model-invocation: true
 
 Run only because the user typed /status. Read-only: change nothing, run nothing that writes.
 
-1. Read `docs/handoff.md`, the current milestone in `docs/plan.md`, and `git status --short`, `git log --oneline -5`, `git tag --sort=-v:refname` (first one). For a focus in `$ARGUMENTS`, run `trail ask "<focus>"` and read the learnings it lists. Use `scout` for lookups.
+1. Read `docs/handoff.md`, the current milestone in `docs/plan.md`, and `git status --short`, `git log --oneline -5`, `git tag --sort=-v:refname` (first one). Use `scout` for lookups.
 2. Answer in the language on the handoff's `Language:` line (`en` or `vi`); if missing, use the language the user wrote in and suggest `/handoff` to set it.
 3. Treat handoff and plan as historical: if a claim is cheap to check (a file exists, a commit is there, the tree matches "Uncommitted"), check it and say where it differs.
 4. Answer in at most 20 lines:

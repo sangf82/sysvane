@@ -9,8 +9,8 @@ Root `AGENTS.md` remains the canonical project contract. This plugin adds the An
 
 ## Skills & MCP Discipline
 
-- Third-party skills in `.claude/skills/` are loaded via `.agents/skills.json` without duplication.
-- Use `unslop` only as an explicit polish/review pass when requested; do not mix its direction with `impeccable` in the same pass.
+- Third-party skills follow the `skills.sh` layout in `.agents/skills/` (tracked in `skills-lock.json`; `.claude/skills/` links to it via NTFS junctions).
+- Use `unslop` only when the user invokes `/unslop` for a polish/review pass.
 - For UI component lookup in `desktop/`, prefer the `sysvane-shadcn` MCP tools when available.
 
 ## Safety & Lifecycle Hooks
@@ -18,4 +18,3 @@ Root `AGENTS.md` remains the canonical project contract. This plugin adds the An
 - `hooks/guard-monitor.ps1` guards `run_command` against unsafe DDC/CI VCP writes (`0x04`/`0x05`/`0x06`/`0x08`, `0x60`, `0xC6`/`0xD6`) and restricts `agent-desktop` to `sysvane-ui.exe` headless usage. Never set `SYSVANE_ALLOW_UNSAFE=1` unless the user explicitly accepts losing video.
 - `hooks/format-rust.ps1` runs `rustfmt --edition 2024` after `.rs` edits/writes.
 - `hooks/lint-on-stop.ps1` checks changed Rust (`cargo fmt --check`, `cargo clippy -D warnings`) and TS (`tsc --noEmit`) files before finishing a turn.
-- `hooks/trail-session-start.ps1` injects `.trail` / `.trail/learnings/` context at session start. Run `trail ask "<task>" --source` before exploring and `trail check` before commits.
