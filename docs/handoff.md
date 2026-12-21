@@ -1,31 +1,39 @@
 # Handoff
 
-Updated 2026-11-28. Language: vi. Đọc file này trước; kiến trúc: `docs/architecture.md`; milestone: `docs/plan.md`; review UI: `docs/ui-review.md`; nghiên cứu scaling GPU: `docs/devices/monitor/gpu-scaling.md`; nghiên cứu RGB: `docs/devices/rgb/research.md`.
+Updated 2026-12-21. Language: vi. Đọc file này trước; kiến trúc: `docs/architecture.md`; milestone: `docs/plan.md`; RGB: `docs/devices/rgb/research.md`, `docs/devices/rgb/design.md`; Fan: `docs/devices/fan/research.md`, `docs/devices/fan/safety-review.md`.
 
 ## State
-Nhánh `main`, tag `v0.0.5`. M5 LCD xong; M6 RGB mới có nghiên cứu (`docs/devices/rgb/research.md`), chưa có code RGB. Phiên 2026-11-28 sửa UI/UX và lỗi, đã commit (xem `git log`): flyout tray thành 3 tab System/Graphics/Devices (nút Open dashboard ghim đáy, Esc đóng, thanh cuộn ẩn, ghi chú thiếu admin/PawnIO); bấm tray khi UI đang mở thì đưa cửa sổ lên (trước đó bị bỏ qua); `restart_core_elevated` chạy `async` nên UI không đứng sau UAC; Overview/Performance xử lý 2 GPU (nhãn Discrete/Integrated, GPU chia 3 cột, ẩn "0 B of 0 B"); ẩn công suất GPU tích hợp (ADLX báo 130 W lúc rảnh). Kiểm thử: fmt, clippy (debug + release), 132 + 3 test, `tsc`, `npm run build` đều qua. Chưa phát hành `v0.0.6`.
+Nhánh `main`, tag mới nhất `v0.0.6`, chưa push lên `origin/main` (có `265917e` M6 RGB nền, `59dbde9` M7 Fan Phase 2A, commit M6 RGB wire v9 + LCD reconnect + sửa lỗi review, và merge `origin/chore/add-mit-license` thêm MIT `LICENSE`). M0–M5 xong; M6 RGB (Take control/Restore, 3 tab All/Per-device/Profile, tự cài OpenRGB 1.1 + PawnIO trong NSIS, animation Apply, ẩn chọn màu cho mode không màu, kiểm tra `first_cli_error` khi quét) và sửa LCD tự reconnect 3 lần + `WinUsb_ResetPipe` + `just_recovered` đã được commit; `fmt`, `clippy --all-targets -D warnings`, 210+3 test, `tsc && vite build` đều xanh.
+- **Cập nhật kế hoạch (2026-12-01):** `docs/plan.md` và `PRODUCT.md` đã chuyển sang lộ trình **Armoury Crate Hardware & Control Parity** (giữ M0–M6, mở rộng M6.5–M11) theo quy trình parity từng đơn vị của `rust-anything` (`record` -> `front-door`/`TakeControl` -> `diff`/`gate` -> `lift`), kèm kiểm kê service/port Armoury Crate thực tế trên máy.
 
 ## Uncommitted
-- `settings/graft/.cache/`: cache cục bộ do `trail` tạo (không commit).
+- `AGENTS.md` (block `<!-- pane-agent-context:start -->` do Pane thêm), `CLAUDE.md` (đang bị xóa trong working tree) và `crate/` (untracked prototype ngoài repo) được giữ nguyên, chưa commit.
 
 ## Next
-1. **Kiểm tra thực tế ngày mai — M6 RGB (`docs/devices/rgb/research.md`)**: tạm dừng `ArmouryCrateService`, `LightingService`, `CorsairDeviceControlService`, `SONiXDDRService` (và thử tắt Windows Dynamic Lighting nếu cần), chạy OpenRGB 1.0+ kiểm tra khả năng nhận đủ `0B05:19AF` (TUF B850M + 3 ARGB Gen2), 2 thanh `CMH32GX5M2E6000Z36` (qua AMD SMBus `1022:790B` + PawnIO), và `ROG Azoth` / `Keris II Ace` qua `0B05:1ACE`.
-2. **Kiểm tra thực tế — GPU scaling probe**: tắt `tauri dev`, chạy `cargo run -p sysvane-core -- --probe-scaling`, đổi độ phân giải + "Perform scaling on" trong NVIDIA Control Panel rồi chạy lại để xác minh NVAPI/CCD đổi theo.
-3. Thử tay trên phần cứng thật: đa GPU (NVML + ADLX), Cooler LCD UI mới + Upload image, Settings `#system` + nút `Mở` thư mục log, và tab General/Advanced (`extras`).
-4. Sau khi chốt kết quả bước 1–2: quyết định backend M6 RGB (out-of-process OpenRGB CLI/SDK vs `LampArray 0x59/0x01` thuần Rust) và làm lô ghi GPU scaling (`rust-core` + advisor).
+1. **Xác nhận cuối M6 RGB trên phần cứng thật**: build lại installer (`target/` đã dọn sạch trước đó) và kiểm tra RAM Corsair DDR5 (`Direct`), mọi màu/mode ở `All devices` + `Per device`, giữ màu sau S3 sleep và nút **Restore**.
+2. **M7 Fan — khảo sát chỉ-đọc & chốt ngưỡng** (`docs/devices/fan/research.md` §5, `safety-review.md` §7): mở HWiNFO xác nhận Super I/O (`NCT6701D`?) và sơ đồ header (nhất là AIO Pump), kiểm tra driver xung đột (`WinRing0x64.sys`/`CtiAIo64.sys`/`AsIO3.sys`); xong khi chốt dừng ở đọc RPM (Phase 2B) hay làm PWM (Phase 3).
+3. **GPU scaling & ADLX iGPU power** (`docs/devices/monitor/gpu-scaling.md`): chạy `cargo run -p sysvane-core -- --probe-scaling` trước/sau đổi NVIDIA Control Panel; log thêm board power iGPU AMD trước khi hiện lại công suất iGPU.
+4. **Dọn branch cũ & push** (khi chủ dự án đồng ý): xác nhận xóa các branch đã gộp/cũ (`t3/*`, `ao/*`, `backup/pre-rewrite`), `git worktree prune`, quyết định `AGENTS.md`/`CLAUDE.md`/`crate/`, và push `main`.
 
 ## Decisions
-- M6 RGB ưu tiên hướng tách tiến trình `openrgb.exe` (`--noautoconnect --profile` / SDK v6 port 6742) để giữ ranh giới GPL-2.0 và 0 MB RAM nền nếu OpenRGB 1.0+ nhận đủ 4 nhóm thiết bị; chỉ viết HID `LampArray 0x59/0x01` thuần Rust cho `0B05:1ACE&MI_04` nếu OpenRGB sót thiết bị ngoại vi.
-- Tuyệt đối không đụng bus RGB khi `LightingService`, `ArmouryCrateService`, `CorsairDeviceControlService`, `SONiXDDRService` hoặc Windows Dynamic Lighting đang giữ thiết bị (nguy cơ treo Aura USB / SMBus `NACK`).
+- Subagent Claude: chỉ dùng `claude-haiku-5-5` với `effort: medium` (không dùng `high` hay Sonnet/Opus).
+- M6 RGB: ưu tiên mode solid `Static > Direct > Custom` (main ASUS dùng `Static`, RAM Corsair DDR5 & ROG OMNI dùng `Direct`); scale màu hex theo `%` độ sáng kèm `--brightness 100` vì các mode này không có `MODE_FLAG_HAS_BRIGHTNESS`; chế độ không màu (`Rainbow`, `Spectrum Cycle`, `Autonomous`…) bỏ `--color`.
+- M6 RGB auto-init ARGB: khi `--list-detailed` thấy zone `"Addressable"` có 0 LED, chạy 1 lệnh `--size 32` để OpenRGB lưu `Configuration.json`; không đụng zone đã có LED.
+- LCD: `RECONNECT = 4s` (>3s im lặng để firmware `87AD:70DB` tự thoát khung dở) + 3 lần thử âm thầm; lỗi từ chối an toàn (PM 32/50) vẫn báo ngay, không retry.
+- M7 Fan: giữ nguyên lõi an toàn `SafeDuty` chưa nối `wire/`/`desktop/` cho tới khi xác nhận phần cứng thật.
 
 ## Open questions
-- Giấy phép SysVane (chưa có `LICENSE`); coi tiến trình Medium cùng user là ranh giới bảo mật (khuyến nghị có); profile màn hình/LCD có gộp độ sáng và carousel không (khuyến nghị có).
+- **RGB**: bản build `Direct` mới nhất đã đổi màu RAM và đủ mọi màu chưa; có muốn bấm **Apply** tự bật luôn công tắc Lighting không (khuyến nghị có); 3 service ASUS phụ (`AsusCertService`, `AsusFanControlService`, `ROG Live Service`) giữ nguyên không chặn?
+- **Fan**: AIO Pump cắm header nào; chốt sàn cứng (tạm: Pump 60%, CPU 20%, emergency 85°C/75°C); chỉ đọc RPM hay cần PWM theo GPU.
+- **Chung**: giữ ranh giới bảo mật với tiến trình Medium cùng user (khuyến nghị có); flyout Devices chỉ xem hay có điều khiển. (`LICENSE` đã chọn MIT qua nhánh `origin/chore/add-mit-license`.)
 
 ## Not verified
-- OpenRGB 1.0+ trên `TUF B850M 0B05:19AF`, `CMH32GX5M2E6000Z36` (qua `PawnIOLib.dll` đang cài), `0B05:1ACE` (`Azoth`/`Keris II Ace`); độ giữ màu qua `S3` sleep của BIOS `Stealth Mode` / Corsair `Device Memory Mode`.
-- `--probe-scaling`, đa GPU/nhiệt độ ADLX thật, Cooler LCD UI mới, Settings `#system`, CSP trên `tauri dev` / bản cài đặt.
+- Phản hồi trực tiếp của người dùng sau bản build RAM `Direct` cuối cùng (log `15:07–15:08Z` chạy sạch `Direct`/`Static`/`Breathing`/`Rainbow` không lỗi, nhưng chưa xác nhận bằng mắt).
+- `ROG OMNI RECEIVER` khi thiết bị không dây đang thức (lúc quét `LEDs:` rỗng), RGB giữ màu qua S3 sleep, và nút **Restore** sau phiên mới.
+- Super I/O thật (`NCT6701D`?), `--probe-scaling`, `trail check` (`trail` không có trên PATH của shell này).
 
 ## Gotchas
-- `0B05:19AF` chỉ có HID `FF72:00A1` + WinUSB `MI_00` (không có LampArray `0x59`); `0B05:1ACE` có sẵn `MI_04` LampArray `0x59/0x01`, nhưng khi `AmbientLightingEnabled = 1` Windows sẽ giữ quyền ưu tiên.
-- `C:\Users\sluon\security-audit-skill\sysvane\run-1\REPORT.md` không tồn tại trên máy; vá bảo mật trước đó rút từ kiểm tra trực tiếp trust boundary.
-- `trail check` báo 4 conflict ở `main.rs:97`, `monitor/mod.rs:219`, `profile.rs:260`, `vcp.rs:423`. Đã kiểm tra 2026-11-28: đều là dương tính giả, các dòng đó không nằm trong diff chưa commit (diff chỉ thêm `--probe-scaling` và `pub mod scaling`; `profile.rs`, `vcp.rs` không đổi). Khi commit, ghi lý do này vào message.
+- OpenRGB 1.1: `--list-devices` không in `Modes:` (phải dùng `--list-detailed`); CLI in lỗi `Error:`/`Wrong number of colors` ra `stdout` nhưng vẫn trả `exit(0)`; chạy `openrgb.exe` không quyền Admin sẽ abort vì PawnIO.
+- Phần cứng máy test: main ASUS B850M (`0B05:19AF`) mặc định 3 cổng Addressable có `0 LED` và bỏ qua `SetMode` cho tới khi resize; RAM Corsair DDR5 dùng `Custom` bị rớt CRC trên AMD PIIX4 SMBus (dùng `Direct`); `C:\ProgramData\SysVane` từng thuộc user thường (đã `takeown /A /R`).
+- LCD `87AD:70DB`: nếu `sysvane-core` bị kill ngang giữa khung hình mà `WinUsb_ResetPipe` + 4s im lặng vẫn kẹt firmware thì reset cứng qua `Disable-PnpDevice`/`Enable-PnpDevice` trên `USB\VID_87AD&PID_70DB\1F33171919200003`.
+- Driver `WinRing0x64.sys`, `CtiAIo64.sys`, `AsIO3.sys`, `HWiNFO_204` từng thấy đang chạy — tuyệt đối không ghi Super I/O khi còn xung đột; PowerShell 5.1 không hỗ trợ `&&`; build NSIS local không có signing key dùng `--config '{\"bundle\":{\"createUpdaterArtifacts\":false}}'`.

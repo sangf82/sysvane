@@ -12,9 +12,9 @@ The owner, on one ASUS Windows 11 desktop, working at it every day. Other people
 
 ## Product Purpose
 
-SysVane replaces ASUS Armoury Crate (about 848 MB measured) and Thermalright TRCC (about 300 MB, user-reported) with one very low-RAM, tray-first Windows app. It covers hardware monitoring, displays, peripherals, RGB, fans and the AIO LCD. Success is background RAM near zero when nobody looks at it, and a dashboard that answers "what is this machine doing" in seconds.
+SysVane replaces ASUS Armoury Crate (about 848 MB measured) and Thermalright TRCC (about 300 MB, user-reported) with one very low-RAM, tray-first Windows app. It targets full hardware and control parity with Armoury Crate (hardware monitoring, Aura Sync/Creator RGB, Fan Xpert 4, ROG Omni/Azoth/Keris II Ace peripherals, Scenario Profiles, macros, power modes) plus DDC/CI monitor control and the Thermalright AIO LCD — without non-hardware bloatware (Game Library, Deals, News, Aura Wallpaper). Success is background RAM near zero when nobody looks at it, and a dashboard that answers "what is this machine doing" in seconds.
 
-Confirmed in the 2026-11-09 interview: the job the dashboard must do best is controlling devices (monitors, RGB, fans, AIO LCD). Monitoring is the part built first and works today; control modules are not built yet.
+Confirmed in the 2026-11-09 interview and updated in the 2026-12-01 plan pivot: the job the dashboard must do best is controlling every device and hardware bus cleanly, migrating unit-by-unit with behavioral parity checks (`rust-anything` workflow) until Armoury Crate can be retired. Monitoring, DDC, Thermalright LCD, and base RGB (`M0`–`M6`) are built; Fan Xpert 4, Aura parity, ROG peripherals, and Scenario Profiles/Macros follow next.
 
 ## Positioning
 
@@ -29,8 +29,8 @@ One compiled-in Rust core that owns every hardware bus, with a UI that never tou
 
 ## Capabilities and Constraints
 
-- Working now: CPU, memory, GPU, disks, network and process monitoring; tray icon; autostart toggle; flyout; dashboard with Overview, Performance and Processes; CPU temperature through the elevated helper.
-- Not built: LCD, DDC and calibration profiles, RGB, fans.
+- Working now: CPU, memory, GPU, disks, network and process monitoring; tray icon; autostart toggle; flyout; dashboard; CPU temperature through PawnIO; DDC/CI monitor control (`M4`); Thermalright Levita Vision LCD (`M5`); base RGB with `TakeControl`/`Restore` (`M6`).
+- Next (Armoury Crate Hardware & Control Parity, `M6.5`–`M11`): `rust-anything` parity harness & service capture, Fan Xpert 4 (`M7`), Aura Sync/Creator (`M8`), ROG Omni/Azoth/Keris II Ace peripherals (`M9`), Scenario Profiles / Macros / Power modes (`M10`), retiring ASUS services (`M11`).
 - Hard safety rules: no DDC factory-reset codes, no power-off values, no input-source writes without explicit consent; no OTA or firmware commands to the LCD panel. All enforced in the core.
 - The core stays headless: no Tauri, WebView or React. Background RAM is the main goal.
 - Interface languages: English and Vietnamese, switchable (confirmed by the owner). Hardware terms such as CPU, GPU, RAM and VRAM stay as they are.
