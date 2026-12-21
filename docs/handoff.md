@@ -3,17 +3,16 @@
 Updated 2026-12-21. Language: vi. Đọc file này trước; kiến trúc: `docs/architecture.md`; milestone: `docs/plan.md`; RGB: `docs/devices/rgb/research.md`, `docs/devices/rgb/design.md`; Fan: `docs/devices/fan/research.md`, `docs/devices/fan/safety-review.md`.
 
 ## State
-Nhánh `main`, tag mới nhất `v0.0.6`, chưa push lên `origin/main` (có `265917e` M6 RGB nền, `59dbde9` M7 Fan Phase 2A, commit M6 RGB wire v9 + LCD reconnect + sửa lỗi review, và merge `origin/chore/add-mit-license` thêm MIT `LICENSE`). M0–M5 xong; M6 RGB (Take control/Restore, 3 tab All/Per-device/Profile, tự cài OpenRGB 1.1 + PawnIO trong NSIS, animation Apply, ẩn chọn màu cho mode không màu, kiểm tra `first_cli_error` khi quét) và sửa LCD tự reconnect 3 lần + `WinUsb_ResetPipe` + `just_recovered` đã được commit; `fmt`, `clippy --all-targets -D warnings`, 210+3 test, `tsc && vite build` đều xanh.
+Nhánh `main`, tag mới nhất `v0.0.6`, đã push lên `origin/main` (gồm `265917e` M6 RGB nền, `59dbde9` M7 Fan Phase 2A, commit M6 RGB wire v9 + LCD reconnect + sửa lỗi review, merge `origin/chore/add-mit-license` thêm MIT `LICENSE`, và cập nhật `AGENTS.md` Pane context). M0–M5 xong; M6 RGB (Take control/Restore, 3 tab All/Per-device/Profile, tự cài OpenRGB 1.1 + PawnIO trong NSIS, animation Apply, ẩn chọn màu cho mode không màu, kiểm tra `first_cli_error` khi quét) và sửa LCD tự reconnect 3 lần + `WinUsb_ResetPipe` + `just_recovered` đã được commit; `fmt`, `clippy --all-targets -D warnings`, 210+3 test, `tsc && vite build` đều xanh.
 - **Cập nhật kế hoạch (2026-12-01):** `docs/plan.md` và `PRODUCT.md` đã chuyển sang lộ trình **Armoury Crate Hardware & Control Parity** (giữ M0–M6, mở rộng M6.5–M11) theo quy trình parity từng đơn vị của `rust-anything` (`record` -> `front-door`/`TakeControl` -> `diff`/`gate` -> `lift`), kèm kiểm kê service/port Armoury Crate thực tế trên máy.
 
 ## Uncommitted
-- `AGENTS.md` (block `<!-- pane-agent-context:start -->` do Pane thêm), `CLAUDE.md` (đang bị xóa trong working tree) và `crate/` (untracked prototype ngoài repo) được giữ nguyên, chưa commit.
+- Không có. Working tree sạch; các branch cũ (`t3/*`, `ao/*`, `backup/pre-rewrite`), dead worktrees và thư mục `crate/` đã dọn sạch; `CLAUDE.md` đã khôi phục.
 
 ## Next
 1. **Xác nhận cuối M6 RGB trên phần cứng thật**: build lại installer (`target/` đã dọn sạch trước đó) và kiểm tra RAM Corsair DDR5 (`Direct`), mọi màu/mode ở `All devices` + `Per device`, giữ màu sau S3 sleep và nút **Restore**.
 2. **M7 Fan — khảo sát chỉ-đọc & chốt ngưỡng** (`docs/devices/fan/research.md` §5, `safety-review.md` §7): mở HWiNFO xác nhận Super I/O (`NCT6701D`?) và sơ đồ header (nhất là AIO Pump), kiểm tra driver xung đột (`WinRing0x64.sys`/`CtiAIo64.sys`/`AsIO3.sys`); xong khi chốt dừng ở đọc RPM (Phase 2B) hay làm PWM (Phase 3).
 3. **GPU scaling & ADLX iGPU power** (`docs/devices/monitor/gpu-scaling.md`): chạy `cargo run -p sysvane-core -- --probe-scaling` trước/sau đổi NVIDIA Control Panel; log thêm board power iGPU AMD trước khi hiện lại công suất iGPU.
-4. **Dọn branch cũ & push** (khi chủ dự án đồng ý): xác nhận xóa các branch đã gộp/cũ (`t3/*`, `ao/*`, `backup/pre-rewrite`), `git worktree prune`, quyết định `AGENTS.md`/`CLAUDE.md`/`crate/`, và push `main`.
 
 ## Decisions
 - Subagent Claude: chỉ dùng `claude-haiku-5-5` với `effort: medium` (không dùng `high` hay Sonnet/Opus).
