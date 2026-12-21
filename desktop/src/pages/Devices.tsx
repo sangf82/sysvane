@@ -457,7 +457,9 @@ export function Devices({ devices, admin }: { devices: Device[]; admin: boolean 
     );
   const scan = () => {
     setScanning(true);
-    sendCommand("core", "scan", true).finally(() => window.setTimeout(() => setScanning(false), 2000));
+    const jobs = [sendCommand("core", "scan", true)];
+    if (rgb) jobs.push(sendCommand("rgb", "scan", true).catch(() => {}));
+    Promise.allSettled(jobs).finally(() => window.setTimeout(() => setScanning(false), 2000));
   };
   return (
     <div className="page" style={current && all.length > 1 ? { maxWidth: `calc(var(--page-max) + ${listW}px + var(--lg))` } : undefined}>
@@ -475,7 +477,7 @@ export function Devices({ devices, admin }: { devices: Device[]; admin: boolean 
           {all.length > 1 && <DeviceList all={all} current={current} pick={setSel} width={listW} setWidth={setListW} />}
           <div className="dmain">
             {monitors.length === 0 && <p className="muted">{t("No monitor answers over DDC/CI. Turn on DDC/CI in the monitor's own menu, then press Scan.")}</p>}
-            {current === lcd ? <LcdSettings key={key(current)} d={current} admin={admin} /> : current === rgb ? <RgbSettings key={key(current)} d={current} /> : <Settings key={key(current)} d={current} tab={tab} setTab={setTab} />}
+            {current === lcd ? <LcdSettings key={key(current)} d={current} admin={admin} /> : current === rgb ? <RgbSettings key={key(current)} d={current} admin={admin} /> : <Settings key={key(current)} d={current} tab={tab} setTab={setTab} />}
           </div>
         </div>
       ) : all.length > 1 ? (

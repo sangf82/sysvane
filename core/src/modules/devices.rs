@@ -160,6 +160,7 @@ impl Devices {
             presets: Vec::new(),
             extras: Vec::new(),
             cards: Vec::new(),
+            rgb_devices: Vec::new(),
             busy: false,
             status: if error.is_some() {
                 DeviceStatus::Failed

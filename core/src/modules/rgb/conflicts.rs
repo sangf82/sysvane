@@ -1,13 +1,22 @@
-//! Whether another RGB owner holds the buses right now. Read only: it lists services and reads one registry
-//! value, and changes neither. Fail closed: a read that cannot finish counts as a conflict.
+//! Whether another RGB owner holds the buses, and the only changes SysVane makes to hold them back: stopping
+//! and starting a service that `owns_bus` names, and writing Windows Dynamic Lighting. The allowlist is checked
+//! here, in the function that acts, so no caller can skip it. A read that cannot finish is a conflict (fail closed).
 
 use std::ptr::null;
-use windows_sys::Win32::Foundation::{ERROR_MORE_DATA, GetLastError};
-use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
+use std::time::{Duration, Instant};
+use windows_sys::Win32::Foundation::{
+    ERROR_MORE_DATA, ERROR_SERVICE_ALREADY_RUNNING, ERROR_SERVICE_DOES_NOT_EXIST,
+    ERROR_SERVICE_NOT_ACTIVE, GetLastError,
+};
+use windows_sys::Win32::System::Registry::{
+    HKEY_CURRENT_USER, REG_DWORD, RRF_RT_REG_DWORD, RegGetValueW, RegSetKeyValueW,
+};
 use windows_sys::Win32::System::Services::{
-    CloseServiceHandle, ENUM_SERVICE_STATUS_PROCESSW, EnumServicesStatusExW, OpenSCManagerW,
-    SC_ENUM_PROCESS_INFO, SC_MANAGER_ENUMERATE_SERVICE, SERVICE_ACTIVE, SERVICE_RUNNING,
-    SERVICE_WIN32,
+    CloseServiceHandle, ControlService, ENUM_SERVICE_STATUS_PROCESSW, EnumServicesStatusExW,
+    OpenSCManagerW, OpenServiceW, QueryServiceStatus, SC_ENUM_PROCESS_INFO, SC_HANDLE,
+    SC_MANAGER_CONNECT, SC_MANAGER_ENUMERATE_SERVICE, SERVICE_ACTIVE, SERVICE_CONTROL_STOP,
+    SERVICE_QUERY_STATUS, SERVICE_RUNNING, SERVICE_START, SERVICE_STATUS, SERVICE_STOP,
+    SERVICE_STOPPED, SERVICE_WIN32, StartServiceW,
 };
 
 /// Services that hold an RGB bus while they run (research §1), matched by name, case-insensitive.
@@ -19,24 +28,161 @@ const OWNERS: [&str; 4] = [
 ];
 /// Any other running service whose name contains one of these counts too.
 const WORDS: [&str; 3] = ["aura", "corsair", "lighting"];
+/// How long a stop may take before it is reported as not done.
+const STOP_WAIT: Duration = Duration::from_secs(5);
+/// The name shown for Windows Dynamic Lighting in `modes()` and in the held list.
+pub const DYNAMIC_LIGHTING: &str = "Windows Dynamic Lighting";
+
+/// What the scan found: competing services running now, and the Dynamic Lighting switch.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Report {
+    /// Running services that `owns_bus` names, sorted.
+    pub services: Vec<String>,
+    pub dynamic_lighting: DynamicLightingState,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum DynamicLightingState {
+    #[default]
+    Off,
+    On,
+    /// The setting could not be read; the text says why.
+    Unknown(String),
+}
+
+impl Report {
+    /// The names that hold the lights, services first, then Dynamic Lighting when it is on or unreadable.
+    pub fn active(&self) -> Vec<String> {
+        let mut names = self.services.clone();
+        if self.dynamic_lighting != DynamicLightingState::Off {
+            names.push(DYNAMIC_LIGHTING.to_owned());
+        }
+        names
+    }
+}
 
 pub trait Conflicts: Send + 'static {
-    /// Why an OpenRGB call must not run now, or None when it may.
-    fn blocker(&self) -> Option<String>;
+    /// The competing owners now. Err when the services cannot be listed.
+    fn scan(&self) -> Result<Report, String>;
+    /// Stops a service that `owns_bus` names and waits for it to stop. Not running counts as stopped.
+    fn stop_service(&self, name: &str) -> Result<(), String>;
+    /// Starts a service that `owns_bus` names. Already running counts as started.
+    fn start_service(&self, name: &str) -> Result<(), String>;
+    /// Writes Windows Dynamic Lighting for this user: on or off.
+    fn set_dynamic_lighting(&self, enabled: bool) -> Result<(), String>;
+}
+
+/// Why an OpenRGB run must not start now, or None when it may.
+pub fn blocker_from(report: &Report) -> Option<String> {
+    if let Some(name) = report.services.first() {
+        return Some(format!("{name} is running"));
+    }
+    match &report.dynamic_lighting {
+        DynamicLightingState::Off => None,
+        DynamicLightingState::On => Some(format!("{DYNAMIC_LIGHTING} is on")),
+        DynamicLightingState::Unknown(e) => Some(e.clone()),
+    }
 }
 
 pub struct WinConflicts;
 
 impl Conflicts for WinConflicts {
-    fn blocker(&self) -> Option<String> {
-        match running_services() {
-            Err(e) => Some(e),
-            Ok(names) => names
-                .into_iter()
-                .find(|n| owns_bus(n))
-                .map(|n| format!("{n} is running"))
-                .or_else(|| dynamic_lighting_verdict(ambient_lighting())),
+    fn scan(&self) -> Result<Report, String> {
+        let mut services: Vec<String> = running_services()?
+            .into_iter()
+            .filter(|n| owns_bus(n))
+            .collect();
+        services.sort();
+        services.dedup();
+        let dynamic_lighting = match ambient_lighting() {
+            Ok(0) => DynamicLightingState::Off,
+            Ok(_) => DynamicLightingState::On,
+            Err(e) => DynamicLightingState::Unknown(e),
+        };
+        Ok(Report {
+            services,
+            dynamic_lighting,
+        })
+    }
+
+    fn stop_service(&self, name: &str) -> Result<(), String> {
+        check_owned(name)?;
+        with_service(name, SERVICE_STOP | SERVICE_QUERY_STATUS, |svc| {
+            // SAFETY: `svc` is open with SERVICE_STOP and SERVICE_QUERY_STATUS for the call; the status is written in full by ControlService or QueryServiceStatus before it is read.
+            unsafe {
+                let mut status: SERVICE_STATUS = std::mem::zeroed();
+                if ControlService(svc, SERVICE_CONTROL_STOP, &mut status) == 0 {
+                    let code = GetLastError();
+                    return if code == ERROR_SERVICE_NOT_ACTIVE {
+                        Ok(())
+                    } else {
+                        Err(format!("cannot stop {name} (error {code})"))
+                    };
+                }
+                let deadline = Instant::now() + STOP_WAIT;
+                loop {
+                    if QueryServiceStatus(svc, &mut status) == 0 {
+                        return Err(format!("cannot read the state of {name}"));
+                    }
+                    if status.dwCurrentState == SERVICE_STOPPED {
+                        return Ok(());
+                    }
+                    if Instant::now() >= deadline {
+                        return Err(format!("{name} did not stop within 5 s"));
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+            }
+        })
+    }
+
+    fn start_service(&self, name: &str) -> Result<(), String> {
+        check_owned(name)?;
+        with_service(name, SERVICE_START | SERVICE_QUERY_STATUS, |svc| {
+            // SAFETY: `svc` is open with SERVICE_START for the call; no argument vector is passed.
+            unsafe {
+                if StartServiceW(svc, 0, null()) != 0 {
+                    return Ok(());
+                }
+                let code = GetLastError();
+                if code == ERROR_SERVICE_ALREADY_RUNNING {
+                    Ok(())
+                } else {
+                    Err(format!("cannot start {name} (error {code})"))
+                }
+            }
+        })
+    }
+
+    fn set_dynamic_lighting(&self, enabled: bool) -> Result<(), String> {
+        let key = utf16z(r"Software\Microsoft\Lighting");
+        let value = utf16z("AmbientLightingEnabled");
+        let data = u32::from(enabled);
+        // SAFETY: NUL-terminated names that live for the call; `data` is a u32 and REG_DWORD is 4 bytes.
+        let r = unsafe {
+            RegSetKeyValueW(
+                HKEY_CURRENT_USER,
+                key.as_ptr(),
+                value.as_ptr(),
+                REG_DWORD,
+                (&raw const data).cast(),
+                std::mem::size_of::<u32>() as u32,
+            )
+        };
+        if r == 0 {
+            Ok(())
+        } else {
+            Err(format!("cannot write {DYNAMIC_LIGHTING} (error {r})"))
         }
+    }
+}
+
+/// Only the services `owns_bus` names may be stopped or started.
+fn check_owned(name: &str) -> Result<(), String> {
+    if owns_bus(name) {
+        Ok(())
+    } else {
+        Err(format!("{name} is not an RGB service SysVane may change"))
     }
 }
 
@@ -45,21 +191,9 @@ fn owns_bus(name: &str) -> bool {
     OWNERS.iter().any(|o| o.eq_ignore_ascii_case(name)) || WORDS.iter().any(|w| lower.contains(w))
 }
 
-/// Dynamic Lighting on (1) refuses, and so does a value that cannot be read.
-fn dynamic_lighting_verdict(read: Result<u32, String>) -> Option<String> {
-    match read {
-        Ok(0) => None,
-        Ok(_) => Some("Windows Dynamic Lighting is on".to_owned()),
-        Err(e) => Some(e),
-    }
-}
-
 fn ambient_lighting() -> Result<u32, String> {
-    let key: Vec<u16> = r"Software\Microsoft\Lighting"
-        .encode_utf16()
-        .chain([0])
-        .collect();
-    let value: Vec<u16> = "AmbientLightingEnabled".encode_utf16().chain([0]).collect();
+    let key = utf16z(r"Software\Microsoft\Lighting");
+    let value = utf16z("AmbientLightingEnabled");
     let mut data = 0u32;
     let mut size = std::mem::size_of::<u32>() as u32;
     // SAFETY: NUL-terminated names; `data` is a u32 and `size` says so.
@@ -78,6 +212,42 @@ fn ambient_lighting() -> Result<u32, String> {
         Ok(data)
     } else {
         Err("cannot read the Windows Dynamic Lighting setting".to_owned())
+    }
+}
+
+fn utf16z(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain([0]).collect()
+}
+
+/// Opens one service with `access` and runs `f` on it; both handles are closed on every path.
+/// A service that no longer exists (uninstalled) succeeds as a no-op so revert can clear it.
+fn with_service(
+    name: &str,
+    access: u32,
+    f: impl FnOnce(SC_HANDLE) -> Result<(), String>,
+) -> Result<(), String> {
+    let name_w = utf16z(name);
+    // SAFETY: handles are checked for null and closed on every path; `name_w` is NUL-terminated and lives for the call.
+    unsafe {
+        let scm = OpenSCManagerW(null(), null(), SC_MANAGER_CONNECT);
+        if scm.is_null() {
+            return Err("cannot open the service manager".to_owned());
+        }
+        let svc = OpenServiceW(scm, name_w.as_ptr(), access);
+        let result = if svc.is_null() {
+            let code = GetLastError();
+            if code == ERROR_SERVICE_DOES_NOT_EXIST {
+                Ok(())
+            } else {
+                Err(format!("cannot open {name} (error {code})"))
+            }
+        } else {
+            let r = f(svc);
+            CloseServiceHandle(svc);
+            r
+        };
+        CloseServiceHandle(scm);
+        result
     }
 }
 
@@ -145,13 +315,99 @@ unsafe fn wide(p: *const u16) -> String {
 #[cfg(test)]
 pub mod fake {
     use super::*;
+    use std::sync::{Arc, Mutex, MutexGuard};
 
-    /// Reports a fixed verdict: `Some(reason)` refuses.
-    pub struct FakeConflicts(pub Option<String>);
+    /// The in-memory RGB state and a record of every change asked for, plus error injection.
+    #[derive(Default)]
+    pub struct FakeState {
+        pub running_services: Vec<String>,
+        pub dynamic_lighting: DynamicLightingState,
+        pub stopped_calls: Vec<String>,
+        pub started_calls: Vec<String>,
+        pub dl_writes: Vec<bool>,
+        /// Services whose stop fails, and whose start fails.
+        pub fail_stop: Vec<String>,
+        pub fail_start: Vec<String>,
+        pub fail_dl: bool,
+        pub fail_scan: bool,
+    }
+
+    /// Shared, so a test keeps a handle after the module owns a clone.
+    #[derive(Clone, Default)]
+    pub struct FakeConflicts(pub Arc<Mutex<FakeState>>);
+
+    impl FakeConflicts {
+        pub fn with(running: &[&str], dynamic_lighting: DynamicLightingState) -> Self {
+            let fake = Self::default();
+            {
+                let mut s = fake.state();
+                s.running_services = running.iter().map(|n| (*n).to_owned()).collect();
+                s.dynamic_lighting = dynamic_lighting;
+            }
+            fake
+        }
+
+        pub fn state(&self) -> MutexGuard<'_, FakeState> {
+            self.0.lock().unwrap()
+        }
+    }
 
     impl Conflicts for FakeConflicts {
-        fn blocker(&self) -> Option<String> {
-            self.0.clone()
+        fn scan(&self) -> Result<Report, String> {
+            let s = self.state();
+            if s.fail_scan {
+                return Err("cannot list the services".to_owned());
+            }
+            let mut services: Vec<String> = s
+                .running_services
+                .iter()
+                .filter(|n| owns_bus(n.as_str()))
+                .cloned()
+                .collect();
+            services.sort();
+            services.dedup();
+            Ok(Report {
+                services,
+                dynamic_lighting: s.dynamic_lighting.clone(),
+            })
+        }
+
+        fn stop_service(&self, name: &str) -> Result<(), String> {
+            check_owned(name)?;
+            let mut s = self.state();
+            s.stopped_calls.push(name.to_owned());
+            if s.fail_stop.iter().any(|n| n == name) {
+                return Err(format!("cannot stop {name} (fake)"));
+            }
+            s.running_services.retain(|n| n != name);
+            Ok(())
+        }
+
+        fn start_service(&self, name: &str) -> Result<(), String> {
+            check_owned(name)?;
+            let mut s = self.state();
+            s.started_calls.push(name.to_owned());
+            if s.fail_start.iter().any(|n| n == name) {
+                return Err(format!("cannot start {name} (fake)"));
+            }
+            if !s.running_services.iter().any(|n| n == name) {
+                s.running_services.push(name.to_owned());
+            }
+            Ok(())
+        }
+
+        fn set_dynamic_lighting(&self, enabled: bool) -> Result<(), String> {
+            let mut s = self.state();
+            s.dl_writes.push(enabled);
+            if s.fail_dl {
+                return Err(format!("cannot write {DYNAMIC_LIGHTING} (fake)"));
+            }
+            s.dynamic_lighting = if enabled {
+                DynamicLightingState::On
+            } else {
+                DynamicLightingState::Off
+            };
+            Ok(())
         }
     }
 }
@@ -178,10 +434,46 @@ mod tests {
     }
 
     #[test]
-    fn dynamic_lighting_refuses_on_one_and_on_any_read_failure() {
-        assert_eq!(dynamic_lighting_verdict(Ok(0)), None);
-        assert!(dynamic_lighting_verdict(Ok(1)).is_some());
-        assert!(dynamic_lighting_verdict(Err("x".into())).is_some());
+    fn blocker_from_refuses_on_an_owner_dynamic_lighting_on_and_unreadable() {
+        let report = |services: &[&str], dl: DynamicLightingState| Report {
+            services: services.iter().map(|s| (*s).to_owned()).collect(),
+            dynamic_lighting: dl,
+        };
+        assert_eq!(blocker_from(&report(&[], DynamicLightingState::Off)), None);
+        assert!(
+            blocker_from(&report(&[], DynamicLightingState::On))
+                .unwrap()
+                .contains("Dynamic Lighting")
+        );
+        assert!(blocker_from(&report(&[], DynamicLightingState::Unknown("x".into()))).is_some());
+        let why = blocker_from(&report(&["LightingService"], DynamicLightingState::Off)).unwrap();
+        assert!(why.contains("LightingService"), "{why}");
+    }
+
+    #[test]
+    fn active_lists_services_then_dynamic_lighting_when_it_holds() {
+        let report = Report {
+            services: vec!["AsusAuraSvc".into()],
+            dynamic_lighting: DynamicLightingState::On,
+        };
+        assert_eq!(report.active(), ["AsusAuraSvc", DYNAMIC_LIGHTING]);
+        let off = Report {
+            services: vec![],
+            dynamic_lighting: DynamicLightingState::Off,
+        };
+        assert!(off.active().is_empty());
+    }
+
+    #[test]
+    fn names_outside_the_allowlist_are_refused_before_any_service_call() {
+        // The real backend checks the name first; only the check runs here, never the service manager.
+        assert!(check_owned("Dhcp").is_err());
+        assert!(check_owned("LightingService").is_ok());
+        let fake = fake::FakeConflicts::default();
+        assert!(fake.stop_service("Dhcp").is_err());
+        assert!(fake.start_service("Dhcp").is_err());
+        assert!(fake.state().stopped_calls.is_empty());
+        assert!(fake.state().started_calls.is_empty());
     }
 
     #[test]

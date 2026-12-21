@@ -35,6 +35,10 @@ export type ControlId =
   | "import_background"
   | "move_card"
   | "preview"
+  | "take_control"
+  | "rgb_scope"
+  | "rgb_all"
+  | "rgb_device"
   | { vcp: number };
 
 export type ControlValue = boolean | number | string;
@@ -44,7 +48,7 @@ export type DeviceStatus = "ok" | "failed";
 export type ExtraKind = "range" | "list";
 
 // Protocol version, as `PROTOCOL` in the wire crate.
-export const PROTOCOL = 7;
+export const PROTOCOL = 9;
 
 // Seconds between snapshots, as TICK in the wire crate.
 export const TICK_S = 1;
@@ -182,6 +186,7 @@ export type Device = {
   extras: Extra[];
   cards: LcdCard[];
   busy: boolean;
+  rgb_devices: RgbDevice[];
 };
 export type LcdCard = {
   kind: string;
@@ -191,6 +196,15 @@ export type LcdCard = {
   w: number;
   h: number;
   label: string;
+};
+
+export type RgbDevice = {
+  index: number;
+  name: string;
+  modes: string[];
+  mode: string;
+  color: string;
+  brightness: number;
 };
 
 export type Snapshot = {

@@ -143,6 +143,14 @@ pub fn sample() -> Snapshot {
                 label: String::new(),
             }],
             busy: false,
+            rgb_devices: vec![RgbDevice {
+                index: 0,
+                name: String::new(),
+                modes: vec![],
+                mode: String::new(),
+                color: String::new(),
+                brightness: 0,
+            }],
         }],
     }
 }
@@ -232,6 +240,7 @@ mod tests {
             ("Control", &v["devices"][0]["controls"][0]),
             ("Extra", &v["devices"][0]["extras"][0]),
             ("LcdCard", &v["devices"][0]["cards"][0]),
+            ("RgbDevice", &v["devices"][0]["rgb_devices"][0]),
         ] {
             check(&ts, name, value);
         }
@@ -255,6 +264,10 @@ mod tests {
             (c.device, c.value),
             (DeviceId::Monitor(1), ControlValue::Text("Gaming".into()))
         );
+        let ok =
+            r#"{"protocol":9,"device":"rgb","control":"rgb_device","value":"0,static,3ECF8E,80"}"#;
+        let c: Command = serde_json::from_str(ok).unwrap();
+        assert_eq!((c.device, c.control), (DeviceId::Rgb, ControlId::RgbDevice));
         let ok = r#"{"protocol":5,"device":{"monitor":0},"control":{"vcp":98},"value":40}"#;
         assert_eq!(
             serde_json::from_str::<Command>(ok).unwrap().control,

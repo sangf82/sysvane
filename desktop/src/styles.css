@@ -512,3 +512,24 @@ td.zero { color: var(--mute); }
 .lpreview .lshot { position: absolute; left: 0; top: 0; width: 100%; height: 200%; }
 .lpreview .lshot.bare { transform: translateY(-50%); }
 .ledit { justify-content: center; margin-top: var(--md); }
+/* Lighting: `.btn` is declared after `.primary`, so the primary button needs its own rule. */
+.btn.primary { background: var(--primary); color: var(--on-primary); border-color: var(--primary); }
+.btn.primary:hover:not(:disabled) { background: var(--primary-deep); border-color: var(--primary-deep); }
+.rgb-dev { display: flex; flex-direction: column; gap: var(--md); padding: var(--md); border: 1px solid var(--hairline); border-radius: var(--r-md); }
+.rgb-dev-head { display: flex; align-items: center; gap: var(--sm); min-width: 0; }
+.rgb-dev-head b { font-weight: 500; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.rgb-idx { flex: none; padding: 0 var(--xs); border: 1px solid var(--hairline-strong); border-radius: var(--r-xs); color: var(--mute); font: 11px/16px var(--mono); }
+.rgb-color { display: flex; align-items: center; flex-wrap: wrap; gap: var(--sm); }
+.rgb-color input[type="color"] { width: 32px; height: 28px; padding: 0; background: none; border: 1px solid var(--hairline-strong); border-radius: var(--r-xs); cursor: pointer; }
+.rgb-hex { font: 12px/1.5 var(--mono); font-variant-numeric: tabular-nums; }
+.rgb-swatches { display: flex; gap: var(--xs); }
+.rgb-swatches button { width: 18px; height: 18px; padding: 0; border: 1px solid var(--hairline-strong); border-radius: 50%; cursor: pointer; }
+.rgb-swatches button[aria-pressed="true"] { outline: 2px solid var(--primary-deep); outline-offset: 2px; }
+.rgb-actions { display: flex; align-items: center; flex-wrap: wrap; gap: var(--sm); }
+.btn.primary:disabled { background: var(--primary); color: var(--on-primary); border-color: var(--primary); opacity: 0.65; }
+.btn.primary[aria-busy="true"] { opacity: 0.9; }
+.rgb-badge { display: inline-flex; align-items: center; gap: 4px; padding: 2px var(--sm); border-radius: 999px; font-size: 12px; font-weight: 500; color: var(--mute); border: 1px solid var(--hairline-strong); animation: rgb-pop 180ms var(--ease); }
+.rgb-badge.ok { color: var(--primary); border-color: color-mix(in srgb, var(--primary) 45%, transparent); background: color-mix(in srgb, var(--primary) 12%, transparent); }
+.rgb-badge.err { color: var(--hot); border-color: color-mix(in srgb, var(--hot) 45%, transparent); background: color-mix(in srgb, var(--hot) 12%, transparent); }
+@keyframes rgb-pop { from { opacity: 0; transform: translateY(3px) scale(0.96); } to { opacity: 1; transform: translateY(0) scale(1); } }
+@media (prefers-reduced-motion: reduce) { .rgb-badge { animation: none; } }

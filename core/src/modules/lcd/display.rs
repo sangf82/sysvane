@@ -732,6 +732,10 @@ impl<T: Transport> Module for Display<T> {
         self.worker.is_some().then(|| self.lcd.wake()).flatten()
     }
 
+    fn clear_error(&self) -> bool {
+        self.trusted && self.lcd.clear_error()
+    }
+
     fn tick(&mut self) -> Result<(), String> {
         if let Some(e) = self.error.lock().unwrap().take() {
             return Err(e);

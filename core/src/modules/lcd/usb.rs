@@ -16,6 +16,7 @@ use windows_sys::core::GUID;
 
 const HARDWARE_ID: &str = "VID_87AD&PID_70DB";
 const BULK_OUT: u8 = 0x01;
+const BULK_IN: u8 = 0x81;
 
 #[derive(Default)]
 pub struct WinUsb {
@@ -254,6 +255,9 @@ impl Transport for WinUsb {
                 return Err("WinUSB cannot use the LCD".into());
             }
             self.iface = Some(iface);
+            // Clear any stalled endpoint left behind if the previous core process was killed mid-frame.
+            let _ = WinUsb_ResetPipe(iface, BULK_OUT);
+            let _ = WinUsb_ResetPipe(iface, BULK_IN);
             // Host-side only: a frame of a multiple of 512 bytes ends with a zero-length packet, as TRCC's does.
             let on = 1u8;
             if WinUsb_SetPipePolicy(
@@ -276,7 +280,6 @@ impl Transport for WinUsb {
     }
 
     fn read(&mut self, buf: &mut [u8], timeout: Duration) -> Result<usize, String> {
-        const BULK_IN: u8 = 0x81;
         let iface = self.iface.ok_or("not connected")?;
         let ms = timeout.as_millis() as u32;
         let mut got = 0u32;

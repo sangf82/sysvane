@@ -50,6 +50,22 @@ pub struct Device {
     pub cards: Vec<LcdCard>,
     /// A command or read is running on the device now, such as a profile being written.
     pub busy: bool,
+    /// RGB only: the controllers OpenRGB listed at the last scan. Empty for other devices.
+    pub rgb_devices: Vec<RgbDevice>,
+}
+
+/// RGB only: one controller listed by OpenRGB, with its saved per-device setting.
+#[derive(Serialize, Clone, PartialEq, Debug)]
+pub struct RgbDevice {
+    pub index: u8,
+    pub name: String,
+    /// Mode names this controller declares (e.g. "Static", "Off", "Breathing").
+    pub modes: Vec<String>,
+    pub mode: String,
+    /// 6-digit uppercase hex RGB (`RRGGBB`), e.g. `"3ECF8E"`.
+    pub color: String,
+    /// 0 to 100.
+    pub brightness: u8,
 }
 
 /// A generic monitor setting: its value is the `Control` with id `Vcp(code)`.

@@ -55,6 +55,18 @@ pub trait Module: Send + 'static {
     fn cards(&self) -> Vec<sysvane_wire::LcdCard> {
         Vec::new()
     }
+    /// RGB only: the controllers and their saved settings.
+    fn rgb_devices(&self) -> Vec<sysvane_wire::RgbDevice> {
+        Vec::new()
+    }
+    /// True while asynchronous hardware work (such as a child process) is still in flight.
+    fn busy(&self) -> bool {
+        false
+    }
+    /// True when a quiet `tick` has recovered a healthy state and any latched transient error should clear.
+    fn clear_error(&self) -> bool {
+        false
+    }
     /// How long until the module wants `tick` without a job, for work on a clock such as a revert.
     fn wake(&self) -> Option<Duration> {
         None
@@ -86,11 +98,14 @@ struct Shared {
     presets: Vec<u16>,
     extras: Vec<sysvane_wire::Extra>,
     cards: Vec<sysvane_wire::LcdCard>,
+    rgb_devices: Vec<sysvane_wire::RgbDevice>,
     error: Option<String>,
     /// Start of the call in progress, if any.
     busy_since: Option<Instant>,
     /// The call in progress is a clock tick, which the UI never shows as work.
     quiet: bool,
+    /// True when the module itself reports asynchronous work in flight (e.g. a running OpenRGB child).
+    module_busy: bool,
 }
 
 pub struct Host {
@@ -155,7 +170,19 @@ impl Host {
                 if let Err(e) = &result {
                     crate::system::log::error(&format!("{id:?}: {e}"));
                 }
-                let (name, model, controls, profiles, modes, presets, extras, cards) = (
+                let (
+                    name,
+                    model,
+                    controls,
+                    profiles,
+                    modes,
+                    presets,
+                    extras,
+                    cards,
+                    rgb,
+                    m_busy,
+                    m_clear,
+                ) = (
                     module.name(),
                     module.model(),
                     module.controls(),
@@ -164,6 +191,9 @@ impl Host {
                     module.presets(),
                     module.extras(),
                     module.cards(),
+                    module.rgb_devices(),
+                    module.busy(),
+                    module.clear_error(),
                 );
                 let mut s = state.lock().unwrap();
                 s.name = name;
@@ -174,8 +204,10 @@ impl Host {
                 s.presets = presets;
                 s.extras = extras;
                 s.cards = cards;
-                // A quiet tick keeps the last error on show; only its own failure replaces it.
-                if !(tick && result.is_ok()) {
+                s.rgb_devices = rgb;
+                s.module_busy = m_busy;
+                // A quiet tick keeps the last error on show unless the module recovered cleanly.
+                if !(tick && result.is_ok()) || m_clear {
                     s.error = result.err();
                 }
                 s.busy_since = None;
@@ -227,7 +259,8 @@ impl Host {
             presets: s.presets.clone(),
             extras: s.extras.clone(),
             cards: s.cards.clone(),
-            busy: s.busy_since.is_some() && !s.quiet,
+            rgb_devices: s.rgb_devices.clone(),
+            busy: s.module_busy || (s.busy_since.is_some() && !s.quiet),
         }
     }
 }

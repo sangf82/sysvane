@@ -32,14 +32,15 @@ pub enum ControlId {
     BlueGain,
     /// Apply the profile named by a `Text` value. Only the setting's own codes are written.
     /// LCD: shows the theme named by the `Text`; `Device.profiles` lists them.
-    /// RGB: applies the `.orp` profile named by the `Text` (saved as the choice); `Device.profiles` lists them.
+    /// RGB: applies the `.orp` profile named by the `Text` (saved as the choice, scope `profile`); `Device.profiles` lists them.
     Profile,
     /// Save the monitor's current settings as a profile named by a `Text` value.
     /// LCD: saves the shown theme (with moved cards and background) as a local theme of that name.
     SaveProfile,
     /// Core: detect monitors again (`Bool(true)`), for one plugged in or woken after the core started.
     /// LCD: reads the themes folder again (`Bool(true)`), after a theme folder was copied in.
-    /// RGB: reads the profiles folder again (`Bool(true)`), after a `.orp` file was copied in.
+    /// RGB: reads the profiles folder, the running RGB services and, when no conflict holds the lights, OpenRGB's
+    /// controllers again (`Bool(true)`). Controllers are listed even while RGB is off.
     Scan,
     /// Resolution and refresh rate as `Text("2560x1440@165")`, one of `Device.modes`. Temporary until kept.
     DisplayMode,
@@ -63,7 +64,7 @@ pub enum ControlId {
     /// A monitor image setting by VCP code, for a code the monitor lists beyond the named ones, such as
     /// volume or 6-axis saturation. A percentage of its maximum; the core takes only listed, allowlisted codes.
     Vcp(u8),
-    /// LCD and RGB: `Bool` turns the module on or off and keeps the choice. Off is the default and nothing is sent.
+    /// LCD and RGB: `Bool` turns the module on or off and keeps the choice. Off is the default and nothing is applied.
     Enable,
     /// LCD: seconds between themes of the carousel, `Int` 0 (off) or 5 to 3600.
     Carousel,
@@ -80,6 +81,18 @@ pub enum ControlId {
     /// so a UI that died stops it. `Bool(false)` ends it now. The core then renders (the device stays closed unless `Enable` is on)
     /// and writes a small preview file, up to about five times a second.
     Preview,
+    /// RGB: `Bool(true)` stops the RGB services SysVane may stop and turns Windows Dynamic Lighting off, for this
+    /// session only; `Bool(false)` puts them back. A snapshot shows it as `Text`: the names SysVane stopped or
+    /// disabled, comma-separated, which it can revert ("" when none).
+    TakeControl,
+    /// RGB: which lighting is applied, `Text("all" | "per_device" | "profile")`.
+    RgbScope,
+    /// RGB: one colour and brightness for every device, `Text("<mode>,<RRGGBB>,<brightness>")`, e.g. `"static,3ECF8E,100"`.
+    /// Sets the scope to `all`.
+    RgbAll,
+    /// RGB: one detected controller, `Text("<index>,<mode>,<RRGGBB>,<brightness>")`, e.g. `"0,static,3ECF8E,80"`.
+    /// Sets the scope to `per_device`; the index must be one of `Device.rgb_devices`.
+    RgbDevice,
 }
 
 #[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]

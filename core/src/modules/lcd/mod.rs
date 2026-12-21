@@ -27,7 +27,10 @@ use std::time::{Duration, Instant};
 use sysvane_wire::{Control, ControlId, ControlValue, DeviceId};
 
 const RESEND: Duration = Duration::from_millis(150);
-const RECONNECT: Duration = Duration::from_secs(1);
+/// Wait >3 s between reconnects so the 87AD:70DB firmware can time out an interrupted frame and reset to logo.
+const RECONNECT: Duration = Duration::from_secs(4);
+/// Number of silent reconnect attempts before surfacing a transient error to the UI.
+const SILENT_RETRIES: u8 = 3;
 /// Under the host watchdog's `DEADLINE`, so a stuck write returns before the module is reported hung.
 const SEND_TIMEOUT: Duration = Duration::from_secs(1);
 
@@ -80,12 +83,17 @@ pub struct Lcd<T: Transport> {
     frames: Frames,
     connected: bool,
     retry_at: Instant,
+    /// Consecutive transient connect failures since the last healthy session; reported after `SILENT_RETRIES`.
+    connect_fails: u8,
     /// The device refused the handshake (unknown or stop-rule panel): no more command-0 writes until `reapply`.
     refused: bool,
     /// Off: nothing is opened or sent. The owner turns it on.
     enabled: bool,
     beat: Option<Heartbeat>,
     stalled: bool,
+    /// True only on the tick that reconnects or resumes from a renderer stall, so transient errors clear
+    /// without wiping unrelated `set()` errors 150 ms later.
+    just_recovered: bool,
 }
 
 impl<T: Transport> Lcd<T> {
@@ -96,10 +104,12 @@ impl<T: Transport> Lcd<T> {
             frames,
             connected: false,
             retry_at: Instant::now(),
+            connect_fails: 0,
             refused: false,
             enabled: true,
             beat: None,
             stalled: false,
+            just_recovered: false,
         }
     }
 
@@ -113,6 +123,8 @@ impl<T: Transport> Lcd<T> {
     pub fn set_enabled(&mut self, on: bool) {
         self.enabled = on;
         self.refused = false;
+        self.connect_fails = 0;
+        self.just_recovered = false;
         self.retry_at = Instant::now();
         if !on {
             self.connected = false;
@@ -123,11 +135,26 @@ impl<T: Transport> Lcd<T> {
     fn connect(&mut self) -> Result<(), String> {
         self.retry_at = Instant::now() + RECONNECT;
         self.refused = false;
+        self.just_recovered = false;
         if let Err(e) = self.link.connect() {
-            self.refused = e.starts_with("refused");
+            if e.starts_with("refused") {
+                self.refused = true;
+                return Err(e);
+            }
+            self.connect_fails = self.connect_fails.saturating_add(1);
+            if self.connect_fails <= SILENT_RETRIES {
+                crate::system::log::info(&format!(
+                    "LCD connect attempt {}/{SILENT_RETRIES} failed ({e}); retrying in {} s",
+                    self.connect_fails,
+                    RECONNECT.as_secs()
+                ));
+                return Ok(());
+            }
             return Err(e);
         }
         self.connected = true;
+        self.connect_fails = 0;
+        self.just_recovered = true;
         if let Some((pm, sub)) = self.link.panel() {
             crate::system::log::info(&format!("LCD handshake: PM {pm}, SUB {sub}"));
         }
@@ -143,14 +170,28 @@ impl<T: Transport> Lcd<T> {
                 Err("the renderer stopped; no frames are sent".into())
             };
         }
-        self.stalled = false;
+        if std::mem::replace(&mut self.stalled, false) {
+            self.just_recovered = true;
+        }
         let Some(f) = self.frames.latest().filter(|_| self.connected) else {
             return Ok(());
         };
-        self.link.send(&f, SEND_TIMEOUT).inspect_err(|e| {
-            // A refusal is a bug in the frame, not a lost device; only a transport failure reconnects.
-            self.connected = e.starts_with("refused");
-        })
+        match self.link.send(&f, SEND_TIMEOUT) {
+            Ok(()) => Ok(()),
+            // A refusal is a bug in the frame, not a lost device; report it at once.
+            Err(e) if e.starts_with("refused") => Err(e),
+            // Transient USB drop: enter the 3-retry silent reconnect loop before alerting the user.
+            Err(e) => {
+                crate::system::log::info(&format!(
+                    "LCD transfer lost ({e}); reconnecting in {} s",
+                    RECONNECT.as_secs()
+                ));
+                self.connected = false;
+                self.connect_fails = 0;
+                self.retry_at = Instant::now() + RECONNECT;
+                Ok(())
+            }
+        }
     }
 }
 
@@ -184,7 +225,12 @@ impl<T: Transport> Module for Lcd<T> {
         Some(RESEND)
     }
 
+    fn clear_error(&self) -> bool {
+        self.just_recovered && self.connected && !self.stalled && !self.refused
+    }
+
     fn tick(&mut self) -> Result<(), String> {
+        self.just_recovered = false;
         if !self.enabled {
             return Ok(());
         }
@@ -210,6 +256,7 @@ impl<T: Transport> Module for Lcd<T> {
             return Ok(());
         }
         self.connected = false;
+        self.connect_fails = 0;
         self.connect()?;
         self.send_latest()
     }
@@ -275,15 +322,30 @@ mod tests {
         frames.push(&JPEG).unwrap();
         t.fail.store(true, Ordering::SeqCst);
         let mut m = lcd(&t, &frames);
-        assert!(m.start().is_err());
+        // Three silent attempts before surfacing a transient error.
+        assert!(m.start().is_ok(), "attempt 1 is silent");
         assert!(m.tick().is_ok(), "waits out the retry delay quietly");
         assert_eq!(count(&t), 0);
+        for attempt in 2..=3 {
+            m.retry_at = Instant::now();
+            assert!(m.tick().is_ok(), "attempt {attempt} is silent");
+        }
+        m.retry_at = Instant::now();
+        assert!(m.tick().is_err(), "4th consecutive failure reports error");
+        assert_eq!(count(&t), 0);
+        // Recovery clears the retry counter and resumes sending.
         t.fail.store(false, Ordering::SeqCst);
         m.retry_at = Instant::now();
         m.tick().unwrap();
+        assert!(m.clear_error());
         assert_eq!(count(&t), 1);
+        // Normal ticks while already healthy must not wipe unrelated `set()` errors.
+        m.tick().unwrap();
+        assert!(!m.clear_error());
+        assert_eq!(count(&t), 2);
+        // A transient transfer drop enters the silent reconnect loop instead of flashing an error at once.
         t.fail.store(true, Ordering::SeqCst);
-        assert!(m.tick().is_err(), "unplugged");
+        assert!(m.tick().is_ok(), "transient loss starts silent reconnect");
         assert!(!m.connected);
         t.fail.store(false, Ordering::SeqCst);
         m.reapply().unwrap();
@@ -293,7 +355,7 @@ mod tests {
             "each connect shakes hands"
         );
         assert_eq!(m.name(), "PM 64, SUB 3");
-        assert_eq!(count(&t), 2, "resume reconnects and resends");
+        assert_eq!(count(&t), 3, "resume reconnects and resends");
     }
 
     #[test]
@@ -352,6 +414,9 @@ mod tests {
         assert_eq!(count(&t), 1, "no frame while the heartbeat is old");
         beat.beat();
         m.tick().unwrap();
+        assert!(m.clear_error(), "resuming from a stall clears the error");
         assert_eq!(count(&t), 2, "sending resumes with the renderer");
+        m.tick().unwrap();
+        assert!(!m.clear_error());
     }
 }
