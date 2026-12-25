@@ -2,7 +2,10 @@
 //! the command pipe never touches a device and two commands never run together. The result shows in the
 //! next snapshot (`snapshot()`); there is no reply.
 
-use crate::modules::{Host, battery, fan};
+use crate::modules::device::{CapabilityKind, LogicalDevice, StableId};
+use crate::modules::registry::{Probe, Registry};
+use crate::modules::{Host, battery, safety};
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
@@ -22,6 +25,10 @@ pub struct Devices {
     error: Mutex<Option<String>>,
     register: fn(bool) -> Result<(), String>,
     modules: Mutex<Vec<Host>>,
+    /// Stable IDs of hosts managed by hotplug reconciliation (arrival/removal via `Registry`).
+    #[allow(dead_code)] // shortcut: used by tests until OS WM_DEVICECHANGE listener is wired.
+    hotplug_ids: Mutex<BTreeSet<StableId>>,
+    registry: Mutex<Registry>,
     /// Detects monitors again, for `ControlId::Scan`.
     scan: fn() -> Vec<Host>,
     tx: SyncSender<Command>,
@@ -43,7 +50,7 @@ impl Devices {
     }
 
     #[cfg(test)]
-    fn with(
+    pub(crate) fn with(
         initial: bool,
         register: fn(bool) -> Result<(), String>,
         modules: Vec<Host>,
@@ -71,12 +78,105 @@ impl Devices {
             error: Mutex::new(None),
             register,
             modules: Mutex::new(modules),
+            hotplug_ids: Mutex::new(BTreeSet::new()),
+            registry: Mutex::new(Registry::new()),
             scan,
             tx,
         });
         let owner = devices.clone();
         std::thread::spawn(move || owner.run(rx));
         devices
+    }
+
+    /// Registers compiled-in drivers used for matching and hotplug reconciliation.
+    pub fn set_registry(&self, registry: Registry) {
+        *self.registry.lock().unwrap() = registry;
+    }
+
+    /// Reconciles currently present dynamic probes against running hotplug-managed hosts:
+    /// - Hosts whose `StableId` disappeared are stopped and removed.
+    /// - Already-running hosts matching a present `StableId` stay untouched (no reconnect flicker).
+    /// - Newly arrived probes matching a hotplug-enabled driver in `Registry` are spawned.
+    #[allow(dead_code)] // shortcut: used by tests until OS WM_DEVICECHANGE listener is wired.
+    pub fn reconcile_hotplug(&self, present: &[Probe]) {
+        let present_ids: BTreeSet<StableId> = present.iter().map(Probe::stable_id).collect();
+        let removed_ids: BTreeSet<StableId> = {
+            let mut managed = self.hotplug_ids.lock().unwrap();
+            let removed: BTreeSet<StableId> = managed.difference(&present_ids).cloned().collect();
+            for id in &removed {
+                managed.remove(id);
+            }
+            removed
+        };
+        if !removed_ids.is_empty() {
+            let stopped = {
+                let mut modules = self.modules.lock().unwrap();
+                let (taken, kept) = std::mem::take(&mut *modules)
+                    .into_iter()
+                    .partition(|m| removed_ids.contains(m.stable_id()));
+                *modules = kept;
+                taken
+            };
+            stop_all(stopped);
+        }
+
+        let active_ids: BTreeSet<StableId> = self
+            .modules
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|m| m.stable_id().clone())
+            .collect();
+        let spawned: Vec<Host> = {
+            let registry = self.registry.lock().unwrap();
+            present
+                .iter()
+                .filter(|p| !active_ids.contains(&p.stable_id()))
+                .flat_map(|p| registry.spawn_for_probe(p))
+                .collect()
+        };
+        if !spawned.is_empty() {
+            let mut managed = self.hotplug_ids.lock().unwrap();
+            let mut modules = self.modules.lock().unwrap();
+            for host in spawned {
+                managed.insert(host.stable_id().clone());
+                modules.push(host);
+            }
+        }
+    }
+
+    /// Returns snapshot entries for devices declaring `cap` (shared services query by capability).
+    #[allow(dead_code)] // shortcut: used by tests and upcoming shared services (RGB sync, battery center).
+    pub fn by_capability(&self, cap: CapabilityKind) -> Vec<Device> {
+        self.modules
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|m| m.has_capability(cap))
+            .map(Host::device)
+            .collect()
+    }
+
+    /// Lists all logical child devices reported across active hosts (e.g. paired peripherals on a receiver).
+    #[allow(dead_code)] // shortcut: used by tests and upcoming receiver/paired-device views.
+    pub fn logical_devices(&self) -> Vec<LogicalDevice> {
+        self.modules
+            .lock()
+            .unwrap()
+            .iter()
+            .flat_map(Host::children)
+            .collect()
+    }
+
+    /// Looks up a running host's device snapshot by its `StableId`.
+    #[allow(dead_code)] // shortcut: used by tests and upcoming profile/scenario lookup.
+    pub fn find_by_stable_id(&self, stable_id: &StableId) -> Option<Device> {
+        self.modules
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|m| m.stable_id() == stable_id)
+            .map(Host::device)
     }
 
     fn run(&self, rx: Receiver<Command>) {
@@ -95,13 +195,17 @@ impl Devices {
     }
 
     fn apply(&self, command: Command) {
-        if matches!(command.device, DeviceId::Fan(_))
-            || matches!(
-                command.control,
-                ControlId::FanMode | ControlId::FanCurve | ControlId::FanSpeed(_)
-            )
+        let caps = self
+            .modules
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|m| m.id() == command.device)
+            .map(Host::capabilities)
+            .unwrap_or(&[]);
+        if let Err(msg) =
+            safety::guard_command(command.device, caps, command.control, &command.value)
         {
-            let msg = fan::reject_write(command.control, &command.value).unwrap_err();
             crate::system::log::error(&format!("command failed: {msg}"));
             *self.error.lock().unwrap() = Some(msg);
             return;
@@ -383,15 +487,26 @@ mod tests {
     #[test]
     fn battery_threshold_overrides_entries_returned_by_modules() {
         struct SampleBatteries;
-        impl crate::modules::Module for SampleBatteries {
+        impl crate::modules::DeviceDriver for SampleBatteries {
             fn id(&self) -> DeviceId {
                 DeviceId::Fake
+            }
+            fn stable_id(&self) -> StableId {
+                StableId::new("fake:batteries")
+            }
+            fn declared_capabilities(&self) -> &'static [CapabilityKind] {
+                &[CapabilityKind::Battery]
             }
             fn controls(&self) -> Vec<Control> {
                 Vec::new()
             }
-            fn batteries(&self) -> Vec<BatteryDevice> {
-                battery::sample_batteries(battery::DEFAULT_LOW_THRESHOLD_PCT)
+            fn snapshot_caps(&self) -> crate::modules::device::CapabilitySnapshot {
+                crate::modules::device::CapabilitySnapshot {
+                    battery: Some(crate::modules::device::BatteryCaps {
+                        devices: battery::sample_batteries(battery::DEFAULT_LOW_THRESHOLD_PCT),
+                    }),
+                    ..Default::default()
+                }
             }
             fn set(&mut self, _: ControlId, _: ControlValue) -> Result<(), String> {
                 Ok(())
@@ -452,9 +567,15 @@ mod tests {
     #[test]
     fn fan_writes_are_refused_before_reaching_any_module() {
         struct RecordingFan(Arc<AtomicBool>);
-        impl crate::modules::Module for RecordingFan {
+        impl crate::modules::DeviceDriver for RecordingFan {
             fn id(&self) -> DeviceId {
                 DeviceId::Fan(0)
+            }
+            fn stable_id(&self) -> StableId {
+                StableId::new("fan:recording:0")
+            }
+            fn declared_capabilities(&self) -> &'static [CapabilityKind] {
+                &[CapabilityKind::Fan]
             }
             fn controls(&self) -> Vec<Control> {
                 Vec::new()

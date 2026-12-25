@@ -19,7 +19,8 @@ use super::frame::Transport;
 use super::render::{Clock, Renderer, Values};
 use super::theme::{self, Loaded, MAX_IMAGE_BYTES};
 use super::{Frames, Heartbeat, Lcd};
-use crate::modules::{Module, config};
+use crate::modules::device::{CapabilityKind, CapabilitySnapshot, LcdCaps, StableId};
+use crate::modules::{DeviceDriver, config};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError, channel};
@@ -627,9 +628,17 @@ impl<T: Transport> Drop for Display<T> {
     }
 }
 
-impl<T: Transport> Module for Display<T> {
+impl<T: Transport> DeviceDriver for Display<T> {
     fn id(&self) -> DeviceId {
         self.id
+    }
+
+    fn stable_id(&self) -> StableId {
+        StableId::new("usb:87ad:70db")
+    }
+
+    fn declared_capabilities(&self) -> &'static [CapabilityKind] {
+        &[CapabilityKind::Lcd]
     }
 
     fn name(&self) -> String {
@@ -694,10 +703,11 @@ impl<T: Transport> Module for Display<T> {
         ]
     }
 
-    fn cards(&self) -> Vec<sysvane_wire::LcdCard> {
+    fn snapshot_caps(&self) -> CapabilitySnapshot {
         let bounds = self.bounds.lock().unwrap().clone();
         let known = bounds.len() == self.current.theme.cards.len();
-        self.current
+        let cards = self
+            .current
             .theme
             .cards
             .iter()
@@ -721,11 +731,12 @@ impl<T: Transport> Module for Display<T> {
                         .collect(),
                 },
             })
-            .collect()
-    }
-
-    fn profiles(&self) -> Vec<String> {
-        self.themes.clone()
+            .collect();
+        CapabilitySnapshot {
+            profiles: self.themes.clone(),
+            lcd: Some(LcdCaps { cards }),
+            ..Default::default()
+        }
     }
 
     fn wake(&self) -> Option<Duration> {
@@ -1025,7 +1036,11 @@ mod tests {
         assert_eq!(r.t.connects.load(Ordering::SeqCst), 0);
         assert_eq!(r.t.hello.load(Ordering::SeqCst), 0);
         assert_eq!(sent(&r), 0);
-        assert_eq!(r.d.profiles().len(), 3, "the built-in themes are listed");
+        assert_eq!(
+            r.d.snapshot_caps().profiles.len(),
+            3,
+            "the built-in themes are listed"
+        );
         assert!(
             r.d.wake().is_none(),
             "an idle LCD does not wake the host thread"
@@ -1128,7 +1143,11 @@ mod tests {
             ControlValue::Text("My theme".into()),
         )
         .unwrap();
-        assert!(r.d.profiles().contains(&"My theme".to_owned()));
+        assert!(
+            r.d.snapshot_caps()
+                .profiles
+                .contains(&"My theme".to_owned())
+        );
         r.d.set(ControlId::Profile, ControlValue::Text("Mono".into()))
             .unwrap();
         r.d.set(ControlId::Profile, ControlValue::Text("My theme".into()))
@@ -1146,7 +1165,7 @@ mod tests {
         std::fs::write(broken.join("theme.toml"), "name = ").unwrap();
         r.d.set(ControlId::Scan, ControlValue::Bool(true)).unwrap();
         assert!(
-            !r.d.profiles().contains(&"Broken".to_owned()),
+            !r.d.snapshot_caps().profiles.contains(&"Broken".to_owned()),
             "a bad theme is not listed"
         );
     }
@@ -1370,7 +1389,7 @@ mod tests {
         let t = FakeTransport::default();
         let mut d = Display::new(DeviceId::Fake, t.clone(), feed, dirs);
         assert!(d.start().unwrap_err().contains("not trusted"));
-        assert_eq!(d.profiles().len(), 3, "built-in themes only");
+        assert_eq!(d.snapshot_caps().profiles.len(), 3, "built-in themes only");
         use ControlValue::{Bool, Int, Text};
         for (c, v) in [
             (ControlId::Enable, Bool(true)),
@@ -1462,7 +1481,7 @@ mod tests {
     #[test]
     fn the_cards_are_reported_from_their_true_position() {
         let mut r = rig("cards", "");
-        let cards = r.d.cards();
+        let cards = r.d.snapshot_caps().lcd.unwrap().cards;
         assert_eq!(cards.len(), 6);
         assert_eq!(
             (cards[0].kind.as_str(), cards[0].label.as_str()),
@@ -1471,7 +1490,7 @@ mod tests {
         assert_eq!(cards[3].kind, "clock");
         r.d.set(ControlId::MoveCard, ControlValue::Text("3,111,222".into()))
             .unwrap();
-        let c = &r.d.cards()[3];
+        let c = r.d.snapshot_caps().lcd.unwrap().cards[3].clone();
         assert_eq!((c.x, c.y), (111, 222));
         let size = c.size;
         r.d.set(
@@ -1479,15 +1498,15 @@ mod tests {
             ControlValue::Text("3,111,222,48".into()),
         )
         .unwrap();
-        let c = &r.d.cards()[3];
+        let c = r.d.snapshot_caps().lcd.unwrap().cards[3].clone();
         assert_eq!((c.x, c.y, c.size), (111, 222, 48));
         r.d.set(
             ControlId::MoveCard,
             ControlValue::Text(format!("3,111,222,{size}")),
         )
         .unwrap();
-        assert_eq!(r.d.cards()[3].size, size);
-        assert!(r.d.cards().len() <= 32);
+        assert_eq!(r.d.snapshot_caps().lcd.unwrap().cards[3].size, size);
+        assert!(r.d.snapshot_caps().lcd.unwrap().cards.len() <= 32);
     }
 
     fn on_disk(r: &Rig) -> Config {
@@ -1559,14 +1578,19 @@ mod tests {
     fn card_bounds_are_the_drawn_size_and_follow_the_digits() {
         let mut r = rig("bounds", "");
         assert_eq!(
-            (r.d.cards()[0].w, r.d.cards()[0].h),
+            (
+                r.d.snapshot_caps().lcd.unwrap().cards[0].w,
+                r.d.snapshot_caps().lcd.unwrap().cards[0].h
+            ),
             (0, 0),
             "unknown before the first draw"
         );
         r.d.set(ControlId::Preview, ControlValue::Bool(true))
             .unwrap();
-        wait("bounds from the first draw", || r.d.cards()[0].w > 0);
-        let c = r.d.cards();
+        wait("bounds from the first draw", || {
+            r.d.snapshot_caps().lcd.unwrap().cards[0].w > 0
+        });
+        let c = r.d.snapshot_caps().lcd.unwrap().cards;
         // Dark: the first card is "CPU --" at size 120 with no reading yet.
         assert!(
             c[0].w > 100 && c[0].w < 1600 && c[0].h >= 120 && c[0].h < 220,

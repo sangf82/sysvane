@@ -573,9 +573,15 @@ mod tests {
         }
     }
 
-    impl crate::modules::Module for FakeReadOnlyFan {
+    impl crate::modules::DeviceDriver for FakeReadOnlyFan {
         fn id(&self) -> sysvane_wire::DeviceId {
             self.id
+        }
+        fn stable_id(&self) -> crate::modules::device::StableId {
+            crate::modules::device::StableId::new("fan:fake:0")
+        }
+        fn declared_capabilities(&self) -> &'static [crate::modules::device::CapabilityKind] {
+            &[crate::modules::device::CapabilityKind::Fan]
         }
         fn name(&self) -> String {
             "Fake Super I/O".into()
@@ -583,8 +589,13 @@ mod tests {
         fn controls(&self) -> Vec<sysvane_wire::Control> {
             Vec::new()
         }
-        fn fans(&self) -> Vec<sysvane_wire::FanHeader> {
-            self.headers.clone()
+        fn snapshot_caps(&self) -> crate::modules::device::CapabilitySnapshot {
+            crate::modules::device::CapabilitySnapshot {
+                fan: Some(crate::modules::device::FanCaps {
+                    headers: self.headers.clone(),
+                }),
+                ..Default::default()
+            }
         }
         fn set(
             &mut self,
@@ -600,10 +611,10 @@ mod tests {
 
     #[test]
     fn fake_read_only_fan_reports_sample_headers_and_refuses_every_write() {
-        use crate::modules::Module;
+        use crate::modules::DeviceDriver;
         use sysvane_wire::{ControlId, ControlValue};
         let mut fan = FakeReadOnlyFan::sample(0);
-        let headers = fan.fans();
+        let headers = fan.snapshot_caps().fan.unwrap().headers;
         assert_eq!(headers.len(), 3);
         assert!(
             headers

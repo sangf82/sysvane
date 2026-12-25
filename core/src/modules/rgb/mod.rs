@@ -16,7 +16,8 @@ pub mod backend;
 pub mod config;
 pub mod conflicts;
 
-use crate::modules::Module;
+use crate::modules::DeviceDriver;
+use crate::modules::device::{CapabilityKind, CapabilitySnapshot, LightingCaps, StableId};
 use crate::system::trust;
 use backend::{Backend, DetectedDevice, DeviceApply, NOT_INSTALLED, RgbAction, Run};
 use config::{Config, SavedDevice, Scope};
@@ -456,9 +457,17 @@ fn merge_devices(
         .collect()
 }
 
-impl<B: Backend, C: Conflicts> Module for Rgb<B, C> {
+impl<B: Backend, C: Conflicts> DeviceDriver for Rgb<B, C> {
     fn id(&self) -> DeviceId {
         self.id
+    }
+
+    fn stable_id(&self) -> StableId {
+        StableId::new("openrgb:service")
+    }
+
+    fn declared_capabilities(&self) -> &'static [CapabilityKind] {
+        &[CapabilityKind::Lighting]
     }
 
     fn start(&mut self) -> Result<(), String> {
@@ -498,16 +507,9 @@ impl<B: Backend, C: Conflicts> Module for Rgb<B, C> {
         ]
     }
 
-    fn profiles(&self) -> Vec<String> {
-        self.stems.clone()
-    }
-
-    fn modes(&self) -> Vec<String> {
-        self.blockers.clone()
-    }
-
-    fn rgb_devices(&self) -> Vec<RgbDevice> {
-        self.cfg
+    fn snapshot_caps(&self) -> CapabilitySnapshot {
+        let devices = self
+            .cfg
             .devices
             .iter()
             .map(|d| RgbDevice {
@@ -522,7 +524,13 @@ impl<B: Backend, C: Conflicts> Module for Rgb<B, C> {
                 mode_caps: d.mode_caps.clone(),
                 zones: d.zones.iter().map(config::SavedZone::to_wire).collect(),
             })
-            .collect()
+            .collect();
+        CapabilitySnapshot {
+            profiles: self.stems.clone(),
+            modes: self.blockers.clone(),
+            lighting: Some(LightingCaps { devices }),
+            ..Default::default()
+        }
     }
 
     fn wake(&self) -> Option<Duration> {
@@ -828,11 +836,15 @@ mod tests {
     #[test]
     fn scan_lists_a_profile_copied_in_later() {
         let (mut m, _b, _c, dir) = rig("scan", &[]);
-        assert_eq!(m.profiles(), ["a", "b"]);
+        assert_eq!(m.snapshot_caps().profiles, ["a", "b"]);
         std::fs::write(dir.join("profiles").join("c.orp"), b"x").unwrap();
-        assert_eq!(m.profiles(), ["a", "b"], "no disk read between scans");
+        assert_eq!(
+            m.snapshot_caps().profiles,
+            ["a", "b"],
+            "no disk read between scans"
+        );
         m.set(ControlId::Scan, ControlValue::Bool(true)).unwrap();
-        assert_eq!(m.profiles(), ["a", "b", "c"]);
+        assert_eq!(m.snapshot_caps().profiles, ["a", "b", "c"]);
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -855,7 +867,7 @@ mod tests {
     #[test]
     fn start_while_off_lists_the_blockers_without_failing_or_running() {
         let (m, b, _c, dir) = rig("off-blockers", &["LightingService", "AsusAuraSvc"]);
-        assert_eq!(m.modes(), ["AsusAuraSvc", "LightingService"]);
+        assert_eq!(m.snapshot_caps().modes, ["AsusAuraSvc", "LightingService"]);
         assert_eq!(starts(&b), 0);
         assert_eq!(m.controls()[0].value, ControlValue::Bool(false));
         let _ = std::fs::remove_dir_all(dir);
@@ -869,10 +881,10 @@ mod tests {
             .state()
             .running_services
             .push("CorsairHelper".into());
-        assert!(m.modes().is_empty(), "no read between scans");
+        assert!(m.snapshot_caps().modes.is_empty(), "no read between scans");
         m.set(ControlId::Scan, ControlValue::Bool(true)).unwrap();
-        assert_eq!(m.profiles(), ["a", "b", "c"]);
-        assert_eq!(m.modes(), ["CorsairHelper"]);
+        assert_eq!(m.snapshot_caps().profiles, ["a", "b", "c"]);
+        assert_eq!(m.snapshot_caps().modes, ["CorsairHelper"]);
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -889,7 +901,7 @@ mod tests {
             assert_eq!(s.stopped_calls, ["AsusAuraSvc", "LightingService"]);
             assert_eq!(s.dl_writes, [false]);
         }
-        assert!(m.modes().is_empty());
+        assert!(m.snapshot_caps().modes.is_empty());
         let on_disk = saved(&dir);
         assert_eq!(on_disk.stopped_services, ["AsusAuraSvc", "LightingService"]);
         assert!(on_disk.disabled_dynamic_lighting);
@@ -934,7 +946,7 @@ mod tests {
         assert!(!on_disk.disabled_dynamic_lighting);
         assert_eq!(held(&m), ControlValue::Text(String::new()));
         assert_eq!(
-            m.modes(),
+            m.snapshot_caps().modes,
             ["AsusAuraSvc", "LightingService", "Windows Dynamic Lighting"],
             "back where they were"
         );
@@ -950,7 +962,7 @@ mod tests {
             .unwrap_err();
         assert!(err.contains("LightingService"), "{err}");
         assert_eq!(saved(&dir).stopped_services, ["AsusAuraSvc"]);
-        assert_eq!(m.modes(), ["LightingService"]);
+        assert_eq!(m.snapshot_caps().modes, ["LightingService"]);
         conflicts.state().fail_stop.clear();
         m.set(ControlId::TakeControl, ControlValue::Bool(false))
             .unwrap();
@@ -1055,7 +1067,8 @@ mod tests {
         ];
         m.set(ControlId::Scan, ControlValue::Bool(true)).unwrap();
         assert_eq!(list_calls(&b), 1);
-        let first = &m.rgb_devices()[0];
+        let caps = m.snapshot_caps().lighting.unwrap();
+        let first = &caps.devices[0];
         assert_eq!(
             (first.mode.as_str(), first.color.as_str(), first.brightness),
             ("Static", "3ECF8E", 100)
@@ -1091,7 +1104,7 @@ mod tests {
             ),
             (2, "Custom", "3ECF8E")
         );
-        assert_eq!(m.rgb_devices().len(), 2);
+        assert_eq!(m.snapshot_caps().lighting.unwrap().devices.len(), 2);
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -1246,8 +1259,14 @@ mod tests {
             ]))
         );
         // Saved per-device modes were upgraded off stale "static" too.
-        assert_eq!(m.rgb_devices()[0].mode, "Direct");
-        assert_eq!(m.rgb_devices()[1].mode, "Direct");
+        assert_eq!(
+            m.snapshot_caps().lighting.unwrap().devices[0].mode,
+            "Direct"
+        );
+        assert_eq!(
+            m.snapshot_caps().lighting.unwrap().devices[1].mode,
+            "Direct"
+        );
         // Next Apply uses the cached modes without scanning again.
         set_end(&b, Ok(()));
         m.tick().unwrap();
@@ -1444,7 +1463,10 @@ mod tests {
             "{err}"
         );
         assert_eq!(m.cfg.scope, Scope::All);
-        assert_eq!(m.rgb_devices()[0].zones[0].mode, "Static");
+        assert_eq!(
+            m.snapshot_caps().lighting.unwrap().devices[0].zones[0].mode,
+            "Static"
+        );
         assert_eq!(starts(&b), 0, "backend must not be called");
         let _ = std::fs::remove_dir_all(dir);
     }

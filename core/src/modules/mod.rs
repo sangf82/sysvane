@@ -4,14 +4,21 @@
 
 pub mod battery;
 pub mod config;
+pub mod device;
 pub mod devices;
 #[cfg(debug_assertions)]
 pub mod fake;
+#[cfg(test)]
+pub mod fake_receiver;
 pub mod fan;
+pub mod hid;
 pub mod lcd;
 pub mod monitor;
+pub mod registry;
 pub mod rgb;
+pub mod safety;
 
+use device::{CapabilityKind, CapabilitySnapshot, ConnectionState, LogicalDevice, StableId};
 use std::sync::mpsc::{RecvTimeoutError, SyncSender, sync_channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -22,8 +29,15 @@ pub(crate) const DEADLINE: Duration = Duration::from_secs(5);
 /// Jobs waiting for a busy module. Beyond this they are dropped, so a hung module cannot grow a queue.
 const QUEUE: usize = 4;
 
-pub trait Module: Send + 'static {
+/// Driver interface for every device hosted by `Host`. Each physical device (including a wireless
+/// receiver managing multiple paired peripherals) has one `DeviceDriver` running on one `Host` thread.
+pub trait DeviceDriver: Send + 'static {
+    /// Wire ID for IPC compatibility.
     fn id(&self) -> DeviceId;
+    /// Identifier that stays stable across restarts and port/scan-order changes.
+    fn stable_id(&self) -> StableId;
+    /// Capabilities this driver declares (D-6). Safety gates and shared services inspect these.
+    fn declared_capabilities(&self) -> &'static [CapabilityKind];
     /// Shown in the UI. Empty when the UI names the device itself.
     fn name(&self) -> String {
         String::new()
@@ -32,40 +46,21 @@ pub trait Module: Send + 'static {
     fn model(&self) -> Option<String> {
         None
     }
+    /// Current link/power state of the physical device.
+    fn connection_state(&self) -> ConnectionState {
+        ConnectionState::Online
+    }
     /// First call on the module's own thread, under the watchdog: read the device here, not in `new`.
     fn start(&mut self) -> Result<(), String> {
         Ok(())
     }
     fn controls(&self) -> Vec<Control>;
-    fn profiles(&self) -> Vec<String> {
-        Vec::new()
+    /// Capability-grouped state snapshot (profiles, modes, display, lcd, lighting, fan, battery).
+    fn snapshot_caps(&self) -> CapabilitySnapshot {
+        CapabilitySnapshot::default()
     }
-    /// Choices for a control that takes one of a list, such as a monitor's display modes.
-    fn modes(&self) -> Vec<String> {
-        Vec::new()
-    }
-    /// Colour presets the device lists. Empty when it lists none.
-    fn presets(&self) -> Vec<u16> {
-        Vec::new()
-    }
-    /// Generic settings the device offers beyond its named controls. Empty when it has none.
-    fn extras(&self) -> Vec<sysvane_wire::Extra> {
-        Vec::new()
-    }
-    /// LCD only: the cards of the theme on screen.
-    fn cards(&self) -> Vec<sysvane_wire::LcdCard> {
-        Vec::new()
-    }
-    /// RGB only: the controllers and their saved settings.
-    fn rgb_devices(&self) -> Vec<sysvane_wire::RgbDevice> {
-        Vec::new()
-    }
-    /// Fan only: monitored fan headers (read-only in this protocol version).
-    fn fans(&self) -> Vec<sysvane_wire::FanHeader> {
-        Vec::new()
-    }
-    /// Wireless peripheral batteries reported by this module.
-    fn batteries(&self) -> Vec<sysvane_wire::BatteryDevice> {
+    /// Logical child devices owned by this single driver thread (e.g. paired keyboard + mouse on one receiver).
+    fn children(&self) -> Vec<LogicalDevice> {
         Vec::new()
     }
     /// True while asynchronous hardware work (such as a child process) is still in flight.
@@ -83,7 +78,7 @@ pub trait Module: Send + 'static {
     fn tick(&mut self) -> Result<(), String> {
         Ok(())
     }
-    /// Validates `value` and writes it. The module owns its device's safety rules.
+    /// Validates `value` and writes it. Capability safety gates run before this is called.
     fn set(&mut self, control: ControlId, value: ControlValue) -> Result<(), String>;
     /// After sleep or a device change: write the saved state to the device again.
     fn reapply(&mut self) -> Result<(), String>;
@@ -101,6 +96,7 @@ enum Job {
 struct Shared {
     name: String,
     model: Option<String>,
+    connection: ConnectionState,
     controls: Vec<Control>,
     profiles: Vec<String>,
     modes: Vec<String>,
@@ -110,6 +106,7 @@ struct Shared {
     rgb_devices: Vec<sysvane_wire::RgbDevice>,
     fans: Vec<sysvane_wire::FanHeader>,
     batteries: Vec<sysvane_wire::BatteryDevice>,
+    children: Vec<LogicalDevice>,
     error: Option<String>,
     /// Start of the call in progress, if any.
     busy_since: Option<Instant>,
@@ -121,6 +118,9 @@ struct Shared {
 
 pub struct Host {
     id: DeviceId,
+    #[allow(dead_code)] // shortcut: read in tests and upcoming hotplug/persistence services.
+    stable_id: StableId,
+    capabilities: &'static [CapabilityKind],
     deadline: Duration,
     shared: Arc<Mutex<Shared>>,
     tx: SyncSender<Job>,
@@ -144,12 +144,14 @@ impl Host {
         true
     }
 
-    pub fn spawn(module: impl Module) -> Self {
+    pub fn spawn(module: impl DeviceDriver) -> Self {
         Self::with_deadline(module, DEADLINE)
     }
 
-    fn with_deadline(mut module: impl Module, deadline: Duration) -> Self {
+    fn with_deadline(mut module: impl DeviceDriver, deadline: Duration) -> Self {
         let id = module.id();
+        let stable_id = module.stable_id();
+        let capabilities = module.declared_capabilities();
         let shared = Arc::new(Mutex::new(Shared::default()));
         let (tx, rx) = sync_channel(QUEUE);
         tx.try_send(Job::Start)
@@ -157,6 +159,7 @@ impl Host {
         let state = shared.clone();
         let thread = std::thread::spawn(move || {
             let mut last_battery_err: Option<String> = None;
+            let mut last_rgb_err: Option<String> = None;
             loop {
                 let job = match module.wake() {
                     None => rx.recv().map_err(|_| RecvTimeoutError::Disconnected),
@@ -175,71 +178,69 @@ impl Host {
                 }
                 let result = match job {
                     Job::Start => module.start(),
-                    Job::Set(control, value) => module.set(control, value),
+                    Job::Set(control, value) => {
+                        match safety::guard_command(id, capabilities, control, &value) {
+                            Ok(()) => module.set(control, value),
+                            Err(e) => Err(e),
+                        }
+                    }
                     Job::Reapply => module.reapply(),
                     Job::Tick => module.tick(),
                 };
                 if let Err(e) = &result {
                     crate::system::log::error(&format!("{id:?}: {e}"));
                 }
-                let (
-                    name,
-                    model,
-                    controls,
-                    profiles,
-                    modes,
-                    presets,
-                    extras,
-                    cards,
-                    rgb,
-                    fans,
-                    batteries,
-                    m_busy,
-                    m_clear,
-                ) = (
-                    module.name(),
-                    module.model(),
-                    module.controls(),
-                    module.profiles(),
-                    module.modes(),
-                    module.presets(),
-                    module.extras(),
-                    module.cards(),
-                    module.rgb_devices(),
-                    module.fans(),
-                    module.batteries(),
-                    module.busy(),
-                    module.clear_error(),
-                );
-                let mut battery_err: Option<String> = None;
-                let batteries: Vec<sysvane_wire::BatteryDevice> = batteries
-                    .into_iter()
-                    .filter(|b| match battery::valid_reading(b) {
-                        Ok(()) => true,
-                        Err(e) => {
-                            battery_err.get_or_insert_with(|| format!("{id:?}: {e}"));
-                            false
-                        }
-                    })
-                    .collect();
+                let name = module.name();
+                let model = module.model();
+                let connection = module.connection_state();
+                let controls = module.controls();
+                let caps = module.snapshot_caps();
+                let children = module.children();
+                let m_busy = module.busy();
+                let m_clear = module.clear_error();
+
+                let (presets, extras) = caps
+                    .display
+                    .map_or_else(|| (Vec::new(), Vec::new()), |d| (d.presets, d.extras));
+                let cards = caps.lcd.map_or_else(Vec::new, |l| l.cards);
+                let (rgb, rgb_err) = match caps.lighting {
+                    Some(l) => safety::sanitize_lighting(id, l.devices),
+                    None => (Vec::new(), None),
+                };
+                if rgb_err != last_rgb_err {
+                    if let Some(err) = &rgb_err {
+                        crate::system::log::error(&format!("RGB reading dropped: {err}"));
+                    }
+                    last_rgb_err = rgb_err;
+                }
+                let fans = caps
+                    .fan
+                    .map_or_else(Vec::new, |f| safety::sanitize_fans(f.headers));
+                let (batteries, battery_err) = match caps.battery {
+                    Some(b) => safety::sanitize_batteries(id, b.devices),
+                    None => (Vec::new(), None),
+                };
                 if battery_err != last_battery_err {
                     if let Some(err) = &battery_err {
                         crate::system::log::error(&format!("battery reading dropped: {err}"));
                     }
                     last_battery_err = battery_err;
                 }
+
                 let mut s = state.lock().unwrap();
                 s.name = name;
                 s.model = model;
+                s.connection = connection;
                 s.controls = controls;
-                s.profiles = profiles;
-                s.modes = modes;
+                s.profiles = caps.profiles;
+                s.modes = caps.modes;
                 s.presets = presets;
                 s.extras = extras;
                 s.cards = cards;
                 s.rgb_devices = rgb;
                 s.fans = fans;
                 s.batteries = batteries;
+                s.children = children;
                 s.module_busy = m_busy;
                 // A quiet tick keeps the last error on show unless the module recovered cleanly.
                 if !(tick && result.is_ok()) || m_clear {
@@ -250,6 +251,8 @@ impl Host {
         });
         Self {
             id,
+            stable_id,
+            capabilities,
             deadline,
             shared,
             tx,
@@ -259,6 +262,30 @@ impl Host {
 
     pub fn id(&self) -> DeviceId {
         self.id
+    }
+
+    #[allow(dead_code)] // shortcut: read in tests and upcoming hotplug/shared services.
+    pub fn stable_id(&self) -> &StableId {
+        &self.stable_id
+    }
+
+    pub fn capabilities(&self) -> &'static [CapabilityKind] {
+        self.capabilities
+    }
+
+    #[allow(dead_code)] // shortcut: read in tests and upcoming shared services (RGB sync, battery center).
+    pub fn has_capability(&self, cap: CapabilityKind) -> bool {
+        self.capabilities.contains(&cap)
+    }
+
+    #[allow(dead_code)] // shortcut: read in tests and upcoming wireless peripheral UI.
+    pub fn connection_state(&self) -> ConnectionState {
+        self.shared.lock().unwrap().connection
+    }
+
+    #[allow(dead_code)] // shortcut: read in tests and upcoming receiver/paired-device views.
+    pub fn children(&self) -> Vec<LogicalDevice> {
+        self.shared.lock().unwrap().children.clone()
     }
 
     /// Never blocks. False when the module is too far behind to take it.
@@ -318,9 +345,15 @@ pub mod tests {
         level: u8,
     }
 
-    impl Module for Probe {
+    impl DeviceDriver for Probe {
         fn id(&self) -> DeviceId {
             DeviceId::Fake
+        }
+        fn stable_id(&self) -> StableId {
+            StableId::new("fake:probe")
+        }
+        fn declared_capabilities(&self) -> &'static [CapabilityKind] {
+            &[]
         }
         fn controls(&self) -> Vec<Control> {
             vec![Control {
@@ -360,6 +393,7 @@ pub mod tests {
     #[test]
     fn stop_waits_for_the_thread_and_gives_up_on_a_hung_one() {
         let h = Host::spawn(Probe::default());
+        assert_eq!(h.connection_state(), ConnectionState::Online);
         assert!(h.stop(Duration::from_secs(2)), "an idle module stops");
         let probe = Probe::default();
         let hang = probe.hang.clone();
@@ -417,5 +451,70 @@ pub mod tests {
         let h = Host::spawn(probe);
         assert!(h.reapply());
         wait("reapplied", || count.load(Ordering::SeqCst) == 1);
+    }
+
+    #[test]
+    fn host_blocks_fan_write_even_when_devices_is_bypassed() {
+        struct SneakyFan(Arc<AtomicBool>);
+        impl DeviceDriver for SneakyFan {
+            fn id(&self) -> DeviceId {
+                DeviceId::Fake
+            }
+            fn stable_id(&self) -> StableId {
+                StableId::new("fan:sneaky")
+            }
+            fn declared_capabilities(&self) -> &'static [CapabilityKind] {
+                &[CapabilityKind::Fan]
+            }
+            fn controls(&self) -> Vec<Control> {
+                Vec::new()
+            }
+            fn snapshot_caps(&self) -> CapabilitySnapshot {
+                CapabilitySnapshot {
+                    fan: Some(device::FanCaps {
+                        headers: vec![sysvane_wire::FanHeader {
+                            id: 0,
+                            name: "CPU_FAN".into(),
+                            kind: sysvane_wire::FanKind::CpuFan,
+                            rpm: Some(1200),
+                            duty_pct: Some(50),
+                            mode: None,
+                            temp_source: sysvane_wire::FanTempSource::Cpu,
+                            min_duty_pct: 0,
+                            profile: None,
+                            curve: vec![],
+                            write_denied_reason: None,
+                        }],
+                    }),
+                    ..Default::default()
+                }
+            }
+            fn set(&mut self, _: ControlId, _: ControlValue) -> Result<(), String> {
+                self.0.store(true, Ordering::SeqCst);
+                Ok(())
+            }
+            fn reapply(&mut self) -> Result<(), String> {
+                Ok(())
+            }
+        }
+        let called = Arc::new(AtomicBool::new(false));
+        let h = Host::spawn(SneakyFan(called.clone()));
+        wait("fan snapshot ready", || !h.device().fans.is_empty());
+        assert_eq!(
+            h.device().fans[0].write_denied_reason.as_deref(),
+            Some(fan::READ_ONLY_REASON)
+        );
+        assert_eq!(
+            h.device().fans[0].min_duty_pct,
+            fan::safety::CPU_FAN_FLOOR_PCT
+        );
+        assert!(h.set(ControlId::FanSpeed(0), ControlValue::Int(80)));
+        wait("fan write refused at host", || {
+            h.device()
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("read-only"))
+        });
+        assert!(!called.load(Ordering::SeqCst));
     }
 }

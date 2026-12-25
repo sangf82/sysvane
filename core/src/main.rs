@@ -48,6 +48,7 @@ fn main() {
     let hub = Arc::new(hub::Hub::default());
     let devices =
         devices::Devices::start(install::autostart_enabled(), modules(hub.clone()), monitors);
+    devices.set_registry(builtin_registry());
     power::watch(devices.clone());
     let d = devices.clone();
     std::thread::spawn(move || commands::serve(d, sysvane_wire::COMMAND_PIPE_NAME));
@@ -92,6 +93,55 @@ fn monitors() -> Vec<modules::Host> {
         .into_iter()
         .map(modules::Host::spawn)
         .collect()
+}
+
+/// Declarative catalog of compiled-in drivers and model specs (D-6).
+fn builtin_registry() -> modules::registry::Registry {
+    use modules::device::CapabilityKind;
+    use modules::registry::{DeviceSpec, DriverEntry, MatchRule, Registry};
+
+    const MONITOR_SPECS: &[DeviceSpec] = &[DeviceSpec {
+        id: "ddc-monitor",
+        vendor: "VESA",
+        model: "DDC/CI Monitor",
+        match_rule: MatchRule::Custom("monitor"),
+        capabilities: &[CapabilityKind::Display],
+    }];
+    const LCD_SPECS: &[DeviceSpec] = &[DeviceSpec {
+        id: "thermalright-levita-lcd",
+        vendor: "Thermalright",
+        model: "Levita Vision 360",
+        match_rule: MatchRule::UsbVidPid {
+            vid: 0x87AD,
+            pid: 0x70DB,
+        },
+        capabilities: &[CapabilityKind::Lcd],
+    }];
+    const RGB_SPECS: &[DeviceSpec] = &[DeviceSpec {
+        id: "openrgb-service",
+        vendor: "OpenRGB",
+        model: "OpenRGB Lighting",
+        match_rule: MatchRule::Always,
+        capabilities: &[CapabilityKind::Lighting],
+    }];
+    #[cfg(debug_assertions)]
+    const FAKE_SPECS: &[DeviceSpec] = &[DeviceSpec {
+        id: "fake-level",
+        vendor: "SysVane",
+        model: "Fake Level Device",
+        match_rule: MatchRule::Custom("fake"),
+        capabilities: &[],
+    }];
+
+    let mut reg = Registry::new();
+    reg.register(DriverEntry::new("monitor", MONITOR_SPECS, false, |_| {
+        Vec::new()
+    }));
+    reg.register(DriverEntry::new("lcd", LCD_SPECS, false, |_| Vec::new()));
+    reg.register(DriverEntry::new("rgb", RGB_SPECS, false, |_| Vec::new()));
+    #[cfg(debug_assertions)]
+    reg.register(DriverEntry::new("fake", FAKE_SPECS, false, |_| Vec::new()));
+    reg
 }
 
 /// The other compiled-in modules. The fake device exists in debug builds only. The LCD and RGB are always

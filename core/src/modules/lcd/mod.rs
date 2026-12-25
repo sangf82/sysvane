@@ -20,7 +20,8 @@ pub mod theme;
 #[cfg(windows)]
 pub mod usb;
 
-use crate::modules::Module;
+use crate::modules::DeviceDriver;
+use crate::modules::device::{CapabilityKind, StableId};
 use frame::{Guarded, Transport};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -195,9 +196,17 @@ impl<T: Transport> Lcd<T> {
     }
 }
 
-impl<T: Transport> Module for Lcd<T> {
+impl<T: Transport> DeviceDriver for Lcd<T> {
     fn id(&self) -> DeviceId {
         self.id
+    }
+
+    fn stable_id(&self) -> StableId {
+        StableId::new("usb:87ad:70db")
+    }
+
+    fn declared_capabilities(&self) -> &'static [CapabilityKind] {
+        &[CapabilityKind::Lcd]
     }
 
     fn start(&mut self) -> Result<(), String> {

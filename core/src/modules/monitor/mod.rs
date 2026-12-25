@@ -13,7 +13,8 @@ pub mod profile;
 pub mod scaling;
 pub mod vcp;
 
-use crate::modules::Module;
+use crate::modules::DeviceDriver;
+use crate::modules::device::{CapabilityKind, CapabilitySnapshot, DisplayCaps, StableId};
 use mode::Mode;
 use profile::{Profile, Store};
 use std::collections::BTreeMap;
@@ -261,9 +262,22 @@ impl Monitor<ddc::Physical> {
     }
 }
 
-impl<B: Bus> Module for Monitor<B> {
+impl<B: Bus> DeviceDriver for Monitor<B> {
     fn id(&self) -> DeviceId {
         DeviceId::Monitor(self.index)
+    }
+
+    fn stable_id(&self) -> StableId {
+        let key = self
+            .edid
+            .as_ref()
+            .and_then(|e| e.id.as_deref())
+            .unwrap_or(&self.display);
+        StableId::new(&format!("monitor:{}", StableId::sanitize_segment(key)))
+    }
+
+    fn declared_capabilities(&self) -> &'static [CapabilityKind] {
+        &[CapabilityKind::Display]
     }
 
     fn name(&self) -> String {
@@ -328,8 +342,9 @@ impl<B: Bus> Module for Monitor<B> {
         ddc.chain(mode).chain(turn).chain(gpu).chain(left).collect()
     }
 
-    fn extras(&self) -> Vec<Extra> {
-        self.list()
+    fn snapshot_caps(&self) -> CapabilitySnapshot {
+        let extras = self
+            .list()
             .into_iter()
             .filter(|(id, code)| matches!(id, ControlId::Vcp(_)) && self.values.contains_key(code))
             .filter_map(|(_, code)| {
@@ -346,20 +361,19 @@ impl<B: Bus> Module for Monitor<B> {
                     values,
                 })
             })
-            .collect()
-    }
-
-    fn modes(&self) -> Vec<String> {
-        self.modes.iter().map(Mode::to_string).collect()
-    }
-
-    /// The MCCS presets the capabilities list. A monitor that lists none gets every MCCS preset in the UI.
-    fn presets(&self) -> Vec<u16> {
-        self.caps
+            .collect();
+        let presets = self
+            .caps
             .values
             .get(&vcp::PRESET)
             .map(|v| v.iter().copied().filter(|p| (1..=13).contains(p)).collect())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        CapabilitySnapshot {
+            profiles: self.store.names(),
+            modes: self.modes.iter().map(Mode::to_string).collect(),
+            display: Some(DisplayCaps { presets, extras }),
+            ..Default::default()
+        }
     }
 
     fn wake(&self) -> Option<Duration> {
@@ -378,10 +392,6 @@ impl<B: Bus> Module for Monitor<B> {
             return result.and(self.apply_gpu());
         }
         Ok(())
-    }
-
-    fn profiles(&self) -> Vec<String> {
-        self.store.names()
     }
 
     fn set(&mut self, control: ControlId, value: ControlValue) -> Result<(), String> {
@@ -645,7 +655,11 @@ mod tests {
         m.bus.caps = Some("(model(CVTE)vcp(10 12 14(05 06 08 0B 0E) 16 18 1A B6))".into());
         m.start().unwrap();
         assert_eq!(m.name(), "CVTE · Display 2");
-        assert_eq!(m.presets(), [5, 6, 8, 11], "14 is not an MCCS preset");
+        assert_eq!(
+            m.snapshot_caps().display.unwrap().presets,
+            [5, 6, 8, 11],
+            "14 is not an MCCS preset"
+        );
         m.set(
             ControlId::Profile,
             ControlValue::Text("Calibrated-Right".into()),
@@ -707,7 +721,10 @@ mod tests {
         }
         m.start().unwrap();
         let kinds: Vec<_> = m
-            .extras()
+            .snapshot_caps()
+            .display
+            .unwrap()
+            .extras
             .into_iter()
             .map(|e| (e.code, e.label, e.kind, e.values))
             .collect();
@@ -750,7 +767,10 @@ mod tests {
         let mut m = monitor();
         m.bus.values.insert(vcp::BRIGHTNESS, (128, 255));
         m.start().unwrap();
-        assert!(m.presets().is_empty(), "no capabilities");
+        assert!(
+            m.snapshot_caps().display.unwrap().presets.is_empty(),
+            "no capabilities"
+        );
         assert_eq!(
             value(&m, ControlId::Brightness),
             Some(ControlValue::Int(50))
@@ -775,7 +795,7 @@ mod tests {
     #[test]
     fn a_display_mode_is_a_trial_until_kept() {
         let mut m = modes();
-        assert_eq!(m.modes(), ["2560x1440@165", "1920x1080@60"]);
+        assert_eq!(m.snapshot_caps().modes, ["2560x1440@165", "1920x1080@60"]);
         assert!(
             m.set(
                 ControlId::DisplayMode,
