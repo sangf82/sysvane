@@ -103,6 +103,7 @@ impl Collector {
             temps: self.temps(),
             processes: self.processes(elapsed_s),
             devices: self.devices.snapshot(),
+            batteries: self.devices.batteries(),
         }
     }
 

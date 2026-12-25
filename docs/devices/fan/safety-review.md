@@ -77,25 +77,24 @@ Inputs: `docs/devices/fan/research.md` (this folder), `AGENTS.md` (hardware safe
 - Writes allowed: the PWM duty and mode registers for the confirmed headers only. The write function refuses any other register.
 - Still no `SYSVANE_ALLOW_UNSAFE`. A failing check disables the backend and reverts to BIOS mode.
 
-## 6. Proposed `wire/` contract (sketch, markdown only, not implemented)
+## 6. `wire/` contract (PROTOCOL 10, read-only)
 
-Reuse the existing shapes (`DeviceId`, `ControlId`, `ControlValue`, `Control`, `Device`). Do not add fan-specific types to the snapshot.
+Implemented in `wire/src/command.rs`, `wire/src/snapshot.rs`, and `desktop/src/wire.ts` (read-only: the core refuses all fan write commands before reaching any module and reports the refusal on `DeviceId::Core`).
 
 ```text
 DeviceId::Fan(u8)            one module per Super I/O chip; u8 = index in scan order
-                              (mirrors DeviceId::Monitor(u8); decide at Phase 2A)
+                              (mirrors DeviceId::Monitor(u8))
 
-ControlId::FanMode           Text("bios" | "curve")   default "bios"; Bool not used
-ControlId::FanCurve          Text(curve as TOML/JSON, validated in core) ; saved to fan.toml
-ControlId::FanSpeed(u8)      Int(0..=100)  manual duty; refused for Pump and CpuFan below floor
-                              (Vcp-like indexed variant, as ControlId::Vcp(u8) does)
+ControlId::FanMode           Text("bios" | "manual")   refused while read-only
+ControlId::FanCurve          Text(curve payload)       refused while read-only
+ControlId::FanSpeed(u8)      Int(0..=100)              refused while read-only
 
-Device.controls              one Control per header: Int rpm is read-only (Phase 2B)
-                              -> open question: a read-only control, or Device.extras (ExtraKind)
-Device.status / error        "bios only: no temperature", "PawnIO missing", "override 100%"
+Device.fans                  Vec<FanHeader> (id, name, kind, rpm, duty_pct,
+                              mode: Option<FanMode>, temp_source, min_duty_pct,
+                              profile: Option<FanProfile>, curve, write_denied_reason)
 ```
 
-Rules for the wire side: the core returns the clamped value it actually applied, the UI never assumes it, and `wire.ts` changes with `wire/` in the same commit (`AGENTS.md`). None of this is implemented.
+`FanKind` (`pump | cpu_fan | chassis_fan`) and `FanMode` (`bios | manual`) are shared from `sysvane-wire` (`pub use` in `safety.rs` and `backend.rs`). `FanProfile` contains only presets (`silent | standard | turbo | full_speed`); ownership lives on `FanMode`. `wire.ts` changes with `wire/` in the same commit (`AGENTS.md`).
 
 ## 7. Owner decisions needed before Phase 2A
 
