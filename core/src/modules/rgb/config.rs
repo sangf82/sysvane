@@ -55,6 +55,11 @@ impl SavedZone {
     }
 }
 
+fn ignore_mode_caps<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<RgbModeCaps>, D::Error> {
+    let _ = serde::de::IgnoredAny::deserialize(d)?;
+    Ok(Vec::new())
+}
+
 /// One controller OpenRGB listed at the last scan, with its own setting.
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
 #[serde(deny_unknown_fields, default)]
@@ -69,8 +74,9 @@ pub struct SavedDevice {
     pub speed: Option<u8>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub direction: Option<RgbDirection>,
-    /// Probed capability metadata kept in memory only; never persisted in `rgb.toml`.
-    #[serde(skip)]
+    /// Probed capability metadata kept in memory only; legacy values in `rgb.toml` are ignored on read
+    /// and never written back.
+    #[serde(skip_serializing, deserialize_with = "ignore_mode_caps", default)]
     pub mode_caps: Vec<RgbModeCaps>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub zones: Vec<SavedZone>,
@@ -777,5 +783,38 @@ color = "FFFFFF"
         assert_eq!(loaded.stopped_services, vec!["LightingService"]);
         assert!(loaded.disabled_dynamic_lighting);
         assert_eq!(loaded.devices[0].zones.len(), 1);
+    }
+
+    #[test]
+    fn rgb_toml_ignores_legacy_mode_caps_and_keeps_held_services() {
+        for caps in [
+            "mode_caps = []",
+            "[[devices.mode_caps]]\nmode = \"Static\"\ncolor = true\nspeed = false\ndirection = false\nbrightness = true\nper_zone = true",
+        ] {
+            let text = format!(
+                r#"
+stopped_services = ["AsusAuraSvc", "LightingService"]
+disabled_dynamic_lighting = true
+
+[[devices]]
+index = 0
+name = "Board"
+modes = ["Static"]
+mode = "Static"
+color = "3ECF8E"
+brightness = 100
+{caps}
+"#
+            );
+            let loaded: Config = toml::from_str(&text).unwrap();
+            assert_eq!(
+                loaded.stopped_services,
+                vec!["AsusAuraSvc", "LightingService"]
+            );
+            assert!(loaded.disabled_dynamic_lighting);
+            assert!(loaded.devices[0].mode_caps.is_empty());
+            let written = toml::to_string(&loaded).unwrap();
+            assert!(!written.contains("mode_caps"), "{written}");
+        }
     }
 }

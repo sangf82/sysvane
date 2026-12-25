@@ -2,7 +2,7 @@ use crate::command::{ControlId, ControlValue, DeviceId};
 use serde::{Deserialize, Serialize};
 
 /// Everything one tick sends to the UI. A reading that cannot be taken is `None`, never a guessed value.
-#[derive(Serialize, Clone, Debug)]
+#[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct Snapshot {
     pub protocol: u32,
     pub host: Host,
@@ -30,7 +30,7 @@ pub enum DeviceStatus {
     Failed,
 }
 
-#[derive(Serialize, Clone, PartialEq, Debug)]
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
 pub struct Device {
     pub id: DeviceId,
     /// What the user sees, such as "AL258Q · Display 2". Empty for the core and the fake device.
@@ -247,7 +247,7 @@ pub struct FanHeader {
 }
 
 /// A generic monitor setting: its value is the `Control` with id `Vcp(code)`.
-#[derive(Serialize, Clone, PartialEq, Debug)]
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
 pub struct Extra {
     pub code: u8,
     /// English key such as `sharpness`; the UI translates it.
@@ -266,13 +266,13 @@ pub enum ExtraKind {
     List,
 }
 
-#[derive(Serialize, Clone, PartialEq, Debug)]
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
 pub struct Control {
     pub id: ControlId,
     pub value: ControlValue,
 }
 
-#[derive(Serialize, Clone, Debug)]
+#[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct Host {
     pub name: String,
     pub os_version: String,
@@ -288,7 +288,7 @@ pub struct Host {
     pub log_dir: String,
 }
 
-#[derive(Serialize, Clone, Debug)]
+#[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct Cpu {
     pub name: String,
     pub vendor: String,
@@ -301,7 +301,7 @@ pub struct Cpu {
     pub base_mhz: Option<u32>,
 }
 
-#[derive(Serialize, Clone, Debug)]
+#[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct Mem {
     pub total: u64,
     pub used: u64,
@@ -315,7 +315,7 @@ pub struct Mem {
     pub nonpaged_pool: u64,
 }
 
-#[derive(Serialize, Clone, Debug)]
+#[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct Disk {
     pub mount: String,
     pub name: String,
@@ -330,7 +330,7 @@ pub struct Disk {
     pub resp_ms: Option<f32>,
 }
 
-#[derive(Serialize, Clone, Debug)]
+#[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct Net {
     pub name: String,
     pub mac: String,
@@ -360,7 +360,7 @@ pub struct Temp {
     pub kind: TempKind,
 }
 
-#[derive(Serialize, Clone, Debug)]
+#[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct Proc {
     pub pid: u32,
     pub ppid: Option<u32>,
@@ -402,7 +402,7 @@ pub struct Gpu {
 }
 
 /// One overlay card of the LCD theme on screen, so the UI can place a drag handle at its true position.
-#[derive(Serialize, Clone, PartialEq, Debug)]
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
 pub struct LcdCard {
     /// `value`, `text`, `clock`, `date` or `weekday`.
     pub kind: String,

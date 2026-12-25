@@ -517,4 +517,68 @@ pub mod tests {
         });
         assert!(!called.load(Ordering::SeqCst));
     }
+
+    #[test]
+    fn host_keeps_battery_with_zero_threshold_and_drops_invalid_percent() {
+        use sysvane_wire::{BatteryDevice, BatteryKind, BatteryStatus, ConnectionKind};
+        struct BatteryProbe;
+        impl DeviceDriver for BatteryProbe {
+            fn id(&self) -> DeviceId {
+                DeviceId::Fake
+            }
+            fn stable_id(&self) -> StableId {
+                StableId::new("fake:battery-probe")
+            }
+            fn declared_capabilities(&self) -> &'static [CapabilityKind] {
+                &[CapabilityKind::Battery]
+            }
+            fn controls(&self) -> Vec<Control> {
+                Vec::new()
+            }
+            fn snapshot_caps(&self) -> CapabilitySnapshot {
+                CapabilitySnapshot {
+                    battery: Some(device::BatteryCaps {
+                        devices: vec![
+                            BatteryDevice {
+                                id: "ok".into(),
+                                name: "Mouse".into(),
+                                kind: BatteryKind::Mouse,
+                                connection: ConnectionKind::Wireless24,
+                                status: BatteryStatus::Ok,
+                                percent: Some(80),
+                                charging: Some(false),
+                                read_at_s: Some(1_766_660_000),
+                                low_threshold_pct: 0,
+                            },
+                            BatteryDevice {
+                                id: "bad".into(),
+                                name: "Bad".into(),
+                                kind: BatteryKind::Keyboard,
+                                connection: ConnectionKind::Wireless24,
+                                status: BatteryStatus::Ok,
+                                percent: Some(101),
+                                charging: Some(false),
+                                read_at_s: Some(1_766_660_000),
+                                low_threshold_pct: 20,
+                            },
+                        ],
+                    }),
+                    ..Default::default()
+                }
+            }
+            fn set(&mut self, _: ControlId, _: ControlValue) -> Result<(), String> {
+                Ok(())
+            }
+            fn reapply(&mut self) -> Result<(), String> {
+                Ok(())
+            }
+        }
+        let h = Host::spawn(BatteryProbe);
+        wait("host started", || {
+            h.device().id == DeviceId::Fake && !h.batteries().is_empty()
+        });
+        let bats = h.batteries();
+        assert_eq!(bats.len(), 1);
+        assert_eq!(bats[0].id, "ok");
+    }
 }
