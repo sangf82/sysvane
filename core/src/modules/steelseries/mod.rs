@@ -256,7 +256,7 @@ impl<B: HidEnumerator + 'static> SteelSeriesDriver<B> {
         Ok(self.hid.as_mut().expect("handle opened above"))
     }
 
-    fn read_status_report(&mut self) -> Result<StatusReading, HidError> {
+    fn read_status_raw(&mut self) -> Result<(Vec<u8>, StatusReading), HidError> {
         let hid = self.ensure_open()?;
         let min_buf = usize::from(hid.info().input_report_len).max(protocol::MSG_SIZE + 1);
         let mut buf = vec![0u8; min_buf];
@@ -271,7 +271,7 @@ impl<B: HidEnumerator + 'static> SteelSeriesDriver<B> {
             let wait = remaining.min(IO_TIMEOUT);
             let n = hid.read(&mut buf, wait)?;
             match parse_status_report(&buf[..n]) {
-                Ok(reading) => return Ok(reading),
+                Ok(reading) => return Ok((buf[..n].to_vec(), reading)),
                 // Skip unsolicited async reports arriving after we sent 0xB0.
                 Err(StatusError::UnexpectedOpcode(_)) => continue,
                 Err(e) => return Err(HidError::InvalidReport(e.to_string())),
@@ -283,8 +283,8 @@ impl<B: HidEnumerator + 'static> SteelSeriesDriver<B> {
     }
 
     fn refresh_battery(&mut self) -> Result<(), String> {
-        match self.read_status_report() {
-            Ok(StatusReading::Online { percent, charging }) => {
+        match self.read_status_raw() {
+            Ok((_, StatusReading::Online { percent, charging })) => {
                 self.connection = ConnectionState::Online;
                 self.battery_status = BatteryStatus::Ok;
                 self.battery_pct = Some(percent);
@@ -294,7 +294,7 @@ impl<B: HidEnumerator + 'static> SteelSeriesDriver<B> {
                 self.healthy_after_tick = true;
                 Ok(())
             }
-            Ok(StatusReading::Offline) => {
+            Ok((_, StatusReading::Offline)) => {
                 self.mark_disconnected(BATTERY_POLL_OFFLINE);
                 self.healthy_after_tick = true;
                 Ok(())
@@ -493,7 +493,9 @@ impl<B: HidEnumerator + 'static> DeviceDriver for SteelSeriesDriver<B> {
     fn reapply(&mut self) -> Result<(), String> {
         // Never resend write commands or flash-save (0x09) on resume: settings cannot be read back
         // to verify whether a write is needed, and writes are disabled in production.
-        // Calling refresh_battery() also reopens the HID handle if it was dropped on disconnect.
+        // Drop any handle kept across sleep so the first read opens a fresh handle instead of
+        // failing once and waiting 60s for the next tick.
+        self.hid = None;
         self.refresh_battery()
     }
 }
@@ -1170,5 +1172,150 @@ mod tests {
             assert_eq!(&writes[9][..2], &[0x00, 0xB0]);
         }
         devices.shutdown();
+    }
+
+    #[test]
+    fn reapply_drops_stale_handle_and_reads_on_first_call() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        #[derive(Clone)]
+        struct SleepyBus {
+            first: FakeHid,
+            second: FakeHid,
+            opens: Arc<AtomicUsize>,
+        }
+
+        impl HidEnumerator for SleepyBus {
+            fn list_filtered(
+                &self,
+                vid_pids: &[(u16, u16)],
+            ) -> Result<Vec<HidDeviceInfo>, HidError> {
+                self.second.list_filtered(vid_pids)
+            }
+
+            fn open(
+                &self,
+                info: &HidDeviceInfo,
+                spec: &DeviceSpec,
+            ) -> Result<GuardedHid, HidError> {
+                let n = self.opens.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    self.first.open(info, spec)
+                } else {
+                    self.second.open(info, spec)
+                }
+            }
+        }
+
+        let cols = sample_collections();
+        let first = FakeHid::default();
+        let st1 = first.add(cols[1].clone());
+        {
+            let mut s = st1.lock().unwrap();
+            s.reads.push_back(Err(HidError::Timeout));
+            s.reads
+                .push_back(Ok(status_report_win(0x03, 0x00, 80, 0x03)));
+        }
+        let second = FakeHid::default();
+        let st2 = second.add(cols[1].clone());
+        {
+            let mut s = st2.lock().unwrap();
+            s.reads.push_back(Err(HidError::Timeout));
+            s.reads
+                .push_back(Ok(status_report_win(0x03, 0x00, 77, 0x01)));
+        }
+        let opens = Arc::new(AtomicUsize::new(0));
+        let mut drv = SteelSeriesDriver::new(
+            SleepyBus {
+                first,
+                second,
+                opens: opens.clone(),
+            },
+            cols[1].clone(),
+            specs::SPECS[0],
+            false,
+            fake_clock,
+        );
+
+        assert!(drv.start().is_ok());
+        assert_eq!(drv.battery_pct, Some(80));
+        assert_eq!(opens.load(Ordering::SeqCst), 1);
+
+        // Simulate OS invalidating handle #1 during sleep.
+        st1.lock().unwrap().connected = false;
+
+        // ONE reapply() must drop handle #1, open handle #2, and read immediately without waiting 60s.
+        assert!(drv.reapply().is_ok());
+        assert_eq!(opens.load(Ordering::SeqCst), 2);
+        assert_eq!(drv.battery_status, BatteryStatus::Ok);
+        assert_eq!(drv.battery_pct, Some(77));
+        assert_eq!(drv.charging, Some(true));
+    }
+
+    /// Manual read-only hardware probe for SteelSeries Arctis Nova 3P Wireless (`1038:2269`).
+    /// Never runs unless `SYSVANE_HW_READ=1` is set explicitly.
+    ///
+    /// Step 0 (metadata only, access 0, 0 bytes sent):
+    /// ```powershell
+    /// $env:SYSVANE_HW_READ='1'; $env:SYSVANE_HW_STEP='0'; cargo test -p sysvane-core steelseries::tests::hw_probe_read_only -- --ignored --nocapture
+    /// ```
+    ///
+    /// Step 1 (drains stale IN queue, sends `[0x00, 0xB0]` ONCE through `SPECS` + `GuardedHid`):
+    /// ```powershell
+    /// $env:SYSVANE_HW_READ='1'; $env:SYSVANE_HW_STEP='1'; cargo test -p sysvane-core steelseries::tests::hw_probe_read_only -- --ignored --nocapture
+    /// ```
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "reads real SteelSeries 1038:2269 metadata/battery when SYSVANE_HW_READ=1"]
+    fn hw_probe_read_only() {
+        if std::env::var("SYSVANE_HW_READ").as_deref() != Ok("1") {
+            eprintln!("skipped: set SYSVANE_HW_READ=1 to run");
+            return;
+        }
+        let step = std::env::var("SYSVANE_HW_STEP").unwrap_or_else(|_| "0".into());
+        if step != "0" && step != "1" {
+            panic!("invalid SYSVANE_HW_STEP={step:?} (expected \"0\" or \"1\")");
+        }
+
+        let spec = specs::SPECS[0];
+        let found = crate::modules::hid::WinHid
+            .list_filtered(&[spec.match_rule.vid_pid()])
+            .expect("list_filtered failed");
+        let matching: Vec<_> = found
+            .into_iter()
+            .filter(|c| spec.match_rule.matches_hid(c))
+            .collect();
+        println!("matching_interfaces={}", matching.len());
+        for c in &matching {
+            println!(
+                "interface={:?} usage_page=0x{:04X} usage=0x{:04X} input_report_len={} output_report_len={} feature_report_len={}",
+                c.interface,
+                c.usage_page,
+                c.usage,
+                c.input_report_len,
+                c.output_report_len,
+                c.feature_report_len
+            );
+        }
+        assert_eq!(
+            matching.len(),
+            1,
+            "expected exactly 1 matching MI_03 interface"
+        );
+        let info = matching[0].clone();
+        validate_report_lengths(&info).expect("report lengths out of driver bounds");
+
+        if step == "0" {
+            println!("step=0 complete (0 bytes sent)");
+            return;
+        }
+
+        let mut drv =
+            SteelSeriesDriver::new(crate::modules::hid::WinHid, info, spec, false, unix_now_s);
+        let (raw, reading) = drv
+            .read_status_raw()
+            .expect("single 0xB0 status query failed");
+        let hex: Vec<String> = raw.iter().take(6).map(|b| format!("{b:02X}")).collect();
+        println!("raw_first_6=[{}] reading={reading:?}", hex.join(" "));
     }
 }
