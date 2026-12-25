@@ -1,6 +1,6 @@
 # Architecture and file tree
 
-Updated 2026-12-21. Reflects the repository as built (`M0`–`M6` live, `M7` Fan Phase 2A pure engine). For edit-impact waterfalls and colliding terms, open [`../map/AGENTS.md`](../map/AGENTS.md).
+Updated 2026-12-25. Reflects the repository as built (`M0`–`M6` live, `M7` Fan Phase 2A pure engine, capability-based device framework with shared HID transport). For edit-impact waterfalls and colliding terms, open [`../map/AGENTS.md`](../map/AGENTS.md).
 
 ## Processes
 
@@ -22,12 +22,16 @@ sysvane/
 │     ├─ sensors/                collector, cputemp, gpu, latest, perf
 │     ├─ system/                 install, log, mode, power, tray, trust, win, worker
 │     └─ modules/
-│        ├─ mod.rs               Module trait, Host thread & watchdog
-│        ├─ config.rs  devices.rs  fake.rs
+│        ├─ mod.rs               DeviceDriver trait, Host thread & watchdog
+│        ├─ device.rs            StableId, CapabilityKind, ConnectionState, LogicalDevice, CapabilitySnapshot
+│        ├─ safety.rs            Capability-layer safety gates (D-8 read-only fans, battery/RGB invariants)
+│        ├─ registry.rs          MatchRule, DeviceSpec, Probe, compiled-in Registry
+│        ├─ hid.rs               Shared Win32 HID transport (overlapped I/O + timeout) & FakeHid
+│        ├─ config.rs  devices.rs  battery.rs  fake.rs  fake_receiver.rs (test)
 │        ├─ monitor/             M4 live: DDC/CI, EDID, modes, gamma, scaling, profiles/*.json
 │        ├─ lcd/                 M5 live: frame, usb (WinUSB), display, render, theme, jpegcheck
 │        ├─ rgb/                 M6 live: backend (OpenRGB CLI), config, conflicts (TakeControl/Restore)
-│        └─ fan/                 M7 Phase 2A (unwired): backend, config, curve, safety
+│        └─ fan/                 M7 Phase 2A (read-only): backend, config, curve, safety
 │
 ├─ wire/src/                     consts, command, snapshot, lib (mirror test)
 │
@@ -64,3 +68,8 @@ sysvane/
 - **Single entry file:** `AGENTS.md` is shared by Claude Code, Antigravity, Pi, and other agents (no `CLAUDE.md` or `GEMINI.md` duplicates).
 - **Third-party skills (`skills.sh`):** canonical copies live in `.agents/skills/` (restored from `skills-lock.json`); `.claude/skills/` links via NTFS junctions.
 - **Do not split `desktop/`** into separate shell and UI packages until a second shell exists.
+
+## Adding a device
+
+- **New model sharing an existing protocol:** add a `DeviceSpec` (`id`, `vendor`, `model`, `match_rule`, `capabilities`) to the driver's spec table and keep model limits as data inside that driver. Do not branch on model names in `Host`, `Devices`, or `safety.rs`. Add a fake-transport unit test verifying `Registry::match_probe` and the model's limits.
+- **New vendor / protocol family:** create `core/src/modules/<vendor>/` using shared transports (`hid.rs`, WinUSB, DDC/CI, OpenRGB), implement `DeviceDriver` (declaring `stable_id()`, `declared_capabilities()`, `snapshot_caps()`, and `children()` if one receiver hosts multiple paired peripherals), expose `SPECS` + a `DriverEntry`, and register it in `builtin_registry()` in `core/src/main.rs`. Keep all safety rules in `safety.rs` and the driver's single guarded write path; test with fakes only.
