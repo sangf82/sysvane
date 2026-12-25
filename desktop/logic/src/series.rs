@@ -116,9 +116,43 @@ pub fn record_in_place(history: &mut History, s: &wire::Snapshot) {
     }
 }
 
+/// Drops the series of disks and adapters that are no longer there, so unplugged ones do not pile
+/// up in a window that stays open for days.
+pub fn prune(history: &mut History, s: &wire::Snapshot) {
+    let disks: HashSet<String> = s
+        .disks
+        .iter()
+        .flat_map(|d| ["act", "r", "w"].map(|x| key::disk(&d.mount, x)))
+        .collect();
+    let nets: HashSet<String> = s
+        .nets
+        .iter()
+        .flat_map(|n| ["rx", "tx"].map(|x| key::net(&n.name, x)))
+        .collect();
+    history.retain(|k, _| {
+        (!k.starts_with("disk:") || disks.contains(k))
+            && (!k.starts_with("net:") || nets.contains(k))
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gone_disks_and_adapters_are_pruned() {
+        let mut s = wire::sample();
+        let mut h = History::new();
+        record_in_place(&mut h, &s);
+        let all = h.len();
+        prune(&mut h, &s);
+        assert_eq!(h.len(), all);
+        s.disks.clear();
+        s.nets.clear();
+        prune(&mut h, &s);
+        assert_eq!(h.len(), all - 5);
+        assert!(h.contains_key(key::NET_RX) && h.contains_key(key::CPU));
+    }
 
     #[test]
     fn a_series_is_capped() {

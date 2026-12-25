@@ -145,9 +145,12 @@ fn main() {
         let mut first = FILE_FLAG_FIRST_PIPE_INSTANCE;
         loop {
             if let Some(pipe) = accept(COMMAND_PIPE_NAME, PIPE_ACCESS_INBOUND | first) {
-                for line in BufReader::new(pipe).lines().map_while(Result::ok) {
-                    println!("command: {line}");
-                }
+                // One thread for each client, as the core does.
+                std::thread::spawn(move || {
+                    for line in BufReader::new(pipe).lines().map_while(Result::ok) {
+                        println!("command: {line}");
+                    }
+                });
             }
             first = 0;
         }
@@ -162,6 +165,10 @@ fn main() {
                     let mut s = snapshot(started.elapsed().as_secs());
                     s.protocol = protocol;
                     s.host.admin = admin;
+                    if !admin {
+                        // The CPU sensors need administrator rights.
+                        s.temps.retain(|t| t.kind == TempKind::Sensor);
+                    }
                     let line = serde_json::to_string(&s).expect("a snapshot serialises") + "\n";
                     if pipe.write_all(line.as_bytes()).is_err() {
                         break;

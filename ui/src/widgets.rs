@@ -1,10 +1,16 @@
 //! Building blocks shared by pages: scroll area, panel, stat, meter, graph.
 
+use crate::i18n::{t, tf};
+use crate::store::Store;
 use crate::theme::{heat, strong_border};
 use gpui_kit::component::ActiveTheme;
 use gpui_kit::component::scroll::ScrollableElement;
+use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
 use gpui_kit::*;
+use std::time::Instant;
+use sysvane_ui_logic::held::Held;
 use sysvane_ui_logic::series::HISTORY;
+use sysvane_wire::{ControlId, ControlValue, DeviceId, Snapshot};
 
 // Screen readers and agent-desktop only see elements with an id and a role.
 
@@ -36,21 +42,29 @@ impl Scroll {
                     .size_full()
                     .overflow_y_scroll()
                     .track_scroll(&self.handle)
-                    .on_key_down(move |event, window, _| {
-                        let page = f32::from(handle.bounds().size.height) * 0.9;
-                        let down = match event.keystroke.key.as_str() {
-                            "up" => -48.,
-                            "down" => 48.,
-                            "pageup" => -page,
-                            "pagedown" => page,
-                            "home" => -1e7,
-                            "end" => 1e7,
-                            _ => return,
-                        };
-                        let mut at = handle.offset();
-                        at.y = (at.y - px(down)).clamp(-handle.max_offset().y, px(0.));
-                        handle.set_offset(at);
-                        window.refresh();
+                    .on_key_down({
+                        let focus = self.focus.clone();
+                        move |event, window, cx| {
+                            // Arrows and Home/End in a focused input or slider are not ours.
+                            if !focus.is_focused(window) {
+                                return;
+                            }
+                            let page = f32::from(handle.bounds().size.height) * 0.9;
+                            let down = match event.keystroke.key.as_str() {
+                                "up" => -48.,
+                                "down" => 48.,
+                                "pageup" => -page,
+                                "pagedown" => page,
+                                "home" => -1e7,
+                                "end" => 1e7,
+                                _ => return,
+                            };
+                            let mut at = handle.offset();
+                            at.y = (at.y - px(down)).clamp(-handle.max_offset().y, px(0.));
+                            handle.set_offset(at);
+                            cx.stop_propagation();
+                            window.refresh();
+                        }
                     })
                     .child(content),
             )
@@ -216,7 +230,10 @@ pub fn chart(
     div()
         .id(SharedString::from(format!("chart-{title}")))
         .role(Role::Image)
-        .aria_label(format!("{title}, last 2 minutes, scale {scale}"))
+        .aria_label(tf(
+            "{title}, last 2 minutes, scale {scale}",
+            &[("title", title), ("scale", &scale)],
+        ))
         .flex()
         .flex_col()
         .flex_1()
@@ -236,5 +253,129 @@ pub fn chart(
                 .child(grid(cx.theme().muted))
                 .child(plot),
         )
-        .child(row(muted("2 minutes ago", cx), muted("now", cx)))
+        .child(row(muted(t("2 minutes ago"), cx), muted(t("now"), cx)))
+}
+
+/// A command's failure, or `Device.error` from the snapshot, on the page that asked.
+#[allow(dead_code)] // For the control pages.
+pub fn error_line(message: impl Into<SharedString>, cx: &App) -> Stateful<Div> {
+    let message = message.into();
+    div()
+        .id("command-error")
+        .role(Role::Alert)
+        .aria_label(message.clone())
+        .flex()
+        .items_center()
+        .gap_2()
+        .text_xs()
+        .child(
+            div()
+                .flex_none()
+                .size_2()
+                .rounded_full()
+                .bg(cx.theme().danger),
+        )
+        .child(message)
+}
+
+/// A 0 to 100 control. It sends when the drag ends, keeps showing the chosen value while older
+/// snapshots arrive, is disabled while the core is away, and shows why a command failed.
+/// `read` finds the device's value in a snapshot.
+#[allow(dead_code)] // For the control pages.
+pub struct HeldSlider {
+    store: Entity<Store>,
+    state: Entity<SliderState>,
+    label: &'static str,
+    held: Held,
+    epoch: Instant,
+    device_value: i64,
+    error: Option<String>,
+}
+
+#[allow(dead_code)]
+impl HeldSlider {
+    /// `label` is an i18n key.
+    pub fn new(
+        store: Entity<Store>,
+        (device, control): (DeviceId, ControlId),
+        label: &'static str,
+        read: impl Fn(&Snapshot) -> Option<i64> + 'static,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let first = store.read(cx).snap.as_deref().and_then(&read).unwrap_or(0);
+        let state = cx.new(|_| {
+            SliderState::new()
+                .min(0.)
+                .max(100.)
+                .step(1.)
+                .default_value(first as f32)
+        });
+        cx.subscribe(&state, move |this: &mut Self, _, event, cx| match event {
+            SliderEvent::Change(v) => {
+                this.held.drag(v.end().round() as i64);
+                cx.notify();
+            }
+            SliderEvent::Release(v) => {
+                let value = v.end().round() as i64;
+                this.held.release(value, this.epoch.elapsed());
+                let reply = this
+                    .store
+                    .read(cx)
+                    .send(device, control, ControlValue::Int(value));
+                cx.spawn(async move |this, cx| {
+                    let result = reply.await;
+                    let _ = this.update(cx, |this, cx| {
+                        if result.is_err() {
+                            this.held.cancel();
+                        }
+                        this.error = result.err();
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }
+        })
+        .detach();
+        cx.observe_in(&store, window, move |this, store, window, cx| {
+            if let Some(value) = store.read(cx).snap.as_deref().and_then(&read) {
+                this.device_value = value;
+            }
+            let shown = this.held.shown(this.device_value, this.epoch.elapsed());
+            this.state.update(cx, |state, cx| {
+                if state.value().end().round() as i64 != shown {
+                    state.set_value(shown as f32, window, cx);
+                }
+            });
+            cx.notify();
+        })
+        .detach();
+        Self {
+            store,
+            state,
+            label,
+            held: Held::default(),
+            epoch: Instant::now(),
+            device_value: first,
+            error: None,
+        }
+    }
+}
+
+impl Render for HeldSlider {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let online = self.store.read(cx).online();
+        let value = self.state.read(cx).value().end().round();
+        let label = t(self.label);
+        div()
+            .id(self.label)
+            .role(Role::Group)
+            .aria_label(format!("{label}: {value}"))
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(row(label, div().child(format!("{value}"))).text_xs())
+            .child(Slider::new(&self.state).disabled(!online))
+            .children(self.error.clone().map(|e| error_line(e, cx)))
+    }
 }

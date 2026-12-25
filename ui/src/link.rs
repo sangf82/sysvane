@@ -1,14 +1,13 @@
-//! The two pipes. Data: one JSON snapshot per line, read on its own thread. Commands: one JSON
-//! line per connection, written on another thread. The window never does pipe I/O itself.
+//! The data pipe: one JSON snapshot per line, read on its own thread. Commands are `command.rs`.
 
 use serde::Deserialize;
 use std::collections::VecDeque;
 use std::fs::File;
-use std::io::{self, BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, Read};
 use std::mem::discriminant;
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::Duration;
-use sysvane_wire::{Command, MAX_COMMAND_BYTES, PROTOCOL, Snapshot};
+use sysvane_wire::{PROTOCOL, Snapshot};
 
 /// A snapshot line longer than this is not a snapshot; a real one is well under 1 MiB.
 const MAX_SNAPSHOT_BYTES: u64 = 8 << 20;
@@ -18,6 +17,8 @@ const ERROR_ACCESS_DENIED: i32 = 5;
 const ERROR_PIPE_BUSY: i32 = 231;
 /// Busy tries, 50 ms apart, before the window is told.
 const BUSY_TRIES: u32 = 20;
+/// Wait before asking a core of another version again; it samples for as long as the pipe is open.
+const MISMATCH_WAIT: Duration = Duration::from_secs(4);
 
 #[derive(Debug)]
 pub enum Event {
@@ -52,19 +53,37 @@ pub fn parse(line: &[u8]) -> Event {
 
 /// Bounded queue from the reader to the window. An event replaces the one before it of the same
 /// kind, so a slow window gets the newest snapshot and never loses a change of state.
+#[derive(Default)]
+struct Queue {
+    state: Mutex<State>,
+    space: Condvar,
+}
+
+#[derive(Default)]
+struct State {
+    events: VecDeque<Event>,
+    closed: bool,
+}
+
+impl Queue {
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(|p| p.into_inner())
+    }
+}
+
 #[derive(Clone)]
 pub struct Sender {
-    queue: Arc<Mutex<VecDeque<Event>>>,
+    queue: Arc<Queue>,
     wake: async_channel::Sender<()>,
 }
 
 pub struct Receiver {
-    queue: Arc<Mutex<VecDeque<Event>>>,
+    queue: Arc<Queue>,
     wake: async_channel::Receiver<()>,
 }
 
 pub fn mailbox() -> (Sender, Receiver) {
-    let queue = Arc::new(Mutex::new(VecDeque::new()));
+    let queue = Arc::new(Queue::default());
     let (tx, rx) = async_channel::bounded(1);
     (
         Sender {
@@ -76,28 +95,29 @@ pub fn mailbox() -> (Sender, Receiver) {
 }
 
 impl Sender {
-    /// False when the window is gone.
+    /// False when the window is gone. Sleeps while the queue is full.
     pub fn send(&self, event: Event) -> bool {
-        let mut event = Some(event);
-        while let Some(e) = event.take() {
-            if self.wake.is_closed() {
-                return false;
-            }
-            let mut q = self.queue.lock().unwrap_or_else(|p| p.into_inner());
-            let same = q
+        let mut state = self.queue.lock();
+        let same = |s: &State| {
+            s.events
                 .back()
-                .is_some_and(|last| discriminant(last) == discriminant(&e));
-            if same {
-                q.pop_back();
-            }
-            if q.len() < BACKLOG {
-                q.push_back(e);
-            } else {
-                event = Some(e);
-                drop(q);
-                std::thread::sleep(Duration::from_millis(20));
-            }
+                .is_some_and(|last| discriminant(last) == discriminant(&event))
+        };
+        while !state.closed && state.events.len() >= BACKLOG && !same(&state) {
+            state = self
+                .queue
+                .space
+                .wait(state)
+                .unwrap_or_else(|p| p.into_inner());
         }
+        if state.closed {
+            return false;
+        }
+        if same(&state) {
+            state.events.pop_back();
+        }
+        state.events.push_back(event);
+        drop(state);
         // A full wake channel already means "look at the queue".
         let _ = self.wake.try_send(());
         true
@@ -106,10 +126,11 @@ impl Sender {
 
 impl Receiver {
     pub fn try_recv(&self) -> Option<Event> {
-        self.queue
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .pop_front()
+        let event = self.queue.lock().events.pop_front();
+        if event.is_some() {
+            self.queue.space.notify_all();
+        }
+        event
     }
 
     pub async fn recv(&self) -> Option<Event> {
@@ -122,25 +143,47 @@ impl Receiver {
     }
 }
 
-/// Reads until the pipe closes. False when the window is gone.
-fn read_lines(reader: &mut impl BufRead, tx: &Sender) -> bool {
+impl Drop for Receiver {
+    fn drop(&mut self) {
+        self.queue.lock().closed = true;
+        self.queue.space.notify_all();
+    }
+}
+
+#[derive(PartialEq, Debug)]
+enum End {
+    Closed,
+    /// Another protocol: nothing on this pipe is of any use.
+    Mismatch,
+    WindowGone,
+}
+
+/// Reads until the pipe closes or the core turns out to be of another version.
+fn read_lines(reader: &mut impl BufRead, tx: &Sender) -> End {
+    let sent = |ok: bool, end: End| if ok { end } else { End::WindowGone };
     let mut line = Vec::new();
     loop {
         line.clear();
         let limit = MAX_SNAPSHOT_BYTES + 1;
         let n = match reader.by_ref().take(limit).read_until(b'\n', &mut line) {
             Ok(n) => n,
-            Err(e) => return tx.send(Event::Bad(e.to_string())),
+            Err(e) => return sent(tx.send(Event::Bad(e.to_string())), End::Closed),
         };
         if n == 0 {
-            return true;
+            return End::Closed;
         }
         if line.last() != Some(&b'\n') {
             // Shorter than the limit: a closing core cut the line.
-            return n as u64 != limit || tx.send(Event::Bad("a line is over 8 MiB".into()));
+            let ok = n as u64 != limit || tx.send(Event::Bad("a line is over 8 MiB".into()));
+            return sent(ok, End::Closed);
         }
-        if !tx.send(parse(&line)) {
-            return false;
+        let event = parse(&line);
+        let mismatch = matches!(event, Event::Mismatch(_));
+        if !tx.send(event) {
+            return End::WindowGone;
+        }
+        if mismatch {
+            return End::Mismatch;
         }
     }
 }
@@ -151,11 +194,17 @@ fn read_lines(reader: &mut impl BufRead, tx: &Sender) -> bool {
 pub fn run(pipe: &str, tx: Sender) {
     let (mut absent, mut busy) = (0, 0);
     loop {
+        let mut wait = Duration::from_secs(1);
         let event = match File::open(pipe) {
             Ok(file) => {
                 (absent, busy) = (0, 0);
-                if !tx.send(Event::Up) || !read_lines(&mut BufReader::new(file), &tx) {
+                if !tx.send(Event::Up) {
                     return;
+                }
+                match read_lines(&mut BufReader::new(file), &tx) {
+                    End::WindowGone => return,
+                    End::Mismatch => wait = MISMATCH_WAIT,
+                    End::Closed => {}
                 }
                 Event::Down
             }
@@ -179,66 +228,14 @@ pub fn run(pipe: &str, tx: Sender) {
         if !tx.send(event) {
             return;
         }
-        std::thread::sleep(Duration::from_secs(1));
+        std::thread::sleep(wait);
     }
-}
-
-pub type Reply = async_channel::Receiver<Result<(), String>>;
-
-/// One thread writes the commands, so they reach the core in the order pages sent them.
-pub struct Commands(mpsc::SyncSender<(Command, async_channel::Sender<Result<(), String>>)>);
-
-impl Commands {
-    pub fn start(pipe: &'static str) -> Self {
-        let (tx, rx) = mpsc::sync_channel::<(Command, async_channel::Sender<_>)>(32);
-        std::thread::spawn(move || {
-            for (command, reply) in rx {
-                let _ = reply.try_send(write_command(pipe, &command));
-            }
-        });
-        Self(tx)
-    }
-
-    pub fn queue(&self, command: Command) -> Result<Reply, String> {
-        let (reply, result) = async_channel::bounded(1);
-        self.0
-            .try_send((command, reply))
-            .map_err(|_| "Too many commands are waiting.".to_string())?;
-        Ok(result)
-    }
-}
-
-/// Same wire behaviour as the Tauri app: connect, write one line, close. The core answers in its
-/// next snapshot.
-fn write_command(pipe: &str, command: &Command) -> Result<(), String> {
-    let mut line = serde_json::to_vec(command).map_err(|e| e.to_string())?;
-    if line.len() > MAX_COMMAND_BYTES {
-        return Err(format!("The command is over {MAX_COMMAND_BYTES} bytes."));
-    }
-    line.push(b'\n');
-    let mut tries = 0;
-    let mut file = loop {
-        match File::options().write(true).open(pipe) {
-            Ok(file) => break file,
-            Err(e) if e.raw_os_error() == Some(ERROR_PIPE_BUSY) && tries < BUSY_TRIES => {
-                tries += 1;
-                std::thread::sleep(Duration::from_millis(50));
-            }
-            Err(e) => return Err(describe(&e)),
-        }
-    };
-    file.write_all(&line).map_err(|e| describe(&e))
-}
-
-fn describe(e: &io::Error) -> String {
-    format!("The command did not reach the core: {e}")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::io::Cursor;
-    use sysvane_wire::{ControlId, ControlValue, DeviceId};
 
     fn good() -> Vec<u8> {
         serde_json::to_vec(&sysvane_wire::sample()).unwrap()
@@ -259,7 +256,7 @@ mod tests {
 
     fn events(input: Vec<u8>) -> Vec<Event> {
         let (tx, rx) = mailbox();
-        assert!(read_lines(&mut Cursor::new(input), &tx));
+        assert_eq!(read_lines(&mut Cursor::new(input), &tx), End::Closed);
         std::iter::from_fn(|| rx.try_recv()).collect()
     }
 
@@ -297,31 +294,27 @@ mod tests {
         assert!(!tx.send(Event::Up));
     }
 
-    fn command(text: &str) -> Command {
-        Command {
-            protocol: PROTOCOL,
-            device: DeviceId::Rgb,
-            control: ControlId::Enable,
-            value: ControlValue::Text(text.into()),
-        }
+    #[test]
+    fn a_mismatch_ends_the_connection() {
+        let (tx, rx) = mailbox();
+        let mut input = b"{\"protocol\":999}\n".to_vec();
+        input.extend(good());
+        input.push(b'\n');
+        assert_eq!(read_lines(&mut Cursor::new(input), &tx), End::Mismatch);
+        assert!(matches!(rx.try_recv(), Some(Event::Mismatch(999))));
+        assert!(rx.try_recv().is_none());
     }
 
     #[test]
-    fn a_command_is_one_limited_line() {
-        let path = std::env::temp_dir().join(format!("sysvane-gpui-cmd-{}", std::process::id()));
-        File::create(&path).unwrap();
-        let pipe = path.to_str().unwrap();
-        let long = "x".repeat(MAX_COMMAND_BYTES);
-        assert!(write_command(pipe, &command(&long)).is_err());
-        assert!(std::fs::read(&path).unwrap().is_empty());
-        write_command(pipe, &command("a")).unwrap();
-        let sent = std::fs::read_to_string(&path).unwrap();
-        assert!(sent.ends_with('\n'));
-        assert_eq!(
-            serde_json::from_str::<Command>(&sent).unwrap(),
-            command("a")
-        );
-        std::fs::remove_file(&path).unwrap();
-        assert!(write_command(pipe, &command("a")).is_err());
+    fn a_full_queue_waits_until_there_is_room() {
+        let (tx, rx) = mailbox();
+        for i in 0..BACKLOG {
+            tx.send(if i % 2 == 0 { Event::Up } else { Event::Down });
+        }
+        let blocked = std::thread::spawn(move || tx.send(Event::Busy));
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(!blocked.is_finished());
+        rx.try_recv();
+        assert!(blocked.join().unwrap());
     }
 }

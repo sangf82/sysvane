@@ -1,5 +1,8 @@
 //! One module per page. To build a page, edit only its module; this list already holds it.
-//! `build` gets the shared `Store`: observe it, read `snap`/`history`, call `send` to change things.
+//! `build` gets the shared `Store`: `follow` it (not `cx.observe`), read `snap`/`history`, call `send`
+//! or use `widgets::HeldSlider` to change things, and disable controls unless `store.online()`.
+//! The shell draws the waiting and version screens; a page is only built once there is a snapshot.
+//! Every visible string is `i18n::t("English")` with its translation in `locales/vi.json`.
 //! The page fills its area and scrolls itself: wrap a long page in `widgets::Scroll`; give a long
 //! list its own fixed-height `uniform_list` (see `bench.rs`), which draws visible rows only.
 
@@ -13,6 +16,7 @@ mod processes;
 mod rgb;
 mod settings;
 
+use crate::i18n::t;
 use crate::store::Store;
 use gpui_kit::component::{ActiveTheme, IconName};
 use gpui_kit::*;
@@ -86,15 +90,54 @@ impl PageId {
     }
 }
 
+/// Whether a page is the open one.
+struct Visibility {
+    page: PageId,
+    visible: bool,
+}
+
+impl Visibility {
+    /// `Some(visible)` when that changed.
+    fn update(&mut self, open: PageId) -> Option<bool> {
+        let visible = open == self.page;
+        (visible != std::mem::replace(&mut self.visible, visible)).then_some(visible)
+    }
+}
+
+/// Redraws the page's view on store changes only while the page is open. `changed` hears when it
+/// is left (`false`: stop timers, drop previews) and opened again (`true`); a page starts open.
+/// Compute in `render`, not here: a hidden page does not render.
+pub fn follow<V: 'static>(
+    store: &Entity<Store>,
+    page: PageId,
+    cx: &mut Context<V>,
+    mut changed: impl FnMut(&mut V, bool, &mut Context<V>) + 'static,
+) {
+    let mut seen = Visibility {
+        page,
+        visible: true,
+    };
+    cx.observe(store, move |view, store, cx| {
+        if let Some(visible) = seen.update(store.read(cx).page) {
+            changed(view, visible, cx);
+        }
+        if seen.visible {
+            cx.notify();
+        }
+    })
+    .detach();
+}
+
 struct Placeholder(&'static str);
 
 impl Render for Placeholder {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        const TEXT: &str = "Not built yet. Use the SysVane app for this page.";
+        let title = t(self.0);
+        let text = t("Not built yet. Use the SysVane app for this page.");
         div()
             .id("placeholder")
             .role(Role::Group)
-            .aria_label(format!("{}. {TEXT}", self.0))
+            .aria_label(format!("{title}. {text}"))
             .p_6()
             .flex()
             .flex_col()
@@ -103,9 +146,9 @@ impl Render for Placeholder {
                 div()
                     .text_2xl()
                     .font_weight(FontWeight::MEDIUM)
-                    .child(self.0),
+                    .child(title),
             )
-            .child(div().text_color(cx.theme().muted_foreground).child(TEXT))
+            .child(div().text_color(cx.theme().muted_foreground).child(text))
     }
 }
 
@@ -116,7 +159,7 @@ fn placeholder(title: &'static str, cx: &mut App) -> AnyView {
 #[cfg(test)]
 mod tests {
     // Not `super::*`: GPUI exports its own `test` macro.
-    use super::{PAGES, PageId};
+    use super::{PAGES, PageId, Visibility};
 
     #[test]
     fn every_page_is_listed_once() {
@@ -136,5 +179,17 @@ mod tests {
         for id in all {
             assert_eq!(id.page().id, id);
         }
+    }
+
+    #[test]
+    fn a_page_hears_only_changes_of_its_visibility() {
+        let mut v = Visibility {
+            page: PageId::Lcd,
+            visible: true,
+        };
+        assert_eq!(v.update(PageId::Lcd), None);
+        assert_eq!(v.update(PageId::Fan), Some(false));
+        assert_eq!(v.update(PageId::Rgb), None);
+        assert_eq!(v.update(PageId::Lcd), Some(true));
     }
 }

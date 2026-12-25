@@ -1,11 +1,15 @@
-//! What every page reads: the last snapshot, its history, the pipe state, the open page and the
-//! theme. One `Store` lives as long as the app. Commands to the core go through `Store::send`.
+//! What every page reads: the last snapshot, its history, the pipe state, the open page, the
+//! theme and the language. One `Store` lives as long as the app. Commands to the core go through `Store::send`.
 
-use crate::link::{self, Commands, Event};
+use crate::command::{Commands, Reply};
+use crate::i18n::{Lang, t, tf};
+use crate::link::{self, Event};
 use crate::pages::PageId;
+use crate::prefs::Prefs;
 use crate::theme::Scheme;
 use gpui_kit::*;
 use std::future::Future;
+use std::path::PathBuf;
 use std::rc::Rc;
 use sysvane_ui_logic::series::{self, History};
 use sysvane_wire::{
@@ -34,18 +38,19 @@ pub enum Link {
 impl Link {
     pub fn label(&self) -> String {
         match self {
-            Link::Connecting => "Connecting to the core".into(),
-            Link::Missing => "The core is not running. Retrying.".into(),
-            Link::Busy => "The core is busy. Retrying.".into(),
+            Link::Connecting => t("Connecting to the core").into(),
+            Link::Missing => t("The core is not running. Retrying.").into(),
+            Link::Busy => t("The core is busy. Retrying.").into(),
             Link::Denied => {
-                "Access to the core was denied. It may be running as another user.".into()
+                t("Access to the core was denied. It may be running as another user.").into()
             }
-            Link::Connected => "Core connected".into(),
-            Link::Lost => "Core disconnected. Reconnecting.".into(),
-            Link::Mismatch(v) => format!(
-                "Version mismatch: the core speaks protocol {v}, this window {PROTOCOL}. Update SysVane."
+            Link::Connected => t("Core connected").into(),
+            Link::Lost => t("Core disconnected. Reconnecting.").into(),
+            Link::Mismatch(v) => tf(
+                "Version mismatch: the core speaks protocol {v}, this window {ui}. Update SysVane.",
+                &[("v", &v.to_string()), ("ui", &PROTOCOL.to_string())],
             ),
-            Link::Bad(e) => format!("Unreadable data from the core: {e}"),
+            Link::Bad(e) => tf("Unreadable data from the core: {why}", &[("why", e)]),
         }
     }
 }
@@ -60,11 +65,31 @@ pub struct Store {
     pub resource: String,
     /// Change it with `set_scheme`; the window follows.
     pub scheme: Scheme,
+    /// Change it with `set_lang`.
+    pub lang: Lang,
+    /// Where the theme and language are kept; `None` keeps nothing.
+    prefs: Option<PathBuf>,
     commands: Option<Commands>,
 }
 
 impl Store {
+    /// The core is there and speaks this protocol: controls work only then.
+    pub fn online(&self) -> bool {
+        self.link == Link::Connected
+    }
+
     pub fn apply(&mut self, event: Event) {
+        let was_online = self.online();
+        self.follow(event);
+        if was_online
+            && !self.online()
+            && let Some(commands) = &self.commands
+        {
+            commands.end_session();
+        }
+    }
+
+    fn follow(&mut self, event: Event) {
         let gone = match self.snap {
             Some(_) => Link::Lost,
             None => Link::Missing,
@@ -87,6 +112,7 @@ impl Store {
             Event::Denied => self.link = Link::Denied,
             Event::Snapshot(s) => {
                 series::record_in_place(&mut self.history, &s);
+                series::prune(&mut self.history, &s);
                 self.snap = Some(Rc::new(*s));
                 self.link = Link::Connected;
             }
@@ -112,13 +138,32 @@ impl Store {
 
     pub fn set_scheme(&mut self, scheme: Scheme, cx: &mut Context<Self>) {
         self.scheme = scheme;
+        self.save();
         cx.notify();
+    }
+
+    pub fn set_lang(&mut self, lang: Lang, cx: &mut Context<Self>) {
+        self.lang = lang;
+        lang.apply();
+        self.save();
+        cx.notify();
+    }
+
+    fn save(&self) {
+        if let Some(path) = &self.prefs {
+            let prefs = Prefs {
+                theme: self.scheme.name().into(),
+                lang: self.lang.name().into(),
+            };
+            // Losing a preference is not worth a message.
+            let _ = prefs.save(path);
+        }
     }
 
     /// The only way a page changes anything: one command to the core, off the UI thread.
     /// Refused unless the core is connected and speaks this protocol. `Ok` means the line was
     /// written; the outcome shows in a later snapshot (`Device.error`).
-    #[allow(dead_code)] // The control pages are placeholders.
+    #[allow(dead_code)] // Used by `widgets::HeldSlider`; no page has a control yet.
     pub fn send(
         &self,
         device: DeviceId,
@@ -139,12 +184,12 @@ impl Store {
         device: DeviceId,
         control: ControlId,
         value: ControlValue,
-    ) -> Result<link::Reply, String> {
-        if self.link != Link::Connected {
+    ) -> Result<Reply, String> {
+        if !self.online() {
             return Err(self.link.label());
         }
         let commands = self.commands.as_ref().ok_or("No command pipe.")?;
-        commands.queue(Command {
+        commands.queue(&Command {
             protocol: PROTOCOL,
             device,
             control,
@@ -157,9 +202,12 @@ struct AppStore(#[allow(dead_code)] Entity<Store>);
 
 impl Global for AppStore {}
 
-pub fn start(scheme: Scheme, cx: &mut App) -> Entity<Store> {
+pub fn start(scheme: Scheme, lang: Lang, prefs: Option<PathBuf>, cx: &mut App) -> Entity<Store> {
+    lang.apply();
     let store = cx.new(|_| Store {
         scheme,
+        lang,
+        prefs,
         commands: Some(Commands::start(COMMAND_PIPE_NAME)),
         ..Store::default()
     });

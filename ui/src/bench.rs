@@ -24,8 +24,12 @@ impl Render for List {
                 uniform_list("rows", ROWS, move |range, _, _| {
                     range
                         .map(|i| {
+                            // The id is the row's own key, never its position: a context menu
+                            // is bound to the id, and a re-sorted list would move it to
+                            // another process. Take the menu's target (PID) when it opens.
+                            let key = SharedString::from(format!("process-{i}.exe"));
                             div()
-                                .id(i)
+                                .id(key.clone())
                                 .flex()
                                 .gap_2()
                                 .px_4()
@@ -33,7 +37,7 @@ impl Render for List {
                                 .items_center()
                                 .border_b_1()
                                 .border_color(line)
-                                .child(div().flex_1().child(format!("process-{i}.exe")))
+                                .child(div().flex_1().child(key))
                                 .child(div().w(px(96.)).child(format!("{}.{}%", i % 37, i % 10)))
                                 .child(div().w(px(96.)).child(format!("{} MiB", 900 - i)))
                         })

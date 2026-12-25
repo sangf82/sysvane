@@ -4,7 +4,9 @@
 #![forbid(unsafe_code)]
 
 pub mod format;
+pub mod held;
 pub mod metrics;
+pub mod notice;
 pub mod series;
 pub mod table;
 pub use sysvane_wire as wire;

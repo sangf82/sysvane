@@ -14,15 +14,21 @@ pub enum Scheme {
 }
 
 impl Scheme {
-    pub fn from_args(args: &[String]) -> Self {
-        match args
-            .iter()
-            .position(|a| a == "--theme")
-            .and_then(|i| args.get(i + 1))
-        {
-            Some(v) if v == "light" => Self::Light,
-            Some(v) if v == "dark" => Self::Dark,
+    /// Anything unknown is `System`.
+    pub fn parse(name: &str) -> Self {
+        match name {
+            "light" => Self::Light,
+            "dark" => Self::Dark,
             _ => Self::System,
+        }
+    }
+
+    /// How it is written in the preferences and on the command line.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::System => "system",
+            Self::Light => "light",
+            Self::Dark => "dark",
         }
     }
 
@@ -34,11 +40,12 @@ impl Scheme {
         }
     }
 
+    /// The i18n key of its name.
     pub fn label(self) -> &'static str {
         match self {
-            Self::System => "Theme: system",
-            Self::Light => "Theme: light",
-            Self::Dark => "Theme: dark",
+            Self::System => "System",
+            Self::Light => "Light",
+            Self::Dark => "Dark",
         }
     }
 }

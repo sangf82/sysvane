@@ -1,6 +1,7 @@
 //! The window: navigation on the left, the open page on the right. The navigation is its own
 //! cached view, so a new snapshot redraws the page only.
 
+use crate::i18n::{t, tf};
 use crate::pages::{PAGES, PageId};
 use crate::store::{Link, Store};
 use crate::theme::{self, PRIMARY_DEEP, Scheme};
@@ -8,17 +9,18 @@ use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::{ActiveTheme, Icon, IconName, Selectable};
 use gpui_kit::*;
 use std::collections::HashMap;
+use sysvane_ui_logic::notice;
 
 const SIDEBAR: f32 = 188.;
 
-fn left(icon: Option<(IconName, Hsla)>, label: &'static str) -> Div {
+fn left(icon: Option<(IconName, Hsla)>, label: impl Into<SharedString>) -> Div {
     div()
         .flex()
         .flex_1()
         .items_center()
         .gap_2()
         .children(icon.map(|(i, color)| Icon::new(i).text_color(color)))
-        .child(label)
+        .child(label.into())
 }
 
 struct Sidebar {
@@ -35,19 +37,19 @@ impl Sidebar {
         } else {
             (cx.theme().muted_foreground, cx.theme().muted_foreground)
         };
+        let label = t(page.label);
         Button::new(page.label)
             .ghost()
             .w_full()
             .selected(active)
-            .aria_selected(active)
-            // UIA gives a button no selected state, so the name says which page is open.
+            // Not `aria_selected`: on a button it takes UIA's Invoke away. The name says it instead.
             .accessibility_label(if active {
-                format!("{}, current page", page.label)
+                tf("{page}, current page", &[("page", label)])
             } else {
-                page.label.to_string()
+                label.to_string()
             })
             // A Button centres its content; one full-width child keeps it left.
-            .child(left(Some((page.icon.clone(), icon)), page.label).text_color(text))
+            .child(left(Some((page.icon.clone(), icon)), label).text_color(text))
             .on_click(move |_, _, cx| store.update(cx, |s, cx| s.open(id, "", cx)))
             .into_any_element()
     }
@@ -67,21 +69,32 @@ impl Render for Sidebar {
         for page in PAGES {
             if page.group != group {
                 group = page.group;
-                nav.push(
+                nav.push(if group.is_empty() {
                     div()
-                        .id(SharedString::from(format!("group-{}", page.label)))
+                        .my_2()
+                        .mx_3()
+                        .border_t_1()
+                        .border_color(cx.theme().border)
+                        .into_any_element()
+                } else {
+                    div()
+                        .id(SharedString::from(format!("group-{group}")))
                         .role(Role::Label)
-                        .aria_value(group)
-                        .px_2()
+                        .aria_value(t(group))
+                        .px_3()
                         .pt_2()
                         .text_xs()
                         .text_color(cx.theme().muted_foreground)
-                        .child(group.to_uppercase())
-                        .into_any_element(),
-                );
+                        .child(t(group).to_uppercase())
+                        .into_any_element()
+                });
             }
             nav.push(self.nav(page.id, cx));
         }
+        let lang = self.store.read(cx).lang;
+        let theme_text = tf("Theme: {mode}", &[("mode", t(scheme.label()))]);
+        let lang_text = tf("Language: {mode}", &[("mode", lang.label())]);
+        let languages = self.store.clone();
         let store = self.store.clone();
         div()
             .flex()
@@ -98,10 +111,20 @@ impl Render for Sidebar {
                 Button::new("theme")
                     .ghost()
                     .w_full()
-                    .accessibility_label(scheme.label())
-                    .child(left(None, scheme.label()))
+                    .accessibility_label(theme_text.clone())
+                    .child(left(None, theme_text))
                     .on_click(move |_, _, cx| {
                         store.update(cx, |s, cx| s.set_scheme(s.scheme.next(), cx))
+                    }),
+            )
+            .child(
+                Button::new("language")
+                    .ghost()
+                    .w_full()
+                    .accessibility_label(lang_text.clone())
+                    .child(left(None, lang_text))
+                    .on_click(move |_, _, cx| {
+                        languages.update(cx, |s, cx| s.set_lang(s.lang.next(), cx))
                     }),
             )
             .child(
@@ -112,7 +135,7 @@ impl Render for Sidebar {
                     .flex()
                     .items_start()
                     .gap_2()
-                    .px_2()
+                    .px_3()
                     .text_xs()
                     .text_color(cx.theme().muted_foreground)
                     .child(div().flex_none().mt_1().size_2().rounded_full().bg(dot))
@@ -124,15 +147,26 @@ impl Render for Sidebar {
 /// The line above the page: what is old or missing. It takes its own row and covers nothing.
 fn notice(store: &Store) -> Option<String> {
     let snap = store.snap.as_ref()?;
-    if store.link != Link::Connected {
-        return Some(format!(
-            "These are the last values received. {}",
-            store.link.label()
+    if !store.online() {
+        return Some(tf(
+            "These are the last values received. {state}",
+            &[("state", &store.link.label())],
         ));
     }
-    (!snap.host.admin).then(|| {
-        "The core has no administrator rights: CPU temperature is unavailable.".to_string()
-    })
+    notice::select(&snap.host).map(|n| t(n.text()).to_string())
+}
+
+/// Shown instead of every page while there is nothing to show: no data yet, or a core of another
+/// version. Pages are never built or drawn without a snapshot.
+fn blocked(store: &Store) -> Option<(&'static str, String)> {
+    if store.snap.is_some() {
+        return None;
+    }
+    let title = match store.link {
+        Link::Mismatch(_) => t("Update SysVane"),
+        _ => t("Waiting for the core"),
+    };
+    Some((title, store.link.label()))
 }
 
 pub struct Shell {
@@ -153,7 +187,7 @@ impl Shell {
         .detach();
 
         let sidebar = cx.new(|cx| {
-            let key = |s: &Store| (s.page, s.link.clone(), s.scheme);
+            let key = |s: &Store| (s.page, s.link.clone(), s.scheme, s.lang);
             let mut last = key(store.read(cx));
             cx.observe(&store, move |_, store, cx| {
                 let now = key(store.read(cx));
@@ -168,7 +202,7 @@ impl Shell {
             }
         });
 
-        let key = |s: &Store| (s.page, s.scheme, s.snap.is_some(), notice(s));
+        let key = |s: &Store| (s.page, s.scheme, s.lang, notice(s), blocked(s));
         let mut last = key(store.read(cx));
         cx.observe_in(&store, window, move |this, store, window, cx| {
             let now = key(store.read(cx));
@@ -179,6 +213,8 @@ impl Shell {
                     this.scheme = scheme;
                     theme::apply(scheme, window, cx);
                 }
+                // A new language changes text in views that did not otherwise change.
+                window.refresh();
                 cx.notify();
             }
         })
@@ -198,13 +234,33 @@ impl Render for Shell {
         let store = self.store.read(cx);
         let page = store.page;
         let notice = notice(store);
-        let stale = store.snap.is_some() && store.link != Link::Connected;
-        let handle = self.store.clone();
-        let view = self
-            .views
-            .entry(page)
-            .or_insert_with(|| (page.page().build)(handle, window, cx))
-            .clone();
+        let stale = store.snap.is_some() && !store.online();
+        let content = match blocked(store) {
+            Some((title, text)) => div()
+                .id("blocked")
+                .role(Role::Status)
+                .aria_label(format!("{title}. {text}"))
+                .flex()
+                .flex_col()
+                .gap_2()
+                .p_6()
+                .child(
+                    div()
+                        .text_2xl()
+                        .font_weight(FontWeight::MEDIUM)
+                        .child(title),
+                )
+                .child(div().text_color(cx.theme().muted_foreground).child(text))
+                .into_any_element(),
+            None => {
+                let handle = self.store.clone();
+                self.views
+                    .entry(page)
+                    .or_insert_with(|| (page.page().build)(handle, window, cx))
+                    .clone()
+                    .into_any_element()
+            }
+        };
         div()
             .flex()
             .size_full()
@@ -245,7 +301,7 @@ impl Render for Shell {
                             .flex_1()
                             .min_h_0()
                             .opacity(if stale { 0.6 } else { 1. })
-                            .child(view),
+                            .child(content),
                     ),
             )
     }
