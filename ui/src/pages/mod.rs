@@ -1,6 +1,7 @@
 //! One module per page. To build a page, edit only its module; this list already holds it.
 //! `build` gets the shared `Store`: `follow` it (not `cx.observe`), read `snap`/`history`, call `send`
-//! or use `widgets::HeldSlider` to change things, and disable controls unless `store.online()`.
+//! or use `widgets::HeldSlider` / `HeldToggle` to change things (`widgets::control` reads a value),
+//! and disable controls unless `store.online()`. Show a file with `cx.reveal_path`; see `host.rs`.
 //! The shell draws the waiting and version screens; a page is only built once there is a snapshot.
 //! Every visible string is `i18n::t("English")` with its translation in `locales/vi.json`.
 //! The page fills its area and scrolls itself: wrap a long page in `widgets::Scroll`; give a long

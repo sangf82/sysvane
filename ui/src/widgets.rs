@@ -5,8 +5,10 @@ use crate::pages::{self, PageId};
 use crate::store::Store;
 use crate::theme::{heat, strong_border};
 use gpui_kit::component::ActiveTheme;
+use gpui_kit::component::Disableable;
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
+use gpui_kit::component::switch::Switch;
 use gpui_kit::*;
 use std::time::Instant;
 use sysvane_ui_logic::held::Held;
@@ -431,6 +433,131 @@ impl Render for HeldSlider {
                 self.error
                     .clone()
                     .map(|e| error_line(SharedString::from(format!("{}-error", self.id)), e, cx)),
+            )
+    }
+}
+
+/// A device's value for one control in the snapshot.
+#[allow(dead_code)] // For the control pages.
+pub fn control<'a>(
+    snap: &'a Snapshot,
+    device: &DeviceId,
+    control: &ControlId,
+) -> Option<&'a ControlValue> {
+    snap.devices
+        .iter()
+        .find(|d| d.id == *device)?
+        .controls
+        .iter()
+        .find(|c| c.id == *control)
+        .map(|c| &c.value)
+}
+
+/// An on/off switch for a boolean control, with `HeldSlider`'s rules: it keeps the chosen side
+/// while older snapshots arrive, goes back when the command fails, is disabled while the core is
+/// away, and does nothing while its page is hidden.
+#[allow(dead_code)] // For the control pages.
+pub struct HeldToggle {
+    store: Entity<Store>,
+    device: DeviceId,
+    control: ControlId,
+    /// An i18n key.
+    label: &'static str,
+    /// 0 is off, 1 is on.
+    held: Held,
+    epoch: Instant,
+    device_on: bool,
+    error: Option<String>,
+}
+
+#[allow(dead_code)]
+impl HeldToggle {
+    pub fn new(
+        store: Entity<Store>,
+        page: PageId,
+        (device, id): (DeviceId, ControlId),
+        label: &'static str,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        cx.observe(&store, move |this, store, cx| {
+            let store = store.read(cx);
+            if pages::shown(store, page) {
+                this.read(store);
+                cx.notify();
+            }
+        })
+        .detach();
+        let mut this = Self {
+            store: store.clone(),
+            device,
+            control: id,
+            label,
+            held: Held::default(),
+            epoch: Instant::now(),
+            device_on: false,
+            error: None,
+        };
+        this.read(store.read(cx));
+        this
+    }
+
+    fn read(&mut self, store: &Store) {
+        let value = store
+            .snap
+            .as_deref()
+            .and_then(|s| control(s, &self.device, &self.control));
+        if let Some(ControlValue::Bool(on)) = value {
+            self.device_on = *on;
+        }
+    }
+
+    fn set(&mut self, on: bool, cx: &mut Context<Self>) {
+        let ticket = self.held.release(on.into(), self.epoch.elapsed());
+        self.error = None;
+        let reply = self.store.read(cx).send(
+            self.device.clone(),
+            self.control.clone(),
+            ControlValue::Bool(on),
+        );
+        cx.spawn(async move |this, cx| {
+            let result = reply.await;
+            let _ = this.update(cx, |this, cx| {
+                if this.held.answered(ticket, result.is_ok()) {
+                    this.error = result.err();
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+}
+
+impl Render for HeldToggle {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let online = self.store.read(cx).online();
+        let on = self.held.shown(self.device_on.into(), self.epoch.elapsed()) != 0;
+        let id = SharedString::from(format!("toggle-{:?}-{:?}", self.device, self.control));
+        let label = t(self.label);
+        div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(
+                row(
+                    label,
+                    Switch::new(id.clone())
+                        .checked(on)
+                        .disabled(!online)
+                        .accessibility_label(label)
+                        .on_click(cx.listener(|this, on: &bool, _, cx| this.set(*on, cx))),
+                )
+                .text_xs(),
+            )
+            .children(
+                self.error
+                    .clone()
+                    .map(|e| error_line(SharedString::from(format!("{id}-error")), e, cx)),
             )
     }
 }
