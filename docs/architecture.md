@@ -20,20 +20,20 @@ sysvane/
 │  └─ src/
 │     ├─ ipc/                    access, commands, hub, pipe
 │     ├─ sensors/                collector, cputemp, gpu, latest, perf
-│     ├─ system/                 install, log, mode, power, tray, trust, win, worker
+│     ├─ system/                 install, log, mode, power, hotplug (debounced HID), tray, trust, win, worker
 │     └─ modules/
 │        ├─ mod.rs               DeviceDriver trait, Host thread & watchdog
-│        ├─ device.rs            StableId, CapabilityKind, ConnectionState, LogicalDevice, CapabilitySnapshot
-│        ├─ safety.rs            Capability-layer safety gates (D-8 read-only fans, battery/RGB invariants)
-│        ├─ registry.rs          MatchRule, DeviceSpec, Probe, compiled-in Registry
-│        ├─ hid.rs               Shared Win32 HID transport (overlapped I/O + timeout) & FakeHid
+│        ├─ device.rs            CapabilityKind, ConnectionState, LogicalDevice, flat CapabilitySnapshot
+│        ├─ safety.rs            Command validation, D-8 read-only fans, battery/RGB sanitization
+│        ├─ registry.rs          Dynamic HID-only Registry (MatchRule::Hid, DeviceSpec, DriverEntry)
+│        ├─ hid.rs               GuardedHid + HidAllowlist, overlapped Win32 HID & FakeHid
 │        ├─ config.rs  devices.rs  battery.rs  fake.rs  fake_receiver.rs (test)
 │        ├─ monitor/             M4 live: DDC/CI, EDID, modes, gamma, scaling, profiles/*.json
-│        ├─ lcd/                 M5 live: frame, usb (WinUSB), display, render, theme, jpegcheck
-│        ├─ rgb/                 M6 live: backend (OpenRGB CLI), config, conflicts (TakeControl/Restore)
-│        └─ fan/                 M7 Phase 2A (read-only): backend, config, curve, safety
+│        ├─ lcd/                 M5 live: frame (SendToken), usb (WinUSB), display, render, theme, jpegcheck
+│        ├─ rgb/                 M6 live: backend (OpenRGB CLI), config, conflicts (StopError, persist-before-stop)
+│        └─ fan/                 M7 Phase 2A (read-only): backend (FanWriteToken), config, curve, safety
 │
-├─ wire/src/                     consts, command, snapshot, lib (mirror test)
+├─ wire/src/                     consts, id (StableId, SettingKey), command, snapshot, lib (mirror test)
 │
 ├─ desktop/                      sysvane-ui
 │  ├─ src-tauri/                 Tauri shell, core_proc, relay, lcd, window, installer-hooks.nsh
@@ -71,5 +71,14 @@ sysvane/
 
 ## Adding a device
 
-- **New model sharing an existing protocol:** add a `DeviceSpec` (`id`, `vendor`, `model`, `match_rule`, `capabilities`) to the driver's spec table and keep model limits as data inside that driver. Do not branch on model names in `Host`, `Devices`, or `safety.rs`. Add a fake-transport unit test verifying `Registry::match_probe` and the model's limits.
-- **New vendor / protocol family:** create `core/src/modules/<vendor>/` using shared transports (`hid.rs`, WinUSB, DDC/CI, OpenRGB), implement `DeviceDriver` (declaring `stable_id()`, `declared_capabilities()`, `snapshot_caps()`, and `children()` if one receiver hosts multiple paired peripherals), expose `SPECS` + a `DriverEntry`, and register it in `builtin_registry()` in `core/src/main.rs`. Keep all safety rules in `safety.rs` and the driver's single guarded write path; test with fakes only.
+- **New model sharing an existing protocol:** edit only the driver's folder (`core/src/modules/<vendor>/specs.rs`): add a `DeviceSpec` (`id`, `vendor`, `model`, `MatchRule::Hid`, `capabilities`) and its `HidAllowlist` / model limits as data. When the model uses declared `Extra` settings (`ControlId::Setting(SettingKey)`), no file in `wire/`, `Host`, `Devices`, or `desktop/` needs to change.
+- **New vendor / protocol family (dynamic HID):**
+  1. Create `core/src/modules/<vendor>/` implementing `DeviceDriver` using `hid::GuardedHid` + `HidAllowlist` (empty `HidAllowlist::READ_ONLY` for read-only bring-up). Return paired peripherals via `children()` (`LogicalDevice` with device UID/PID rather than slot index) and handle `set_target(&DeviceId, ...)` for child commands.
+  2. Edit `core/src/modules/mod.rs` to add `pub mod <vendor>;`.
+  3. Edit `core/src/main.rs` (`builtin_registry()`) to register the driver's `DriverEntry`.
+  - Fixed/singleton backends (OpenRGB, DDC/CI monitors, Levita WinUSB LCD) are spawned directly in `main.rs`, never registered in the dynamic HID `Registry`.
+- **Generic peripheral settings (`Extra` / `ExtraKind`):** `sidetone`, `mic_volume`, `auto_off`, `eq_preset`, `dpi`, `polling_rate`, `sleep_timeout` are declared as `Extra::{toggle, range, list}` with a validated `SettingKey` (`ControlId::Setting(key)`). Multi-band EQ arrays and key-remap tables are deferred; when needed, add typed fields to `CapabilitySnapshot` / `wire::Device` rather than overloading `Extra`.
+- **Safety boundaries (honest split):**
+  - *Type-enforced:* fan writes require `FanWriteToken` (no production constructor under D-8); HID outbound writes require `GuardedHid` + `HidAllowlist`; DDC writes require `vcp::WriteToken`; LCD sends require `frame::SendToken`.
+  - *Runtime-enforced:* `safety::guard_command` blocks fan writes and invalid/read-only/undeclared `ControlId::Setting` commands; `safety::sanitize_*` enforces fan read-only/floors, battery invariants, and RGB brightness clamping.
+  - *Convention / code review only:* direct `windows-sys` calls bypassing the shared transports.

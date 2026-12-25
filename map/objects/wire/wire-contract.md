@@ -18,9 +18,9 @@ Single shared IPC schema between `sysvane-core` (`wire/`) and `sysvane-ui` (`des
 ## Shape
 
 - `wire/src/consts.rs:17` — `PROTOCOL: u32 = 10` (mirrored at `desktop/src/wire.ts`).
-- `wire/src/command.rs:6` — `DeviceId` (`Core`, `Fake`, `Monitor(u8)`, `Lcd`, `Rgb`, `Fan(u8)`).
-- `wire/src/command.rs:21` — `ControlId` (`Enable`, `Profile`, `TakeControl`, `RgbScope`, `RgbAll`, `RgbDevice`, `RgbZone`, `BatteryLowThreshold`, `FanMode`, `FanCurve`, `FanSpeed(u8)`, `Vcp(u8)`, etc.).
-- `wire/src/snapshot.rs` — `Snapshot` (includes `batteries: Vec<BatteryDevice>`), `Device` (includes `model`, `cards`, `busy`, `rgb_devices`, `fans: Vec<FanHeader>`), extended `RgbDevice` (`speed`, `direction`, `mode_caps`, `zones`).
+- `wire/src/id.rs` — validated `StableId` (never panics on truncation, preserves `#child` suffix) and `SettingKey` (`[a-z0-9_.-]`, 1..=64 bytes).
+- `wire/src/command.rs` — `DeviceId` (`Core`, `Fake`, `Monitor(u8)`, `Lcd`, `Rgb`, `Fan(u8)`, `Id(StableId)`), `ControlId` (adds `Setting(SettingKey)`).
+- `wire/src/snapshot.rs` — `Snapshot` (includes `batteries: Vec<BatteryDevice>`), `Device` (includes `stable`, `parent`, `model`, `cards`, `busy`, `rgb_devices`, `fans`), extended `Extra`/`ExtraKind` (`Range | List | Toggle`, `key`, `choices`, `min`, `max`, `step`, `unit`, `read_only`).
 - `wire/src/lib.rs` — sample snapshot and mirror test comparing Rust JSON output with `desktop/src/wire.ts`.
 
 ## Connected to
