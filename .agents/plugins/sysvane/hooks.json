@@ -2,11 +2,11 @@
   "sysvane-safety": {
     "PreToolUse": [
       {
-        "matcher": "run_command",
+        "matcher": "^(run_command|call_mcp_tool|mcp__fastsh__.*)$",
         "hooks": [
           {
             "type": "command",
-            "command": "powershell -NoProfile -ExecutionPolicy Bypass -File hooks\\guard-monitor.ps1",
+            "command": "powershell -NoProfile -ExecutionPolicy Bypass -File ..\\..\\..\\.claude\\hooks\\guard-monitor.ps1 -Format agy",
             "timeout": 10
           }
         ]
@@ -18,7 +18,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "powershell -NoProfile -ExecutionPolicy Bypass -File hooks\\format-rust.ps1",
+            "command": "powershell -NoProfile -ExecutionPolicy Bypass -File ..\\..\\..\\.claude\\hooks\\format-rust.ps1 -Format agy",
             "timeout": 10
           }
         ]
@@ -27,7 +27,7 @@
     "Stop": [
       {
         "type": "command",
-        "command": "powershell -NoProfile -ExecutionPolicy Bypass -File hooks\\lint-on-stop.ps1",
+        "command": "powershell -NoProfile -ExecutionPolicy Bypass -File ..\\..\\..\\.claude\\hooks\\lint-on-stop.ps1 -Format agy",
         "timeout": 180
       }
     ]

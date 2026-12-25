@@ -1,0 +1,13 @@
+[package]
+name = "sysvane-ui-logic"
+version.workspace = true
+description = "The UI's plain logic: the process table, formatting, derived numbers and graph history"
+edition.workspace = true
+
+[dependencies]
+icu_collator = "2"
+indexmap = "2"
+sysvane-wire = { path = "../../wire" }
+
+[dev-dependencies]
+sysvane-wire = { path = "../../wire", features = ["sample"] }
