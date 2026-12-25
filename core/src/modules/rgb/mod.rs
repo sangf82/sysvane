@@ -590,6 +590,8 @@ impl<B: Backend, C: Conflicts> Module for Rgb<B, C> {
                 dev.mode = update.mode;
                 dev.color = update.color;
                 dev.brightness = update.brightness;
+                dev.speed = update.speed;
+                dev.direction = update.direction;
                 self.cfg.scope = Scope::PerDevice;
                 self.save()?;
                 self.resume()
@@ -1342,6 +1344,30 @@ mod tests {
             .unwrap_err()
             .contains("not supported")
         );
+        // Clearing stale speed/direction on both 6-part empty and 4-part forms.
+        set_end(&b, Ok(()));
+        m.tick().unwrap();
+        m.cfg.devices[1].speed = Some(50);
+        m.cfg.devices[1].direction = Some(sysvane_wire::RgbDirection::Clockwise);
+        m.set(
+            ControlId::RgbDevice,
+            ControlValue::Text("1,static,00FF00,40,,".into()),
+        )
+        .unwrap();
+        assert_eq!(m.rgb_devices()[1].speed, None);
+        assert_eq!(m.rgb_devices()[1].direction, None);
+
+        set_end(&b, Ok(()));
+        m.tick().unwrap();
+        m.cfg.devices[1].speed = Some(75);
+        m.cfg.devices[1].direction = Some(sysvane_wire::RgbDirection::Left);
+        m.set(
+            ControlId::RgbDevice,
+            ControlValue::Text("1,static,00FF00,40".into()),
+        )
+        .unwrap();
+        assert_eq!(m.rgb_devices()[1].speed, None);
+        assert_eq!(m.rgb_devices()[1].direction, None);
         assert_eq!(
             b.starts.lock().unwrap().last().cloned(),
             Some(RgbAction::PerDevice(vec![

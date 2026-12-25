@@ -63,8 +63,10 @@ pub fn valid_low_threshold(v: i64) -> Result<u8, String> {
     }
 }
 
-/// Checks invariants for one battery entry: `percent` is in `0..=100`, `Ok` always carries a reading
-/// (including genuine `Some(0)`), and `Unreadable` carries `None` so it can never masquerade as `0%`.
+/// Checks invariants for one battery entry from a module: `percent` is in `0..=100`, `percent` carries
+/// `read_at_s`, `Ok` always carries a reading (including genuine `Some(0)`), and `Unreadable` carries `None`
+/// so it can never masquerade as `0%`. `low_threshold_pct` is not checked here because `Devices::batteries()`
+/// always overrides it with the core's validated threshold.
 pub fn valid_reading(d: &BatteryDevice) -> Result<(), String> {
     if d.id.trim().is_empty() {
         return Err("battery device id must not be empty".to_owned());
@@ -78,7 +80,6 @@ pub fn valid_reading(d: &BatteryDevice) -> Result<(), String> {
     if d.percent.is_some() && d.read_at_s.is_none() {
         return Err("battery percent requires read_at_s".to_owned());
     }
-    valid_low_threshold(i64::from(d.low_threshold_pct))?;
     match (d.status, d.percent) {
         (BatteryStatus::Ok, None) => Err("battery status ok requires a percent reading".to_owned()),
         (BatteryStatus::Unreadable, Some(_)) => {
@@ -210,10 +211,6 @@ mod tests {
         unread_some.status = BatteryStatus::Unreadable;
         unread_some.percent = Some(0);
         assert!(valid_reading(&unread_some).is_err());
-
-        let mut bad_threshold = base();
-        bad_threshold.low_threshold_pct = 0;
-        assert!(valid_reading(&bad_threshold).is_err());
 
         let mut ok_no_ts = base();
         ok_no_ts.read_at_s = None;

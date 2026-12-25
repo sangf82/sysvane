@@ -621,4 +621,15 @@ mod tests {
             unknown_fan
         );
     }
+
+    #[test]
+    fn snapshot_round_trips_serde() {
+        let s = sample();
+        let json = serde_json::to_string(&s).unwrap();
+        let back: Snapshot = serde_json::from_str(&json).unwrap();
+        assert_eq!(
+            serde_json::to_value(back).unwrap(),
+            serde_json::to_value(s).unwrap()
+        );
+    }
 }

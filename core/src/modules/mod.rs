@@ -418,4 +418,57 @@ pub mod tests {
         assert!(h.reapply());
         wait("reapplied", || count.load(Ordering::SeqCst) == 1);
     }
+
+    #[test]
+    fn host_keeps_battery_with_zero_threshold_and_drops_invalid_percent() {
+        use sysvane_wire::{BatteryDevice, BatteryKind, BatteryStatus, ConnectionKind};
+        struct BatteryProbe;
+        impl Module for BatteryProbe {
+            fn id(&self) -> DeviceId {
+                DeviceId::Fake
+            }
+            fn controls(&self) -> Vec<Control> {
+                Vec::new()
+            }
+            fn batteries(&self) -> Vec<BatteryDevice> {
+                vec![
+                    BatteryDevice {
+                        id: "ok".into(),
+                        name: "Mouse".into(),
+                        kind: BatteryKind::Mouse,
+                        connection: ConnectionKind::Wireless24,
+                        status: BatteryStatus::Ok,
+                        percent: Some(80),
+                        charging: Some(false),
+                        read_at_s: Some(1_766_660_000),
+                        low_threshold_pct: 0,
+                    },
+                    BatteryDevice {
+                        id: "bad".into(),
+                        name: "Bad".into(),
+                        kind: BatteryKind::Keyboard,
+                        connection: ConnectionKind::Wireless24,
+                        status: BatteryStatus::Ok,
+                        percent: Some(101),
+                        charging: Some(false),
+                        read_at_s: Some(1_766_660_000),
+                        low_threshold_pct: 20,
+                    },
+                ]
+            }
+            fn set(&mut self, _: ControlId, _: ControlValue) -> Result<(), String> {
+                Ok(())
+            }
+            fn reapply(&mut self) -> Result<(), String> {
+                Ok(())
+            }
+        }
+        let h = Host::spawn(BatteryProbe);
+        wait("host started", || {
+            h.device().id == DeviceId::Fake && !h.batteries().is_empty()
+        });
+        let bats = h.batteries();
+        assert_eq!(bats.len(), 1);
+        assert_eq!(bats[0].id, "ok");
+    }
 }
