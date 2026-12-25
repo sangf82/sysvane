@@ -49,7 +49,8 @@ pub fn stat(label: &'static str, value: impl Into<SharedString>, cx: &App) -> St
     div()
         .id(label)
         .role(Role::Label)
-        .aria_label(format!("{label}: {value}"))
+        // UIA reads a label's value, not its name.
+        .aria_value(format!("{label}: {value}"))
         .flex()
         .flex_col()
         .flex_1()
@@ -138,7 +139,7 @@ pub fn chart(
     cx: &App,
 ) -> Stateful<Div> {
     div()
-        .id(title)
+        .id(SharedString::from(format!("chart-{title}")))
         .role(Role::Image)
         .aria_label(format!("{title}, last 2 minutes, scale {scale}"))
         .flex()

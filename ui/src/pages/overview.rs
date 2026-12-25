@@ -141,7 +141,7 @@ impl Overview {
                     .text_xs()
                     .id("power")
                     .role(Role::Label)
-                    .aria_label(format!("Power: {w:.0} W")),
+                    .aria_value(format!("Power: {w:.0} W")),
             });
         panel(format!("GPU {}", i + 1), cx)
             .child(self.head(title, g.name.clone(), Some(format!("gpu:{i}")), cx))
@@ -407,7 +407,7 @@ impl Overview {
                 div()
                     .id(("process", p.pid as usize))
                     .role(Role::Label)
-                    .aria_label(format!(
+                    .aria_value(format!(
                         "{}: CPU {:.1}%, memory {}",
                         p.name,
                         p.cpu,

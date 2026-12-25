@@ -77,6 +77,8 @@ pub fn apply(scheme: Scheme, window: &mut Window, cx: &mut App) {
         t.colors.muted_foreground = c(0x707070, 0x9a9a9a);
         t.colors.secondary = c(0xfafafa, 0x202020);
         t.colors.border = c(0xdfdfdf, 0x333333);
+        // The selected nav item: `--sel` in styles.css.
+        t.colors.secondary_active = Hsla::from(rgb(PRIMARY)).opacity(0.16);
         t.colors.primary = rgb(PRIMARY).into();
         t.colors.primary_foreground = rgb(0x171717).into();
         t.colors.warning = rgb(WARN).into();

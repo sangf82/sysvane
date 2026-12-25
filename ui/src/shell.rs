@@ -5,9 +5,19 @@ use crate::store::{Link, Store};
 use crate::theme::{self, Scheme};
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::scroll::ScrollableElement;
-use gpui_kit::component::{ActiveTheme, Icon, Selectable};
+use gpui_kit::component::{ActiveTheme, Icon, IconName, Selectable};
 use gpui_kit::*;
 use std::collections::HashMap;
+
+fn left(icon: Option<IconName>, label: &'static str) -> Div {
+    div()
+        .flex()
+        .flex_1()
+        .items_center()
+        .gap_2()
+        .children(icon.map(Icon::new))
+        .child(label)
+}
 
 pub struct Shell {
     store: Entity<Store>,
@@ -42,10 +52,10 @@ impl Shell {
         Button::new(page.label)
             .ghost()
             .w_full()
-            .justify_start()
             .selected(self.store.read(cx).page == id)
-            .icon(Icon::new(page.icon.clone()))
-            .label(page.label)
+            .accessibility_label(page.label)
+            // A Button centres its content; one full-width child keeps it left.
+            .child(left(Some(page.icon.clone()), page.label))
             .on_click(move |_, _, cx| store.update(cx, |s, cx| s.open(id, "", cx)))
     }
 }
@@ -91,8 +101,8 @@ impl Render for Shell {
                         Button::new("theme")
                             .ghost()
                             .w_full()
-                            .justify_start()
-                            .label(self.scheme.label())
+                            .accessibility_label(self.scheme.label())
+                            .child(left(None, self.scheme.label()))
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.scheme = this.scheme.next();
                                 theme::apply(this.scheme, window, cx);

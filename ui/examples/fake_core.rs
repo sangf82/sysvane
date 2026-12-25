@@ -23,6 +23,7 @@ fn snapshot(t: u64) -> Snapshot {
     const G: u64 = 1 << 30;
     let mut s = sample();
     s.host.name = "DEMO-PC (fake data)".into();
+    s.host.admin = true;
     s.host.os_version = "Windows 11 Pro".into();
     s.host.kernel = "26300".into();
     s.host.uptime_s = 93_784 + t;

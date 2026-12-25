@@ -16,7 +16,8 @@
 | Process model | Two exes: `sysvane-ui.exe` and `sysvane-core.exe`. The core exe also plays worker roles (GPU worker, hang-prone code) through flags. |
 | Privilege | The core runs as administrator. The UI runs as a normal user. All safety checks live in the core. |
 | Start with Windows | A user switch, off by default, also offered in the installer. Implemented as a scheduled task "run at logon, highest privileges", created when switched on and deleted when off. A Run key cannot start an elevated exe. |
-| UI stack | Keep Tauri 2 + React. The UI exists only while a window is open. Background RAM is the core's. A Rust-only UI is rejected: large rework, no gain in background RAM. |
+| UI stack | **GPUI (Rust only), decided 2026-12-25 (D-1)**, replacing "keep Tauri 2 + React". New window in `ui/` (`sysvane-gpui.exe`, GPUI Kit 1.1.0, Rust 1.100.1). Tauri in `desktop/` stays until GPUI has every feature. The window still exits when closed, so background RAM is unchanged; the gain is while it is open (23.6 MB against 180 MB private working set, measured 2026-12-25). |
+| Licence | **AGPL-3.0** since 2026-12-25 (D-2, was MIT), so code may be copied from Argus (AGPL-3.0) and BatteryHub (GPL-3.0); each copy is listed in `THIRD-PARTY-NOTICES.md`. |
 | Versions | SemVer, one version for the whole workspace. `main` is always releasable. Release = tag `vX.Y.Z` + GitHub Release. Pre-release (beta) channel only until `1.0.0`. |
 | UI to core compatibility | An integer protocol version in every snapshot, every command and every profile (`schema`). On mismatch the UI says "update needed" and sends no commands. SemVer is for people only. |
 | Pipes | Two pipes. Data pipe: core to UI, read only. Command pipe: UI to core, one JSON line per command, `device_id` + `control_id` + value, access limited to the current user by ACL, validated in the core. |
@@ -52,6 +53,7 @@ sysvane-core.exe (Rust, no Tauri, administrator, started by a scheduled task)
  ├─ power and device-arrival events: re-scan and re-apply saved state after sleep or replug
  └─ data pipe (out) and command pipe (in), both JSON lines, ACL for the current user
 sysvane-ui.exe (Tauri 2 + React, normal user): flyout and dashboard, exits when closed
+sysvane-gpui.exe (GPUI, normal user): its replacement, in progress
 rust/ (staging workspace for rust-anything): unit crates, cases.jsonl parity recordings, audit.jsonl
 ```
 
@@ -72,7 +74,7 @@ rust/ (staging workspace for rust-anything): unit crates, cases.jsonl parity rec
 
 | Part | Choice | Status |
 |---|---|---|
-| UI shell | Tauri 2 in `desktop/` | Working |
+| UI shell | Tauri 2 in `desktop/`; GPUI in `ui/` replacing it | Tauri working; GPUI shell and Overview built |
 | Frontend | React 19, Vite 8, TypeScript 6; CSS variables from `DESIGN.md`, bundled Inter | Working |
 | Core | Rust 2024, `std::thread` and channels, no async runtime | Working |
 | Sensors | `sysinfo`, `nvml-wrapper` in a worker, PawnIO for AMD CPU temperature | Working. ADL untried |
@@ -114,6 +116,11 @@ Each milestone ends with something you can run and check. From M6.5 onward, ever
 **M6 RGB base (`0.3.0`) — built 2026-11-29, pending final visual verification & commit**
 - `TakeControl` / `Restore` service allowlist (stops/restores `ArmouryCrateService`, `LightingService`, `CorsairDeviceControlService`, `SONiXDDRService`, Windows Dynamic Lighting).
 - `OpenRGB 1.1` + `PawnIO` auto-install in NSIS (`installer-hooks.nsh`), 3 tabs (`All devices` / `Per device` / `Profile`), auto-init 32 LEDs on 0-LED B850M Gen2 ARGB headers, `Direct` priority for Corsair DDR5, brightness hex scaling.
+
+**GPUI UI (runs beside M6.5 and later; no version of its own yet)**
+- Done 2026-12-25: window, navigation, light/dark theme, data pipe with reconnect and protocol check, Overview, placeholder pages.
+- To do: the other pages, flyout, commands to the core, Vietnamese, process icons, tray opening the new exe, installer and updater.
+- **Done when:** every `desktop/` feature works in `ui/`; only then is `desktop/` removed.
 
 **M6.5 `rust-anything` Setup & Armoury Crate Capture Harness (`0.3.1`)**
 - `rust-anything 5.1.0` is installed (`npm i -g rust-anything`); run `rust-anything setup` if MCP/skill integration with Claude/Gemini CLI is wanted.
