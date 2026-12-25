@@ -426,5 +426,20 @@
   "Light": "Sáng",
   "Dark": "Tối",
   "Auto": "Tự động",
-  "current": "đang chọn"
+  "current": "đang chọn",
+  "View details": "Xem chi tiết",
+  "Filter by this name": "Lọc theo tên này",
+  "Copy name": "Sao chép tên",
+  "Copy PID": "Sao chép PID",
+  "Copy path": "Sao chép đường dẫn",
+  "Copy command line": "Sao chép dòng lệnh",
+  "End task…": "Kết thúc tiến trình…",
+  "End task": "Kết thúc tiến trình",
+  "End {name}?": "Kết thúc {name}?",
+  "PID {pid}. Unsaved work in this process may be lost.": "PID {pid}. Dữ liệu chưa lưu trong tiến trình này có thể bị mất.",
+  "Ending processes requires a core command that is not yet in the wire protocol.": "Kết thúc tiến trình cần lệnh từ core nhưng giao thức hiện chưa hỗ trợ.",
+  "Ending processes is not supported by the core protocol yet.": "Giao thức core hiện chưa hỗ trợ kết thúc tiến trình.",
+  "No processes match the filter.": "Không có tiến trình nào khớp bộ lọc.",
+  "Process list": "Danh sách tiến trình",
+  "Column visibility": "Ẩn/hiện cột"
 }
