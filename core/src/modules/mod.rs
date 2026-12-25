@@ -17,6 +17,7 @@ pub mod lcd;
 pub mod monitor;
 pub mod registry;
 pub mod rgb;
+pub mod rog_omni;
 pub mod safety;
 
 use device::{CapabilityKind, CapabilitySnapshot, ConnectionState, LogicalDevice, StableId};
