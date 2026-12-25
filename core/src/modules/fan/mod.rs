@@ -513,10 +513,10 @@ mod tests {
                         kind: FanKind::CpuFan,
                         rpm: Some(1120),
                         duty_pct: Some(45),
-                        mode: FanMode::Bios,
+                        mode: Some(FanMode::Bios),
                         temp_source: FanTempSource::Cpu,
                         min_duty_pct: safety::CPU_FAN_FLOOR_PCT,
-                        profile: FanProfile::Standard,
+                        profile: Some(FanProfile::Standard),
                         curve: vec![
                             FanCurvePoint {
                                 temp_c: 30.0,
@@ -539,10 +539,10 @@ mod tests {
                         kind: FanKind::ChassisFan,
                         rpm: Some(820),
                         duty_pct: Some(35),
-                        mode: FanMode::Bios,
+                        mode: Some(FanMode::Bios),
                         temp_source: FanTempSource::Motherboard,
                         min_duty_pct: 0,
-                        profile: FanProfile::Silent,
+                        profile: Some(FanProfile::Silent),
                         curve: vec![],
                         write_denied_reason: denied.clone(),
                     },
@@ -552,10 +552,10 @@ mod tests {
                         kind: FanKind::Pump,
                         rpm: Some(2450),
                         duty_pct: Some(80),
-                        mode: FanMode::Bios,
+                        mode: Some(FanMode::Bios),
                         temp_source: FanTempSource::Cpu,
                         min_duty_pct: safety::PUMP_FLOOR_PCT,
-                        profile: FanProfile::FullSpeed,
+                        profile: Some(FanProfile::FullSpeed),
                         curve: vec![
                             FanCurvePoint {
                                 temp_c: 20.0,

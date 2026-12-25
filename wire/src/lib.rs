@@ -177,10 +177,10 @@ pub fn sample() -> Snapshot {
                 kind: FanKind::ChassisFan,
                 rpm: None,
                 duty_pct: None,
-                mode: FanMode::Bios,
+                mode: None,
                 temp_source: FanTempSource::Cpu,
                 min_duty_pct: 0,
-                profile: FanProfile::Bios,
+                profile: None,
                 curve: vec![FanCurvePoint {
                     temp_c: 20.0,
                     duty_pct: 0,
@@ -500,12 +500,10 @@ mod tests {
         check_enum(
             "FanProfile",
             vec![
-                serde_json::to_value(FanProfile::Bios).unwrap(),
                 serde_json::to_value(FanProfile::Silent).unwrap(),
                 serde_json::to_value(FanProfile::Standard).unwrap(),
                 serde_json::to_value(FanProfile::Turbo).unwrap(),
                 serde_json::to_value(FanProfile::FullSpeed).unwrap(),
-                serde_json::to_value(FanProfile::Manual).unwrap(),
             ],
         );
         let protocol = line("export const PROTOCOL =");
@@ -592,10 +590,10 @@ mod tests {
             kind: FanKind::Pump,
             rpm: Some(2450),
             duty_pct: Some(75),
-            mode: FanMode::Bios,
+            mode: Some(FanMode::Bios),
             temp_source: FanTempSource::Cpu,
             min_duty_pct: 60,
-            profile: FanProfile::Standard,
+            profile: Some(FanProfile::Standard),
             curve: vec![
                 FanCurvePoint {
                     temp_c: 30.0,
@@ -610,5 +608,17 @@ mod tests {
         };
         let fan_json = serde_json::to_string(&fan).unwrap();
         assert_eq!(serde_json::from_str::<FanHeader>(&fan_json).unwrap(), fan);
+        let unknown_fan = FanHeader {
+            mode: None,
+            profile: None,
+            ..fan
+        };
+        let unknown_json = serde_json::to_string(&unknown_fan).unwrap();
+        assert!(unknown_json.contains(r#""mode":null"#), "{unknown_json}");
+        assert!(unknown_json.contains(r#""profile":null"#), "{unknown_json}");
+        assert_eq!(
+            serde_json::from_str::<FanHeader>(&unknown_json).unwrap(),
+            unknown_fan
+        );
     }
 }

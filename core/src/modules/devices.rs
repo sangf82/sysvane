@@ -3,6 +3,7 @@
 //! next snapshot (`snapshot()`); there is no reply.
 
 use crate::modules::{Host, battery, fan};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::sync::{Arc, Mutex};
@@ -17,6 +18,7 @@ const QUEUE: usize = 16;
 pub struct Devices {
     autostart: AtomicBool,
     low_battery_pct: AtomicU8,
+    battery_cfg_path: Option<PathBuf>,
     error: Mutex<Option<String>>,
     register: fn(bool) -> Result<(), String>,
     modules: Mutex<Vec<Host>>,
@@ -31,19 +33,41 @@ impl Devices {
     pub fn start(initial: bool, mut modules: Vec<Host>, scan: fn() -> Vec<Host>) -> Arc<Self> {
         let mut all = scan();
         all.append(&mut modules);
-        Self::with(initial, crate::system::install::register, all, scan)
+        Self::with_battery_path(
+            initial,
+            crate::system::install::register,
+            all,
+            scan,
+            Some(battery::config_path()),
+        )
     }
 
+    #[cfg(test)]
     fn with(
         initial: bool,
         register: fn(bool) -> Result<(), String>,
         modules: Vec<Host>,
         scan: fn() -> Vec<Host>,
     ) -> Arc<Self> {
+        Self::with_battery_path(initial, register, modules, scan, None)
+    }
+
+    fn with_battery_path(
+        initial: bool,
+        register: fn(bool) -> Result<(), String>,
+        modules: Vec<Host>,
+        scan: fn() -> Vec<Host>,
+        battery_cfg_path: Option<PathBuf>,
+    ) -> Arc<Self> {
+        let initial_low = battery_cfg_path.as_deref().map_or(
+            battery::DEFAULT_LOW_THRESHOLD_PCT,
+            battery::load_low_threshold,
+        );
         let (tx, rx) = sync_channel(QUEUE);
         let devices = Arc::new(Self {
             autostart: AtomicBool::new(initial),
-            low_battery_pct: AtomicU8::new(battery::DEFAULT_LOW_THRESHOLD_PCT),
+            low_battery_pct: AtomicU8::new(initial_low),
+            battery_cfg_path,
             error: Mutex::new(None),
             register,
             modules: Mutex::new(modules),
@@ -155,6 +179,9 @@ impl Devices {
 
     pub fn set_low_battery_pct(&self, pct: i64) -> Result<(), String> {
         let valid = battery::valid_low_threshold(pct)?;
+        if let Some(path) = &self.battery_cfg_path {
+            battery::save_low_threshold(path, valid)?;
+        }
         self.low_battery_pct.store(valid, Ordering::Relaxed);
         Ok(())
     }
@@ -164,17 +191,15 @@ impl Devices {
     }
 
     pub fn batteries(&self) -> Vec<BatteryDevice> {
+        let threshold = self.low_battery_pct();
         self.modules
             .lock()
             .unwrap()
             .iter()
             .flat_map(Host::batteries)
-            .filter(|b| match battery::valid_reading(b) {
-                Ok(()) => true,
-                Err(e) => {
-                    crate::system::log::error(&format!("battery reading dropped: {e}"));
-                    false
-                }
+            .map(|mut b| {
+                b.low_threshold_pct = threshold;
+                b
             })
             .collect()
     }
@@ -353,6 +378,75 @@ mod tests {
             });
             assert_eq!(d.low_battery_pct(), 15);
         }
+    }
+
+    #[test]
+    fn battery_threshold_overrides_entries_returned_by_modules() {
+        struct SampleBatteries;
+        impl crate::modules::Module for SampleBatteries {
+            fn id(&self) -> DeviceId {
+                DeviceId::Fake
+            }
+            fn controls(&self) -> Vec<Control> {
+                Vec::new()
+            }
+            fn batteries(&self) -> Vec<BatteryDevice> {
+                battery::sample_batteries(battery::DEFAULT_LOW_THRESHOLD_PCT)
+            }
+            fn set(&mut self, _: ControlId, _: ControlValue) -> Result<(), String> {
+                Ok(())
+            }
+            fn reapply(&mut self) -> Result<(), String> {
+                Ok(())
+            }
+        }
+        let d = Devices::with(
+            false,
+            |_| Ok(()),
+            vec![Host::spawn(SampleBatteries)],
+            Vec::new,
+        );
+        wait("batteries populated", || !d.batteries().is_empty());
+        assert!(d.submit(Command {
+            protocol: PROTOCOL,
+            device: DeviceId::Core,
+            control: ControlId::BatteryLowThreshold,
+            value: ControlValue::Int(40),
+        }));
+        wait("threshold updated to 40", || d.low_battery_pct() == 40);
+        assert!(
+            d.batteries().iter().all(|b| b.low_threshold_pct == 40),
+            "got: {:?}",
+            d.batteries()
+                .iter()
+                .map(|b| b.low_threshold_pct)
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn battery_threshold_persists_across_restart_and_ignores_corrupt_file() {
+        let dir = std::env::temp_dir().join(format!("sysvane-bat-cfg-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("battery.toml");
+        let d = Devices::with_battery_path(false, |_| Ok(()), vec![], Vec::new, Some(path.clone()));
+        assert_eq!(d.low_battery_pct(), battery::DEFAULT_LOW_THRESHOLD_PCT);
+        assert!(d.submit(Command {
+            protocol: PROTOCOL,
+            device: DeviceId::Core,
+            control: ControlId::BatteryLowThreshold,
+            value: ControlValue::Int(35),
+        }));
+        wait("threshold saved", || d.low_battery_pct() == 35);
+        drop(d);
+        let d2 =
+            Devices::with_battery_path(false, |_| Ok(()), vec![], Vec::new, Some(path.clone()));
+        assert_eq!(d2.low_battery_pct(), 35);
+        std::fs::write(&path, "low_threshold_pct = 99").unwrap();
+        let d3 =
+            Devices::with_battery_path(false, |_| Ok(()), vec![], Vec::new, Some(path.clone()));
+        assert_eq!(d3.low_battery_pct(), battery::DEFAULT_LOW_THRESHOLD_PCT);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

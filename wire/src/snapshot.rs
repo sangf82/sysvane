@@ -204,16 +204,14 @@ pub enum FanTempSource {
     Unknown,
 }
 
-/// Fan profile preset name.
+/// Fan profile preset name. Ownership (`bios` vs `manual`) lives on `FanMode`.
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
 #[serde(rename_all = "snake_case")]
 pub enum FanProfile {
-    Bios,
     Silent,
     Standard,
     Turbo,
     FullSpeed,
-    Manual,
 }
 
 /// One validated `(temp_c, duty_pct)` point on a fan curve.
@@ -235,11 +233,13 @@ pub struct FanHeader {
     pub rpm: Option<u32>,
     /// Current duty percentage (`0..=100`); `None` when unreadable.
     pub duty_pct: Option<u8>,
-    pub mode: FanMode,
+    /// `None` when ownership cannot be read from hardware.
+    pub mode: Option<FanMode>,
     pub temp_source: FanTempSource,
     /// Hard minimum duty percentage enforced by the core for `kind`.
     pub min_duty_pct: u8,
-    pub profile: FanProfile,
+    /// `None` when no preset is known or readable from hardware.
+    pub profile: Option<FanProfile>,
     /// Multi-point curve (empty when BIOS-owned with no software curve, else 2..=8 points).
     pub curve: Vec<FanCurvePoint>,
     /// Reason writes are refused (e.g. read-only build). `None` only when writable.

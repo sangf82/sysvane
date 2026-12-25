@@ -14,7 +14,9 @@ pub enum DeviceId {
     Lcd,
     /// OpenRGB lighting, run as an external `openrgb.exe`. Off until `ControlId::Enable` turns it on.
     Rgb,
-    /// A motherboard/controller fan chip, numbered in scan order. Read-only in this protocol version.
+    /// A motherboard/controller fan chip, numbered in scan order. Read-only in this protocol version:
+    /// while read-only, the core refuses every command targeting `Fan(_)` before reaching any module and
+    /// reports the refusal on `DeviceId::Core`'s `error`. UIs should display `FanHeader.write_denied_reason`.
     Fan(u8),
 }
 
@@ -92,20 +94,27 @@ pub enum ControlId {
     /// RGB: one colour and brightness for every device, `Text("<mode>,<RRGGBB>,<brightness>")`, e.g. `"static,3ECF8E,100"`.
     /// Sets the scope to `all`.
     RgbAll,
-    /// RGB: one detected controller, `Text("<index>,<mode>,<RRGGBB>,<brightness>")`, e.g. `"0,static,3ECF8E,80"`.
-    /// Sets the scope to `per_device`; the index must be one of `Device.rgb_devices`.
+    /// RGB: one detected controller, `Text("<index>,<mode>,<RRGGBB>,<brightness>")` or 6-part
+    /// `Text("<index>,<mode>,<RRGGBB>,<brightness>,<speed>,<direction>")`.
+    /// `speed` (`0..=100`) and `direction` may be empty; non-empty values are refused until the backend
+    /// supports them. Sets the scope to `per_device`; the index must be one of `Device.rgb_devices`.
     RgbDevice,
     /// RGB: one zone of a detected controller,
     /// `Text("<device_index>,<zone_index>,<mode>,<RRGGBB>,<brightness>,<speed>,<direction>")`.
-    /// `speed` (`0..=100`) and `direction` may be empty when unsupported by the mode.
+    /// `color` and `brightness` are always required and ignored when the mode does not support them;
+    /// `speed` (`0..=100`) and `direction` may be empty. Once supported, sets the scope to `per_device`;
+    /// currently refused before saving until the backend can apply per-zone settings.
     RgbZone,
-    /// Core: low-battery warning threshold percentage, `Int(1..=50)`.
+    /// Core: low-battery warning threshold percentage, `Int(1..=50)`. Persisted in `battery.toml`.
     BatteryLowThreshold,
-    /// Fan: `Text("bios" | "manual")`. Refused by the core while fan support is read-only.
+    /// Fan: `Text("bios" | "manual")`. Refused before reaching any module while fan support is read-only
+    /// (error is reported on `DeviceId::Core`; show `FanHeader.write_denied_reason` per header).
     FanMode,
-    /// Fan: multi-point curve payload (`Text`). Refused by the core while fan support is read-only.
+    /// Fan: multi-point curve payload (`Text`). Refused before reaching any module while fan support is
+    /// read-only (error is reported on `DeviceId::Core`).
     FanCurve,
-    /// Fan: manual duty (`Int(0..=100)`) for one header. Refused by the core while fan support is read-only.
+    /// Fan: manual duty (`Int(0..=100)`) for one header. Refused before reaching any module while fan
+    /// support is read-only (error is reported on `DeviceId::Core`).
     FanSpeed(u8),
 }
 

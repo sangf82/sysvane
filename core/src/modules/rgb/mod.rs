@@ -520,7 +520,7 @@ impl<B: Backend, C: Conflicts> Module for Rgb<B, C> {
                 speed: d.speed,
                 direction: d.direction,
                 mode_caps: d.mode_caps.clone(),
-                zones: d.zones.clone(),
+                zones: d.zones.iter().map(config::SavedZone::to_wire).collect(),
             })
             .collect()
     }
@@ -574,16 +574,22 @@ impl<B: Backend, C: Conflicts> Module for Rgb<B, C> {
                 self.resume()
             }
             (ControlId::RgbDevice, ControlValue::Text(text)) => {
-                let (index, mode, color, brightness) = config::parse_device(&text)?;
+                let update = config::parse_device(&text)?;
+                if update.speed.is_some() || update.direction.is_some() {
+                    return Err(
+                        "device speed and direction are not supported by the current backend yet"
+                            .to_owned(),
+                    );
+                }
                 let dev = self
                     .cfg
                     .devices
                     .iter_mut()
-                    .find(|d| d.index == index)
-                    .ok_or_else(|| format!("no RGB device {index}; press Scan"))?;
-                dev.mode = mode;
-                dev.color = color;
-                dev.brightness = brightness;
+                    .find(|d| d.index == update.index)
+                    .ok_or_else(|| format!("no RGB device {}; press Scan", update.index))?;
+                dev.mode = update.mode;
+                dev.color = update.color;
+                dev.brightness = update.brightness;
                 self.cfg.scope = Scope::PerDevice;
                 self.save()?;
                 self.resume()
@@ -593,28 +599,17 @@ impl<B: Backend, C: Conflicts> Module for Rgb<B, C> {
                 let dev = self
                     .cfg
                     .devices
-                    .iter_mut()
+                    .iter()
                     .find(|d| d.index == update.device_index)
                     .ok_or_else(|| format!("no RGB device {}; press Scan", update.device_index))?;
-                config::validate_zone_caps(&dev.mode_caps, &update)?;
-                let zone = dev
-                    .zones
-                    .iter_mut()
-                    .find(|z| z.index == update.zone_index)
-                    .ok_or_else(|| {
-                        format!(
-                            "no RGB zone {} on device {}",
-                            update.zone_index, update.device_index
-                        )
-                    })?;
-                zone.mode = update.mode;
-                zone.color = update.color;
-                zone.brightness = update.brightness;
-                zone.speed = update.speed;
-                zone.direction = update.direction;
-                self.cfg.scope = Scope::PerDevice;
-                self.save()?;
-                self.resume()
+                config::validate_zone_caps(&dev.modes, &dev.mode_caps, &update)?;
+                if !dev.zones.iter().any(|z| z.index == update.zone_index) {
+                    return Err(format!(
+                        "no RGB zone {} on device {}",
+                        update.zone_index, update.device_index
+                    ));
+                }
+                Err("per-zone RGB apply is not supported by the current backend yet".to_owned())
             }
             (ControlId::Scan, ControlValue::Bool(true)) => self.scan(),
             (ControlId::TakeControl, ControlValue::Bool(true)) => self.take_control(),
@@ -1327,10 +1322,26 @@ mod tests {
 
         m.set(
             ControlId::RgbDevice,
-            ControlValue::Text("1,static,00FF00,40".into()),
+            ControlValue::Text("1,static,00FF00,40,,".into()),
         )
         .unwrap();
         assert_eq!(saved(&dir).scope, Scope::PerDevice);
+        assert!(
+            m.set(
+                ControlId::RgbDevice,
+                ControlValue::Text("1,static,00FF00,40,50,".into())
+            )
+            .unwrap_err()
+            .contains("not supported")
+        );
+        assert!(
+            m.set(
+                ControlId::RgbDevice,
+                ControlValue::Text("1,static,00FF00,40,,clockwise".into())
+            )
+            .unwrap_err()
+            .contains("not supported")
+        );
         assert_eq!(
             b.starts.lock().unwrap().last().cloned(),
             Some(RgbAction::PerDevice(vec![
@@ -1353,8 +1364,9 @@ mod tests {
 
     #[test]
     fn rgb_zone_updates_and_enforces_mode_capabilities() {
-        use sysvane_wire::{RgbDirection, RgbModeCaps, RgbZone};
-        let (mut m, _b, _c, dir) = rig("zones", &[]);
+        use config::SavedZone;
+        use sysvane_wire::RgbModeCaps;
+        let (mut m, b, _c, dir) = rig("zones", &[]);
         m.cfg.devices = vec![SavedDevice {
             index: 0,
             name: "ASUS B850M (fake)".into(),
@@ -1382,7 +1394,7 @@ mod tests {
                     per_zone: true,
                 },
             ],
-            zones: vec![RgbZone {
+            zones: vec![SavedZone {
                 index: 1,
                 name: "Gen2 ARGB 1".into(),
                 led_count: 32,
@@ -1409,16 +1421,31 @@ mod tests {
             .is_err(),
             "unknown zone index"
         );
-        m.set(
-            ControlId::RgbZone,
-            ControlValue::Text("0,1,Rainbow,3ECF8E,70,40,clockwise".into()),
-        )
-        .unwrap();
-        let z = &m.rgb_devices()[0].zones[0];
-        assert_eq!(z.mode, "Rainbow");
-        assert_eq!(z.brightness, 70);
-        assert_eq!(z.speed, Some(40));
-        assert_eq!(z.direction, Some(RgbDirection::Clockwise));
+        let err = m
+            .set(
+                ControlId::RgbZone,
+                ControlValue::Text("0,1,Bogus,FF0000,50,99,left".into()),
+            )
+            .unwrap_err();
+        assert!(
+            err.to_lowercase().contains("bogus") || err.to_lowercase().contains("mode"),
+            "{err}"
+        );
+        m.cfg.enabled = true;
+        m.cfg.scope = Scope::All;
+        let err = m
+            .set(
+                ControlId::RgbZone,
+                ControlValue::Text("0,1,Rainbow,3ECF8E,70,40,clockwise".into()),
+            )
+            .unwrap_err();
+        assert!(
+            err.contains("not supported") || err.contains("per-zone"),
+            "{err}"
+        );
+        assert_eq!(m.cfg.scope, Scope::All);
+        assert_eq!(m.rgb_devices()[0].zones[0].mode, "Static");
+        assert_eq!(starts(&b), 0, "backend must not be called");
         let _ = std::fs::remove_dir_all(dir);
     }
 }

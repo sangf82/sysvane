@@ -66,7 +66,7 @@ export type FanMode = "bios" | "manual";
 
 export type FanTempSource = "cpu" | "gpu" | "motherboard" | "coolant" | "unknown";
 
-export type FanProfile = "bios" | "silent" | "standard" | "turbo" | "full_speed" | "manual";
+export type FanProfile = "silent" | "standard" | "turbo" | "full_speed";
 
 // Protocol version, as `PROTOCOL` in the wire crate.
 export const PROTOCOL = 10;
@@ -276,10 +276,10 @@ export type FanHeader = {
   kind: FanKind;
   rpm: number | null;
   duty_pct: number | null;
-  mode: FanMode;
+  mode: FanMode | null;
   temp_source: FanTempSource;
   min_duty_pct: number;
-  profile: FanProfile;
+  profile: FanProfile | null;
   curve: FanCurvePoint[];
   write_denied_reason: string | null;
 };

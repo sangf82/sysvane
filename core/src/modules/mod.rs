@@ -156,6 +156,7 @@ impl Host {
             .expect("an empty queue takes the first job");
         let state = shared.clone();
         let thread = std::thread::spawn(move || {
+            let mut last_battery_err: Option<String> = None;
             loop {
                 let job = match module.wake() {
                     None => rx.recv().map_err(|_| RecvTimeoutError::Disconnected),
@@ -210,6 +211,23 @@ impl Host {
                     module.busy(),
                     module.clear_error(),
                 );
+                let mut battery_err: Option<String> = None;
+                let batteries: Vec<sysvane_wire::BatteryDevice> = batteries
+                    .into_iter()
+                    .filter(|b| match battery::valid_reading(b) {
+                        Ok(()) => true,
+                        Err(e) => {
+                            battery_err.get_or_insert_with(|| format!("{id:?}: {e}"));
+                            false
+                        }
+                    })
+                    .collect();
+                if battery_err != last_battery_err {
+                    if let Some(err) = &battery_err {
+                        crate::system::log::error(&format!("battery reading dropped: {err}"));
+                    }
+                    last_battery_err = battery_err;
+                }
                 let mut s = state.lock().unwrap();
                 s.name = name;
                 s.model = model;

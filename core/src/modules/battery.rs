@@ -1,11 +1,51 @@
 //! Wireless peripheral battery validation and test fixtures. Pure logic; no hardware access.
 //! Real HID battery reading (e.g. for ROG Omni Receiver `0B05:1ACE`) is not implemented yet.
 
+use crate::modules::config as store;
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
 use sysvane_wire::{BatteryDevice, BatteryStatus};
 
 pub const DEFAULT_LOW_THRESHOLD_PCT: u8 = 20;
 pub const MIN_LOW_THRESHOLD_PCT: u8 = 1;
 pub const MAX_LOW_THRESHOLD_PCT: u8 = 50;
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields, default)]
+pub struct BatteryConfig {
+    pub low_threshold_pct: u8,
+}
+
+impl Default for BatteryConfig {
+    fn default() -> Self {
+        Self {
+            low_threshold_pct: DEFAULT_LOW_THRESHOLD_PCT,
+        }
+    }
+}
+
+pub fn config_path() -> PathBuf {
+    store::dir().join("battery.toml")
+}
+
+/// Loads `battery.toml`, falling back to `DEFAULT_LOW_THRESHOLD_PCT` if malformed or out of range.
+pub fn load_low_threshold(path: &Path) -> u8 {
+    let cfg: BatteryConfig = store::load(path);
+    valid_low_threshold(i64::from(cfg.low_threshold_pct)).unwrap_or_else(|e| {
+        crate::system::log::error(&format!("{}: {e}; using default", path.display()));
+        DEFAULT_LOW_THRESHOLD_PCT
+    })
+}
+
+pub fn save_low_threshold(path: &Path, pct: u8) -> Result<(), String> {
+    let valid = valid_low_threshold(i64::from(pct))?;
+    store::save(
+        path,
+        &BatteryConfig {
+            low_threshold_pct: valid,
+        },
+    )
+}
 
 pub fn valid_percent(v: i64) -> Result<u8, String> {
     match u8::try_from(v) {
@@ -34,6 +74,9 @@ pub fn valid_reading(d: &BatteryDevice) -> Result<(), String> {
     }
     if let Some(p) = d.percent {
         valid_percent(i64::from(p))?;
+    }
+    if d.percent.is_some() && d.read_at_s.is_none() {
+        return Err("battery percent requires read_at_s".to_owned());
     }
     valid_low_threshold(i64::from(d.low_threshold_pct))?;
     match (d.status, d.percent) {
@@ -171,5 +214,14 @@ mod tests {
         let mut bad_threshold = base();
         bad_threshold.low_threshold_pct = 0;
         assert!(valid_reading(&bad_threshold).is_err());
+
+        let mut ok_no_ts = base();
+        ok_no_ts.read_at_s = None;
+        assert!(valid_reading(&ok_no_ts).is_err());
+
+        let mut sleeping_no_ts = base();
+        sleeping_no_ts.status = BatteryStatus::Sleeping;
+        sleeping_no_ts.read_at_s = None;
+        assert!(valid_reading(&sleeping_no_ts).is_err());
     }
 }
