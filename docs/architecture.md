@@ -35,6 +35,7 @@ sysvane/
 │
 ├─ desktop/                      sysvane-ui
 │  ├─ src-tauri/                 Tauri shell, core_proc, relay, lcd, window, installer-hooks.nsh
+│  ├─ logic/                     sysvane-ui-logic: the UI's plain logic in Rust, for the GPUI UI
 │  └─ src/
 │     ├─ pages/                  Overview, Performance, Processes, Devices, Settings
 │     ├─ components/             Lcd, Rgb, BgEditor, Flyout, Alert, Dropdown, Slider, Splitter, Switch, charts, meters, layout

@@ -33,7 +33,7 @@ jobs:
           cache: npm
           cache-dependency-path: desktop/package-lock.json
 
-      - run: cargo test -p sysvane-core -p sysvane-wire
+      - run: cargo test -p sysvane-core -p sysvane-wire -p sysvane-ui-logic -p sysvane-gpui
 
       - name: Build installer
         working-directory: desktop

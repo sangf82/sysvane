@@ -1,14 +1,15 @@
 //! A stand-in core for UI work: serves made-up snapshots on the data pipe. Reads no hardware.
-//! `cargo run -p sysvane-gpui --example fake_core [-- --protocol 999]`
+//! `cargo run -p sysvane-gpui --example fake_core [-- --protocol 999] [--no-admin]`
+//! Commands it receives are printed; nothing acts on them.
 //! It refuses to start while a real core owns the pipe.
 
 use std::fs::File;
-use std::io::Write;
+use std::io::{BufRead, BufReader, Write};
 use std::os::windows::io::FromRawHandle;
 use sysvane_wire::*;
 use windows_sys::Win32::Foundation::{ERROR_PIPE_CONNECTED, GetLastError, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::Storage::FileSystem::{
-    FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_ACCESS_OUTBOUND,
+    FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_ACCESS_INBOUND, PIPE_ACCESS_OUTBOUND,
 };
 use windows_sys::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE,
@@ -101,6 +102,36 @@ fn snapshot(t: u64) -> Snapshot {
     s
 }
 
+/// Waits for one client on a new instance of `name`.
+fn accept(name: &str, access: u32) -> Option<File> {
+    let name: Vec<u16> = name.encode_utf16().chain([0]).collect();
+    // SAFETY: `name` is NUL-terminated; default security (this user) is enough for a test server.
+    let handle = unsafe {
+        CreateNamedPipeW(
+            name.as_ptr(),
+            access,
+            PIPE_TYPE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+            PIPE_UNLIMITED_INSTANCES,
+            1 << 16,
+            4096,
+            0,
+            std::ptr::null(),
+        )
+    };
+    assert!(
+        handle != INVALID_HANDLE_VALUE,
+        "cannot create the pipe; is a core running?"
+    );
+    // SAFETY: `handle` is a fresh pipe instance.
+    let ok = unsafe {
+        ConnectNamedPipe(handle, std::ptr::null_mut()) != 0
+            || GetLastError() == ERROR_PIPE_CONNECTED
+    };
+    // SAFETY: the File takes ownership of the handle.
+    let pipe = unsafe { File::from_raw_handle(handle) };
+    ok.then_some(pipe)
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let protocol = args
@@ -108,40 +139,29 @@ fn main() {
         .position(|a| a == "--protocol")
         .and_then(|i| args.get(i + 1)?.parse().ok())
         .unwrap_or(PROTOCOL);
-    let name: Vec<u16> = PIPE_NAME.encode_utf16().chain([0]).collect();
+    let admin = !args.iter().any(|a| a == "--no-admin");
     let started = std::time::Instant::now();
+    std::thread::spawn(|| {
+        let mut first = FILE_FLAG_FIRST_PIPE_INSTANCE;
+        loop {
+            if let Some(pipe) = accept(COMMAND_PIPE_NAME, PIPE_ACCESS_INBOUND | first) {
+                for line in BufReader::new(pipe).lines().map_while(Result::ok) {
+                    println!("command: {line}");
+                }
+            }
+            first = 0;
+        }
+    });
     let mut first = FILE_FLAG_FIRST_PIPE_INSTANCE;
     loop {
-        // SAFETY: `name` is NUL-terminated; default security (this user) is enough for a test server.
-        let handle = unsafe {
-            CreateNamedPipeW(
-                name.as_ptr(),
-                PIPE_ACCESS_OUTBOUND | first,
-                PIPE_TYPE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
-                PIPE_UNLIMITED_INSTANCES,
-                1 << 16,
-                0,
-                0,
-                std::ptr::null(),
-            )
-        };
-        assert!(
-            handle != INVALID_HANDLE_VALUE,
-            "cannot create the pipe; is a core running?"
-        );
+        let client = accept(PIPE_NAME, PIPE_ACCESS_OUTBOUND | first);
         first = 0;
-        // SAFETY: `handle` is a fresh pipe instance.
-        let ok = unsafe {
-            ConnectNamedPipe(handle, std::ptr::null_mut()) != 0
-                || GetLastError() == ERROR_PIPE_CONNECTED
-        };
-        // SAFETY: the File takes ownership of the handle.
-        let mut pipe = unsafe { File::from_raw_handle(handle) };
-        if ok {
+        if let Some(mut pipe) = client {
             std::thread::spawn(move || {
                 loop {
                     let mut s = snapshot(started.elapsed().as_secs());
                     s.protocol = protocol;
+                    s.host.admin = admin;
                     let line = serde_json::to_string(&s).expect("a snapshot serialises") + "\n";
                     if pipe.write_all(line.as_bytes()).is_err() {
                         break;

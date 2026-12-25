@@ -15,6 +15,7 @@ Root `AGENTS.md` remains the canonical project contract. This plugin adds the An
 
 ## Safety & Lifecycle Hooks
 
-- `hooks/guard-monitor.ps1` guards `run_command` against unsafe DDC/CI VCP writes (`0x04`/`0x05`/`0x06`/`0x08`, `0x60`, `0xC6`/`0xD6`) and restricts `agent-desktop` to `sysvane-ui.exe` headless usage. Never set `SYSVANE_ALLOW_UNSAFE=1` unless the user explicitly accepts losing video.
-- `hooks/format-rust.ps1` runs `rustfmt --edition 2024` after `.rs` edits/writes.
-- `hooks/lint-on-stop.ps1` checks changed Rust (`cargo fmt --check`, `cargo clippy -D warnings`) and TS (`tsc --noEmit`) files before finishing a turn.
+- Hook scripts live in `.claude/hooks/` (single source of truth; `.agents/plugins/sysvane/hooks.json` invokes them with `-Format agy`).
+- `.claude/hooks/guard-monitor.ps1` guards `run_command`, `call_mcp_tool` (`fastsh`), and `mcp__fastsh__*` against unsafe DDC/CI VCP writes (`0x04`/`0x05`/`0x06`/`0x08`, `0x60`, `0xC6`/`0xD6`, plus literal Win32 `SetVCPFeature(...)` calls) and restricts `agent-desktop` to `sysvane-ui.exe` headless usage. It fails closed on unreadable payloads. Never set `SYSVANE_ALLOW_UNSAFE=1` unless the user explicitly accepts losing video.
+- `.claude/hooks/format-rust.ps1` runs `rustfmt --edition 2024` after `.rs` edits/writes.
+- `.claude/hooks/lint-on-stop.ps1` checks changed Rust (`cargo fmt --check`, `cargo clippy -D warnings`) and TS (`tsc --noEmit`) files before finishing a turn, using `git status --porcelain -uall` and a per-worktree stamp in the git dir.

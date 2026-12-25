@@ -35,7 +35,9 @@
     "resources": {
       "../../target/release/sysvane-core.exe": "sysvane-core.exe",
       "../../LICENSE": "LICENSE",
-      "../../THIRD-PARTY-NOTICES.md": "THIRD-PARTY-NOTICES.md"
+      "../../THIRD-PARTY-NOTICES.md": "THIRD-PARTY-NOTICES.md",
+      "../../LICENSES-THIRD-PARTY.txt": "LICENSES-THIRD-PARTY.txt",
+      "../../core/assets/pawnio/COPYING": "COPYING-PAWNIO"
     },
     "windows": {
       "nsis": {

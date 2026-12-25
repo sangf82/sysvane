@@ -1,12 +1,19 @@
-//! What every page reads: the last snapshot, its history, the pipe state and the open page.
+//! What every page reads: the last snapshot, its history, the pipe state, the open page and the
+//! theme. One `Store` lives as long as the app. Commands to the core go through `Store::send`.
 
-use crate::link::{self, Event};
-use crate::logic::History;
+use crate::link::{self, Commands, Event};
 use crate::pages::PageId;
-use futures::StreamExt;
+use crate::theme::Scheme;
 use gpui_kit::*;
+use std::future::Future;
 use std::rc::Rc;
-use sysvane_wire::{PROTOCOL, Snapshot};
+use sysvane_ui_logic::series::{self, History};
+use sysvane_wire::{
+    COMMAND_PIPE_NAME, Command, ControlId, ControlValue, DeviceId, PIPE_NAME, PROTOCOL, Snapshot,
+};
+
+/// Tries in a row without a pipe before a mismatched or unreadable core counts as gone.
+const GONE_AFTER: u32 = 3;
 
 #[derive(Clone, PartialEq, Debug, Default)]
 pub enum Link {
@@ -14,6 +21,9 @@ pub enum Link {
     Connecting,
     /// No core has answered since the window opened.
     Missing,
+    /// The pipe exists but has no free instance.
+    Busy,
+    Denied,
     Connected,
     /// The core was there and is gone; the last snapshot stays on screen.
     Lost,
@@ -26,6 +36,10 @@ impl Link {
         match self {
             Link::Connecting => "Connecting to the core".into(),
             Link::Missing => "The core is not running. Retrying.".into(),
+            Link::Busy => "The core is busy. Retrying.".into(),
+            Link::Denied => {
+                "Access to the core was denied. It may be running as another user.".into()
+            }
             Link::Connected => "Core connected".into(),
             Link::Lost => "Core disconnected. Reconnecting.".into(),
             Link::Mismatch(v) => format!(
@@ -44,30 +58,49 @@ pub struct Store {
     pub page: PageId,
     /// What the Performance page should show, e.g. `cpu` or `disk:C:\`.
     pub resource: String,
+    /// Change it with `set_scheme`; the window follows.
+    pub scheme: Scheme,
+    commands: Option<Commands>,
 }
 
 impl Store {
     pub fn apply(&mut self, event: Event) {
+        let gone = match self.snap {
+            Some(_) => Link::Lost,
+            None => Link::Missing,
+        };
+        // What a restarting core of another version says must survive the gaps between restarts.
+        let sticky = matches!(self.link, Link::Mismatch(_) | Link::Bad(_));
         match event {
-            Event::Up => {}
-            Event::Down => {
-                self.link = match self.link {
-                    Link::Connecting | Link::Missing => Link::Missing,
-                    // A core of another version that restarts in a loop keeps its message.
-                    Link::Mismatch(v) => Link::Mismatch(v),
-                    _ => Link::Lost,
+            Event::Up => {
+                if matches!(
+                    self.link,
+                    Link::Missing | Link::Lost | Link::Busy | Link::Denied
+                ) {
+                    self.link = Link::Connecting;
                 }
             }
+            Event::Down if !sticky => self.link = gone,
+            Event::Absent(tries) if !sticky || tries >= GONE_AFTER => self.link = gone,
+            Event::Down | Event::Absent(_) => {}
+            Event::Busy => self.link = Link::Busy,
+            Event::Denied => self.link = Link::Denied,
             Event::Snapshot(s) => {
-                self.history.record(&s);
+                series::record_in_place(&mut self.history, &s);
                 self.snap = Some(Rc::new(*s));
                 self.link = Link::Connected;
             }
             Event::Mismatch(v) => {
                 self.snap = None;
+                self.history.clear();
                 self.link = Link::Mismatch(v);
             }
-            Event::Bad(e) => self.link = Link::Bad(e),
+            Event::Bad(mut e) => {
+                if let Some((end, _)) = e.char_indices().nth(120) {
+                    e.truncate(end);
+                }
+                self.link = Link::Bad(e);
+            }
         }
     }
 
@@ -76,15 +109,66 @@ impl Store {
         self.resource = resource.into();
         cx.notify();
     }
+
+    pub fn set_scheme(&mut self, scheme: Scheme, cx: &mut Context<Self>) {
+        self.scheme = scheme;
+        cx.notify();
+    }
+
+    /// The only way a page changes anything: one command to the core, off the UI thread.
+    /// Refused unless the core is connected and speaks this protocol. `Ok` means the line was
+    /// written; the outcome shows in a later snapshot (`Device.error`).
+    #[allow(dead_code)] // The control pages are placeholders.
+    pub fn send(
+        &self,
+        device: DeviceId,
+        control: ControlId,
+        value: ControlValue,
+    ) -> impl Future<Output = Result<(), String>> + 'static + use<> {
+        let queued = self.queue(device, control, value);
+        async move {
+            queued?
+                .recv()
+                .await
+                .map_err(|_| "The command was dropped.".to_string())?
+        }
+    }
+
+    fn queue(
+        &self,
+        device: DeviceId,
+        control: ControlId,
+        value: ControlValue,
+    ) -> Result<link::Reply, String> {
+        if self.link != Link::Connected {
+            return Err(self.link.label());
+        }
+        let commands = self.commands.as_ref().ok_or("No command pipe.")?;
+        commands.queue(Command {
+            protocol: PROTOCOL,
+            device,
+            control,
+            value,
+        })
+    }
 }
 
-pub fn start(cx: &mut App) -> Entity<Store> {
-    let store = cx.new(|_| Store::default());
-    let (tx, mut rx) = futures::channel::mpsc::unbounded();
-    std::thread::spawn(move || link::run(tx));
+struct AppStore(#[allow(dead_code)] Entity<Store>);
+
+impl Global for AppStore {}
+
+pub fn start(scheme: Scheme, cx: &mut App) -> Entity<Store> {
+    let store = cx.new(|_| Store {
+        scheme,
+        commands: Some(Commands::start(COMMAND_PIPE_NAME)),
+        ..Store::default()
+    });
+    cx.set_global(AppStore(store.clone()));
+    let (tx, rx) = link::mailbox();
+    std::thread::spawn(move || link::run(PIPE_NAME, tx));
     let weak = store.downgrade();
     cx.spawn(async move |cx| {
-        while let Some(event) = rx.next().await {
+        while let Some(event) = rx.recv().await {
             let alive = weak.update(cx, |store, cx| {
                 let before = store.link.clone();
                 let fresh = matches!(event, Event::Snapshot(_));
@@ -106,24 +190,65 @@ pub fn start(cx: &mut App) -> Entity<Store> {
 #[cfg(test)]
 mod tests {
     // Not `super::*`: GPUI exports its own `test` macro.
-    use super::{Event, Link, Store};
+    use super::{Commands, ControlId, ControlValue, DeviceId, Event, Link, Store};
+
+    fn snapshot() -> Event {
+        Event::Snapshot(Box::new(sysvane_wire::sample()))
+    }
+
+    fn after(store: &mut Store, event: Event) -> Link {
+        store.apply(event);
+        store.link.clone()
+    }
 
     #[test]
     fn link_state_follows_the_pipe() {
         let mut s = Store::default();
-        s.apply(Event::Down);
-        assert_eq!(s.link, Link::Missing);
-        s.apply(Event::Up);
-        s.apply(Event::Snapshot(Box::new(sysvane_wire::sample())));
-        assert_eq!(s.link, Link::Connected);
-        s.apply(Event::Down);
-        assert_eq!(s.link, Link::Lost);
+        assert_eq!(after(&mut s, Event::Absent(1)), Link::Missing);
+        assert_eq!(after(&mut s, Event::Up), Link::Connecting);
+        assert_eq!(after(&mut s, snapshot()), Link::Connected);
+        assert_eq!(after(&mut s, Event::Down), Link::Lost);
         assert!(s.snap.is_some());
-        s.apply(Event::Snapshot(Box::new(sysvane_wire::sample())));
-        assert_eq!(s.link, Link::Connected);
-        s.apply(Event::Mismatch(1));
-        s.apply(Event::Down);
-        assert_eq!(s.link, Link::Mismatch(1));
-        assert!(s.snap.is_none());
+        assert_eq!(after(&mut s, Event::Up), Link::Connecting);
+        assert_eq!(after(&mut s, snapshot()), Link::Connected);
+        assert_eq!(after(&mut s, Event::Busy), Link::Busy);
+        assert_eq!(after(&mut s, Event::Denied), Link::Denied);
+    }
+
+    #[test]
+    fn a_mismatch_stays_while_the_core_restarts_and_goes_when_it_does_not() {
+        let mut s = Store::default();
+        s.apply(snapshot());
+        assert_eq!(after(&mut s, Event::Mismatch(1)), Link::Mismatch(1));
+        assert!(s.snap.is_none() && s.history.is_empty());
+        for event in [Event::Down, Event::Absent(1), Event::Absent(2), Event::Up] {
+            assert_eq!(after(&mut s, event), Link::Mismatch(1));
+        }
+        assert_eq!(after(&mut s, Event::Absent(3)), Link::Missing);
+    }
+
+    #[test]
+    fn unreadable_data_is_not_hidden_by_the_close_that_follows() {
+        let mut s = Store::default();
+        s.apply(Event::Bad("é".repeat(500)));
+        let bad = Link::Bad("é".repeat(120));
+        assert_eq!(after(&mut s, Event::Down), bad);
+        assert_eq!(after(&mut s, Event::Up), bad);
+    }
+
+    #[test]
+    fn a_command_needs_a_connected_core() {
+        let mut s = Store {
+            commands: Some(Commands::start(r"\\.\pipe\sysvane-test-no-such-pipe")),
+            ..Store::default()
+        };
+        let send = |s: &Store| s.queue(DeviceId::Rgb, ControlId::Enable, ControlValue::Bool(true));
+        for link in [Link::Connecting, Link::Lost, Link::Mismatch(1)] {
+            s.link = link.clone();
+            assert_eq!(send(&s).err(), Some(link.label()));
+        }
+        s.link = Link::Connected;
+        let reply = send(&s).unwrap().recv_blocking().unwrap();
+        assert!(reply.unwrap_err().contains("did not reach the core"));
     }
 }

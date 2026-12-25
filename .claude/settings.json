@@ -2,7 +2,7 @@
   "hooks": {
     "PreToolUse": [
       {
-        "matcher": "Bash|PowerShell",
+        "matcher": "^(Bash|PowerShell|mcp__fastsh__.*)$",
         "hooks": [
           {
             "type": "command",
@@ -11,9 +11,10 @@
               "-NoProfile",
               "-ExecutionPolicy",
               "Bypass",
-              "-File",
-              "${CLAUDE_PROJECT_DIR}/.claude/hooks/guard-monitor.ps1"
+              "-Command",
+              "$ErrorActionPreference='Stop'; $d=if($env:CLAUDE_PROJECT_DIR){$env:CLAUDE_PROJECT_DIR}else{(Get-Location).Path}; while($d){$s=Join-Path $d '.claude\\hooks\\guard-monitor.ps1'; if(Test-Path -LiteralPath $s){try{& $s; if(-not $?){exit 2}; if($null -ne $LASTEXITCODE){exit $LASTEXITCODE}; exit 0}catch{[Console]::Error.WriteLine($_); exit 2}}; $p=Split-Path -Parent $d; if($p -eq $d){break}; $d=$p}; [Console]::Error.WriteLine('guard-monitor.ps1 not found above CLAUDE_PROJECT_DIR'); exit 2"
             ],
+            "onFailure": "block",
             "timeout": 10,
             "statusMessage": "Checking monitor safety"
           }
@@ -31,8 +32,8 @@
               "-NoProfile",
               "-ExecutionPolicy",
               "Bypass",
-              "-File",
-              "${CLAUDE_PROJECT_DIR}/.claude/hooks/format-rust.ps1"
+              "-Command",
+              "$d=if($env:CLAUDE_PROJECT_DIR){$env:CLAUDE_PROJECT_DIR}else{(Get-Location).Path}; while($d){$s=Join-Path $d '.claude\\hooks\\format-rust.ps1'; if(Test-Path -LiteralPath $s){& $s; exit 0}; $p=Split-Path -Parent $d; if($p -eq $d){break}; $d=$p}; exit 0"
             ],
             "timeout": 10,
             "statusMessage": "Formatting Rust"
@@ -50,8 +51,8 @@
               "-NoProfile",
               "-ExecutionPolicy",
               "Bypass",
-              "-File",
-              "${CLAUDE_PROJECT_DIR}/.claude/hooks/lint-on-stop.ps1"
+              "-Command",
+              "$d=if($env:CLAUDE_PROJECT_DIR){$env:CLAUDE_PROJECT_DIR}else{(Get-Location).Path}; while($d){$s=Join-Path $d '.claude\\hooks\\lint-on-stop.ps1'; if(Test-Path -LiteralPath $s){& $s; if($null -ne $LASTEXITCODE){exit $LASTEXITCODE}; exit 0}; $p=Split-Path -Parent $d; if($p -eq $d){break}; $d=$p}; exit 0"
             ],
             "timeout": 180,
             "statusMessage": "Linting changed code"
