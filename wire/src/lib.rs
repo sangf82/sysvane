@@ -30,6 +30,8 @@ pub fn sample() -> Snapshot {
             core_version: String::new(),
             pawnio: false,
             log_dir: String::new(),
+            data_dir_error: None,
+            quarantined_data_dir: None,
         },
         cpu: Cpu {
             name: String::new(),

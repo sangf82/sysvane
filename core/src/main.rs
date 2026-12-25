@@ -12,16 +12,20 @@ use sensors::{collector, cputemp, gpu};
 use std::sync::Arc;
 use system::{install, power, tray};
 use system::{log, mode::Mode, win};
-use windows_sys::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError};
+use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, GetLastError};
 use windows_sys::Win32::System::Threading::CreateMutexW;
+
+fn mutex_means_running(handle_is_null: bool, err: u32) -> bool {
+    err == ERROR_ALREADY_EXISTS || (handle_is_null && err == ERROR_ACCESS_DENIED)
+}
 
 /// A second core would share the pipe and double the sampling, so it exits at once.
 fn already_running() -> bool {
     let name = win::wide("Local\\SysVane-core");
     // SAFETY: `name` is NUL-terminated. The handle is kept for the whole process life on purpose.
     unsafe {
-        CreateMutexW(std::ptr::null(), 0, name.as_ptr());
-        GetLastError() == ERROR_ALREADY_EXISTS
+        let handle = CreateMutexW(std::ptr::null(), 0, name.as_ptr());
+        mutex_means_running(handle.is_null(), GetLastError())
     }
 }
 
@@ -133,4 +137,18 @@ fn modules(hub: Arc<hub::Hub>) -> Vec<modules::Host> {
         modules::config::dir().join("fake.toml"),
     )));
     all
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mutex_detects_already_exists_and_admin_owned_access_denied() {
+        assert!(mutex_means_running(false, ERROR_ALREADY_EXISTS));
+        assert!(mutex_means_running(true, ERROR_ALREADY_EXISTS));
+        assert!(mutex_means_running(true, ERROR_ACCESS_DENIED));
+        assert!(!mutex_means_running(false, ERROR_ACCESS_DENIED));
+        assert!(!mutex_means_running(false, 0));
+    }
 }

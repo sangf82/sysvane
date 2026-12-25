@@ -430,6 +430,8 @@ pub struct Host {
     pub core_version: String,
     pub pawnio: bool,
     pub log_dir: String,
+    pub data_dir_error: Option<String>,
+    pub quarantined_data_dir: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]

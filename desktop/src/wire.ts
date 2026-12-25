@@ -74,7 +74,7 @@ export type FanTempSource = "cpu" | "gpu" | "motherboard" | "coolant" | "unknown
 export type FanProfile = "silent" | "standard" | "turbo" | "full_speed";
 
 // Protocol version, as `PROTOCOL` in the wire crate.
-export const PROTOCOL = 10;
+export const PROTOCOL = 12;
 
 // Seconds between snapshots, as TICK in the wire crate.
 export const TICK_S = 1;
@@ -92,6 +92,8 @@ export type Host = {
   core_version: string;
   pawnio: boolean;
   log_dir: string;
+  data_dir_error: string | null;
+  quarantined_data_dir: string | null;
 };
 
 export type Cpu = {
