@@ -11,3 +11,8 @@ codegen-units = 1
 lto = true
 opt-level = 3
 strip = true
+
+[profile.quick]
+inherits = "release"
+lto = "thin"
+codegen-units = 16
