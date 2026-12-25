@@ -381,10 +381,15 @@ fn nav_items(s: &Snapshot, h: &History) -> Vec<NavItem> {
         });
     }
     for d in &s.disks {
+        let sub = [d.kind.as_str(), d.fs.as_str()]
+            .into_iter()
+            .filter(|part| !part.is_empty())
+            .collect::<Vec<_>>()
+            .join(", ");
         list.push(NavItem {
             key: res::disk(&d.mount),
             title: tf("Disk {d}", &[("d", &metrics::disk_name(&d.mount))]),
-            sub: format!("{}, {}", d.kind, d.fs),
+            sub,
             value: d
                 .active_pct
                 .map_or_else(|| t("n/a").into(), |a| pct(a.into(), 0)),
@@ -824,11 +829,16 @@ impl Performance {
         let w = series(h, &key::disk(&d.mount, "w"));
         let top = r.iter().chain(w).copied().fold(1024. * 1024., f64::max);
         let name = metrics::disk_name(&d.mount);
-        let sub = format!(
-            "{}, {}",
-            if d.name.is_empty() { &d.mount } else { &d.name },
-            d.kind
-        );
+        let label = if d.name.is_empty() {
+            d.mount.as_str()
+        } else {
+            d.name.as_str()
+        };
+        let sub = [label, d.kind.as_str()]
+            .into_iter()
+            .filter(|part| !part.is_empty())
+            .collect::<Vec<_>>()
+            .join(", ");
         div()
             .flex()
             .flex_col()

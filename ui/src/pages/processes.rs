@@ -526,6 +526,7 @@ impl Processes {
 
     fn header_row(&self, shown: &[&Column], by: Sort, cx: &mut Context<Self>) -> Div {
         div()
+            .w_full()
             .flex()
             .flex_none()
             .items_center()
@@ -889,7 +890,9 @@ impl Render for Processes {
                             None => cell.flex_1().min_w(px(140.)),
                         };
                         if right {
-                            cell = cell.justify_end();
+                            cell = cell.justify_end().pr_1();
+                        } else {
+                            cell = cell.pl_1();
                         }
                         if col == Col::Name {
                             let indent = if mode == Mode::Tree {
@@ -971,6 +974,7 @@ impl Render for Processes {
                         .id(row_id)
                         .role(Role::Button)
                         .aria_label(aria)
+                        .w_full()
                         .flex()
                         .items_center()
                         .h(px(ROW_HEIGHT))
