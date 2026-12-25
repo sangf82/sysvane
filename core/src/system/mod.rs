@@ -1,3 +1,4 @@
+pub mod hotplug;
 pub mod install;
 pub mod log;
 pub mod mode;

@@ -1,6 +1,6 @@
 # SysVane
 
-A very low-RAM, tray-first Windows app for hardware monitoring, displays, peripherals, RGB, fans, and AIO LCD screens — replacing ASUS Armoury Crate and vendor device suites. Licensed under [AGPL-3.0](LICENSE); see [third-party notices](THIRD-PARTY-NOTICES.md).
+A very low-RAM, tray-first Windows app for hardware monitoring, displays, peripherals, RGB, fans, and AIO LCD screens — replacing ASUS Armoury Crate and vendor device suites. Copyright (c) 2026 sangf82. Licensed under [AGPL-3.0-or-later](LICENSE); see [third-party notices](THIRD-PARTY-NOTICES.md).
 
 **Status:** Monitoring, installer/auto-update, DDC/CI monitor control, Thermalright Levita Vision LCD, and M6 RGB (OpenRGB CLI + `TakeControl`/`Restore`) are implemented (`M0`–`M6`). M7 Fan safety logic (`SafeDuty`) is compiled without UI wiring yet. See [docs/plan.md](docs/plan.md) and [docs/handoff.md](docs/handoff.md).
 

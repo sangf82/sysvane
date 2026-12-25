@@ -1,13 +1,12 @@
-//! Per-module settings in `%ProgramData%\SysVane\config\<name>.toml`. The file is data from disk, so a
+//! Per-module settings in `<data_dir>\config\<name>.toml` (`%ProgramData%\SysVane` when elevated,
+//! `%LOCALAPPDATA%\SysVane` otherwise). The file is data from disk, so a
 //! missing, unreadable or malformed one gives the default and a log line; modules still validate the values.
 
 use serde::{Serialize, de::DeserializeOwned};
 use std::path::{Path, PathBuf};
 
 pub fn dir() -> PathBuf {
-    let base = std::env::var_os("ProgramData")
-        .map_or_else(|| PathBuf::from(r"C:\ProgramData"), PathBuf::from);
-    base.join("SysVane").join("config")
+    crate::system::trust::data_dir().join("config")
 }
 
 pub fn load<T: DeserializeOwned + Default>(path: &Path) -> T {

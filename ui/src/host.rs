@@ -25,8 +25,9 @@ fn real_dir(path: &Path) -> Result<(), String> {
 
 /// Opens the core's log folder in Explorer. A link in its place is refused.
 #[allow(dead_code)] // For the Settings page.
-pub fn open_log_folder() -> Result<(), String> {
-    let data = env_dir("ProgramData", r"C:\ProgramData").join("SysVane");
+pub fn open_log_folder(admin: bool) -> Result<(), String> {
+    // `admin` is `Host.admin`: a core without rights keeps its data under the user.
+    let data = sysvane_wire::data_dir(admin);
     real_dir(&data)?;
     let logs = data.join("logs");
     real_dir(&logs)?;

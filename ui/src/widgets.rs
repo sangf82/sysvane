@@ -355,10 +355,11 @@ impl HeldSlider {
                     let value = v.end().round() as i64;
                     let ticket = this.held.release(value, this.epoch.elapsed());
                     this.error = None;
-                    let reply = this
-                        .store
-                        .read(cx)
-                        .send(device, control, ControlValue::Int(value));
+                    let reply = this.store.read(cx).send(
+                        device.clone(),
+                        control.clone(),
+                        ControlValue::Int(value),
+                    );
                     cx.spawn_in(window, async move |this, cx| {
                         let result = reply.await;
                         let _ = this.update_in(cx, |this, window, cx| {
