@@ -251,6 +251,7 @@ pub struct RogOmniDriver<B: HidEnumerator + 'static> {
     query_budget: Duration,
     job_budget: Duration,
     drain_stale: bool,
+    pairs_ok: bool,
     last_ok: bool,
     clock: Box<dyn Fn() -> u64 + Send>,
 }
@@ -351,6 +352,7 @@ pub fn driver_entry(bus: impl HidEnumerator + Clone + 'static) -> DriverEntry {
             query_budget: QUERY_BUDGET,
             job_budget: JOB_BUDGET,
             drain_stale: true,
+            pairs_ok: false,
             last_ok: false,
             clock: Box::new(unix_now_s),
         })]
@@ -544,11 +546,13 @@ impl<B: HidEnumerator + 'static> RogOmniDriver<B> {
         let budget = self.budget_for(job_deadline);
         let Some(col) = self.col_pairs.as_mut() else {
             self.pair_retry.schedule_failure(now);
+            self.pairs_ok = false;
             self.last_ok = false;
             return Err("receiver col01 (pairs) handle unavailable".into());
         };
         if budget.is_zero() {
             self.pair_retry.schedule_failure(now);
+            self.pairs_ok = false;
             self.last_ok = false;
             return Err("receiver pairs query deferred (budget exhausted)".into());
         }
@@ -561,6 +565,7 @@ impl<B: HidEnumerator + 'static> RogOmniDriver<B> {
                     self.col1_reopen.schedule_failure(now);
                 }
                 self.pair_retry.schedule_failure(now);
+                self.pairs_ok = false;
                 self.last_ok = false;
                 return Err(format!("receiver pairs query failed: {e}"));
             }
@@ -568,16 +573,19 @@ impl<B: HidEnumerator + 'static> RogOmniDriver<B> {
         let Some(bytes) = reply else {
             // Timeout / empty reply: do NOT claim Ok (#1).
             self.pair_retry.schedule_failure(now);
+            self.pairs_ok = false;
             self.last_ok = false;
             return Err("receiver pairs query timed out".into());
         };
         let Some(pids) = decode_pairs(&bytes) else {
             crate::system::log::error("rog_omni: malformed pair list reply");
             self.pair_retry.schedule_failure(now);
+            self.pairs_ok = false;
             self.last_ok = false;
             return Err("receiver returned malformed pair list".into());
         };
         self.pair_retry.schedule_after(now, self.pair_interval);
+        self.pairs_ok = true;
 
         let had_active = self.paired.values().any(|s| !s.unpaired);
         if pids.is_empty() && had_active {
@@ -1330,6 +1338,7 @@ impl<B: HidEnumerator + 'static> DeviceDriver for RogOmniDriver<B> {
             self.last_ok = false;
             return Err(err);
         }
+        self.last_ok = self.pairs_ok;
         Ok(())
     }
 
@@ -1588,6 +1597,7 @@ mod tests {
             query_budget: QUERY_BUDGET,
             job_budget: JOB_BUDGET,
             drain_stale,
+            pairs_ok: false,
             last_ok: false,
             clock: Box::new(|| 1_766_700_000),
         }
@@ -2584,14 +2594,33 @@ mod tests {
         if pids.contains(&PID_KERIS_II_ACE_A) || pids.contains(&PID_KERIS_II_ACE_B) {
             match open_logged(&bus, col3.as_ref().unwrap(), &SPEC_COL3_MOUSE, "col03") {
                 Ok(mut h3) => {
-                    match query_matching(&mut h3, &mouse_power_request(), 3, QUERY_BUDGET, true) {
-                        Ok(Some(raw)) => println!(
-                            "mouse_power raw[..16]=[{}] decoded={:?}",
-                            fmt_hex_16(&raw, false),
-                            decode_mouse_power(&raw)
-                        ),
-                        Ok(None) => println!("mouse_power: timeout/empty"),
-                        Err(e) => println!("mouse_power: error={e}"),
+                    let power = match query_matching(
+                        &mut h3,
+                        &mouse_power_request(),
+                        3,
+                        QUERY_BUDGET,
+                        true,
+                    ) {
+                        Ok(Some(raw)) => {
+                            let d = decode_mouse_power(&raw);
+                            println!(
+                                "mouse_power raw[..16]=[{}] decoded={d:?}",
+                                fmt_hex_16(&raw, false)
+                            );
+                            d
+                        }
+                        Ok(None) => {
+                            println!("mouse_power: timeout/empty");
+                            None
+                        }
+                        Err(e) => {
+                            println!("mouse_power: error={e}");
+                            None
+                        }
+                    };
+                    if !matches!(power, Some(PowerAnswer::Online { .. })) {
+                        println!("mouse_settings: skipped (mouse not online: {power:?})");
+                        return;
                     }
                     match query_matching(&mut h3, &mouse_profile_request(), 3, QUERY_BUDGET, true) {
                         Ok(Some(raw)) => println!(
@@ -2656,5 +2685,45 @@ mod tests {
         } else {
             println!("mouse_queries: skipped (Keris II Ace not in pair list)");
         }
+    }
+
+    #[test]
+    fn round4_reg1_reopen_kb_before_pair_retry_clears_error_immediately() {
+        let bus = FakeHid::default();
+        let cols = sample_collections();
+        let s1 = bus.add(cols[0].clone());
+        let s2 = bus.add(cols[1].clone());
+        let mut driver = make_driver(bus.clone(), &cols, false, false);
+
+        s1.lock()
+            .unwrap()
+            .reads
+            .push_back(Ok(pair_frame(&[PID_AZOTH])));
+        s2.lock()
+            .unwrap()
+            .reads
+            .push_back(Ok(kb_power_frame(80, false, 3)));
+        driver.start().unwrap();
+        assert!(driver.pairs_ok);
+        assert!(driver.clear_error());
+
+        // col02 temporarily disappears -> tick() fails and latches last_ok = false.
+        bus.remove(PATH_COL2);
+        driver.col_kb = None;
+        driver.col2_reopen.reset_due();
+        assert!(driver.tick().is_err());
+        assert!(!driver.clear_error());
+
+        // col02 comes back BEFORE pair_retry (60 s) is due -> error clears immediately on this tick!
+        let s2b = bus.add(cols[1].clone());
+        s2b.lock()
+            .unwrap()
+            .reads
+            .push_back(Ok(kb_power_frame(79, false, 3)));
+        driver.col2_reopen.reset_due();
+        assert!(!driver.pair_retry.is_due(Instant::now()));
+        assert!(driver.tick().is_ok());
+        assert!(driver.col_kb.is_some());
+        assert!(driver.clear_error());
     }
 }
