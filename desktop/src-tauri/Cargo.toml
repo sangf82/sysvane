@@ -3,6 +3,7 @@ name = "sysvane-ui"
 version.workspace = true
 description = "SysVane flyout and dashboard"
 edition.workspace = true
+license.workspace = true
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
