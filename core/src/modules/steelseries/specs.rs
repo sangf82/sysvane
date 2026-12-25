@@ -1,4 +1,4 @@
-// Based on Sapd/HeadsetControl (GPL-3.0-or-later)
+// Based on Sapd/HeadsetControl (GPL-3.0-only)
 // Repository: https://github.com/Sapd/HeadsetControl
 // Commit: 580e62d43a1f6bb9be0c2f90a589fc68a2ae6c25
 // License: GNU General Public License v3.0 (see COPYING in this directory).

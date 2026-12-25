@@ -30,8 +30,13 @@
     "targets": [
       "nsis"
     ],
+    "licenseFile": "../../LICENSE",
     "resources": {
-      "../../target/release/sysvane-core.exe": "sysvane-core.exe"
+      "../../target/release/sysvane-core.exe": "sysvane-core.exe",
+      "../../LICENSE": "LICENSE",
+      "../../THIRD-PARTY-NOTICES.md": "THIRD-PARTY-NOTICES.md",
+      "../../core/src/modules/steelseries/COPYING": "licenses/steelseries-COPYING",
+      "../../core/assets/pawnio/COPYING": "licenses/pawnio-COPYING"
     },
     "windows": {
       "nsis": {
