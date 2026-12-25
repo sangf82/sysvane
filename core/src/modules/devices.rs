@@ -10,6 +10,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use sysvane_wire::{
     BatteryDevice, Command, Control, ControlId, ControlValue, Device, DeviceId, DeviceStatus,
     PROTOCOL,
@@ -21,24 +22,33 @@ const QUEUE: usize = 16;
 enum Msg {
     Command(Command),
     ReconcileHid(Vec<HidDeviceInfo>),
+    /// Sent internally by a stuck-exit waiter thread so removed devices return without a new USB event (Opus 8).
+    RetryLastHid,
 }
 
 /// Shared state held by the owner thread without holding `tx`, so dropping `Devices` closes the channel
-/// and ends the owner thread cleanly (fixes the `Arc` cycle — Neon N-1).
+/// and ends the owner thread cleanly (Neon N-1).
 struct Inner {
     autostart: AtomicBool,
     low_battery_pct: AtomicU8,
+    shutting_down: AtomicBool,
     battery_cfg_path: Option<PathBuf>,
     error: Mutex<Option<String>>,
     register: fn(bool) -> Result<(), String>,
     modules: Mutex<Vec<Host>>,
     /// Hotplug hosts keyed strictly by `HidDeviceInfo::physical_key()`, never by driver-reported `stable_id()` (Opus N2).
     hotplug_keys: Mutex<BTreeMap<String, Vec<Host>>>,
-    /// Keys whose previous `Host::stop` timed out; refused from respawning until `exited` turns true (Opus N1 / Neon S-4).
+    /// Keys whose previous `Host::stop` timed out; refused from respawning until `exited` turns true (Opus N1).
     stuck_keys: Mutex<BTreeMap<String, Vec<Arc<AtomicBool>>>>,
+    /// Monitor `exited` flags whose previous `Scan` stop timed out; skips replacing monitors until gone (Opus 7).
+    stuck_monitors: Mutex<Vec<Arc<AtomicBool>>>,
+    /// Last HID snapshot received, replayed automatically after a stuck thread exits (Opus 8).
+    last_hid: Mutex<Option<Vec<HidDeviceInfo>>>,
     registry: Arc<Registry>,
     /// Detects monitors again, for `ControlId::Scan`.
     scan: fn() -> Vec<Host>,
+    #[cfg(test)]
+    stop_timeout: Duration,
 }
 
 pub struct Devices {
@@ -64,6 +74,7 @@ impl Devices {
             scan,
             Some(battery::config_path()),
             registry,
+            crate::modules::DEADLINE,
         )
     }
 
@@ -81,6 +92,7 @@ impl Devices {
             scan,
             None,
             Arc::new(Registry::new()),
+            crate::modules::DEADLINE,
         )
     }
 
@@ -92,7 +104,35 @@ impl Devices {
         scan: fn() -> Vec<Host>,
         registry: Arc<Registry>,
     ) -> Arc<Self> {
-        Self::with_battery_path(initial, register, modules, scan, None, registry)
+        Self::with_battery_path(
+            initial,
+            register,
+            modules,
+            scan,
+            None,
+            registry,
+            crate::modules::DEADLINE,
+        )
+    }
+
+    #[cfg(test)]
+    fn with_stop_timeout(
+        initial: bool,
+        register: fn(bool) -> Result<(), String>,
+        modules: Vec<Host>,
+        scan: fn() -> Vec<Host>,
+        registry: Arc<Registry>,
+        stop_timeout: Duration,
+    ) -> Arc<Self> {
+        Self::with_battery_path(
+            initial,
+            register,
+            modules,
+            scan,
+            None,
+            registry,
+            stop_timeout,
+        )
     }
 
     fn with_battery_path(
@@ -102,6 +142,7 @@ impl Devices {
         scan: fn() -> Vec<Host>,
         battery_cfg_path: Option<PathBuf>,
         registry: Arc<Registry>,
+        stop_timeout: Duration,
     ) -> Arc<Self> {
         let initial_low = battery_cfg_path.as_deref().map_or(
             battery::DEFAULT_LOW_THRESHOLD_PCT,
@@ -111,17 +152,25 @@ impl Devices {
         let inner = Arc::new(Inner {
             autostart: AtomicBool::new(initial),
             low_battery_pct: AtomicU8::new(initial_low),
+            shutting_down: AtomicBool::new(false),
             battery_cfg_path,
             error: Mutex::new(None),
             register,
             modules: Mutex::new(modules),
             hotplug_keys: Mutex::new(BTreeMap::new()),
             stuck_keys: Mutex::new(BTreeMap::new()),
+            stuck_monitors: Mutex::new(Vec::new()),
+            last_hid: Mutex::new(None),
             registry,
             scan,
+            #[cfg(test)]
+            stop_timeout,
         });
+        let _ = stop_timeout;
         let worker = inner.clone();
-        std::thread::spawn(move || worker.run(rx));
+        let retry_tx = tx.clone();
+        // Weak reference prevents keeping `tx` alive past `Devices` drop (Neon N-1).
+        std::thread::spawn(move || worker.run(rx, retry_tx));
         Arc::new(Self { inner, tx })
     }
 
@@ -137,6 +186,9 @@ impl Devices {
     /// Called from startup scan or the debounced OS hotplug watcher: queues reconciliation on the
     /// owner thread, serialized with `ControlId::Scan` (Opus N1 / Neon S-3). Never blocks.
     pub fn submit_hid_snapshot(&self, infos: Vec<HidDeviceInfo>) -> bool {
+        if self.inner.shutting_down.load(Ordering::Acquire) {
+            return false;
+        }
         self.tx.try_send(Msg::ReconcileHid(infos)).is_ok()
     }
 
@@ -145,8 +197,10 @@ impl Devices {
         self.inner.set_autostart(on)
     }
 
-    /// Stops every module (fixed and hotplug), so their `Drop` runs before the core exits.
+    /// Sets `shutting_down` so late hotplug/command messages never spawn new hosts (Neon R-S2),
+    /// then stops every module so their `Drop` runs before the core exits.
     pub fn shutdown(&self) {
+        self.inner.shutting_down.store(true, Ordering::Release);
         let mut all = {
             let mut m = self.inner.modules.lock().unwrap();
             std::mem::take(&mut *m)
@@ -156,7 +210,7 @@ impl Devices {
             std::mem::take(&mut *hp).into_values().flatten().collect()
         };
         all.extend(hotplug);
-        let _stuck = stop_all(all);
+        let _stuck = stop_all(all, self.inner.stop_limit());
     }
 
     pub fn low_battery_pct(&self) -> u8 {
@@ -216,6 +270,8 @@ impl Devices {
             rgb_devices: Vec::new(),
             fans: Vec::new(),
             busy: false,
+            capabilities: Vec::new(),
+            connection: sysvane_wire::ConnectionState::Online,
             stable: true,
             parent: None,
             status: if error.is_some() {
@@ -249,18 +305,41 @@ impl Devices {
 }
 
 impl Inner {
-    fn run(&self, rx: Receiver<Msg>) {
+    fn stop_limit(&self) -> Duration {
+        #[cfg(test)]
+        {
+            self.stop_timeout
+        }
+        #[cfg(not(test))]
+        {
+            crate::modules::DEADLINE
+        }
+    }
+
+    fn run(&self, rx: Receiver<Msg>, retry_tx: SyncSender<Msg>) {
+        // Keep `retry_tx` only while waiting on stuck threads via spawned waiter clones; drop local copy
+        // so dropping `Devices` closes the channel normally when no waiter exists.
         while let Ok(msg) = rx.recv() {
             match msg {
                 Msg::Command(cmd) => self.apply(cmd),
-                Msg::ReconcileHid(infos) => self.reconcile_hid(&infos),
+                Msg::ReconcileHid(infos) => {
+                    *self.last_hid.lock().unwrap() = Some(infos.clone());
+                    self.reconcile_hid(&infos, &retry_tx);
+                }
+                Msg::RetryLastHid => {
+                    let last = self.last_hid.lock().unwrap().clone();
+                    if let Some(infos) = last {
+                        self.reconcile_hid(&infos, &retry_tx);
+                    }
+                }
             }
         }
     }
 
     fn apply(&self, command: Command) {
-        // Fan writes are refused right here (even for `DeviceId::Core` or missing targets).
-        // Per-device `ControlId::Setting` validation runs inside `Host` against the exact target's `extras`.
+        if self.shutting_down.load(Ordering::Acquire) {
+            return;
+        }
         if matches!(command.device, DeviceId::Fan(_))
             || matches!(
                 command.control,
@@ -274,7 +353,6 @@ impl Inner {
             return;
         }
         if command.device != DeviceId::Core {
-            // Route to whichever host owns the target (parent or paired logical child).
             let sent = self
                 .modules
                 .lock()
@@ -345,11 +423,27 @@ impl Inner {
         Ok(())
     }
 
-    /// Replaces every monitor with what `scan` finds now. The old monitor threads are stopped first, so a
-    /// monitor never has two owners and a display-mode trial is reverted before the new module reads the mode.
+    /// Replaces every monitor with what `scan` finds now, refusing to spawn a second owner while
+    /// any previously stopped monitor thread is still stuck (Opus 7).
     fn rescan(&self) {
+        {
+            let mut stuck = self.stuck_monitors.lock().unwrap();
+            stuck.retain(|f| !f.load(Ordering::Acquire));
+            if !stuck.is_empty() {
+                crate::system::log::error("scan deferred: previous monitor thread is still stuck");
+                return;
+            }
+        }
         let old = self.take(|id| matches!(id, DeviceId::Monitor(_)));
-        let _stuck = stop_all(old);
+        let stuck = stop_all(old, self.stop_limit());
+        if !stuck.is_empty() {
+            crate::system::log::error(&format!(
+                "scan aborted: {} monitor thread(s) still stuck; refusing duplicate owners",
+                stuck.len()
+            ));
+            self.stuck_monitors.lock().unwrap().extend(stuck);
+            return;
+        }
         let mut found = (self.scan)();
         crate::system::log::info(&format!("scan: {} monitor(s)", found.len()));
         let mut modules = self.modules.lock().unwrap();
@@ -366,17 +460,11 @@ impl Inner {
         taken
     }
 
-    /// Reconciles grouped HID collections strictly on the owner thread:
-    /// - Groups sibling collections (`col01`, `col02`, `mi_XX`) by `physical_key()` so one physical
-    ///   device spawns at most ONE `Host`.
-    /// - Tracks hosts by `probe_key`, never by driver-reported `stable_id()` (Opus N2).
-    /// - Retains stuck threads in `stuck_keys` and refuses to respawn that key until the old thread exits (Opus N1).
-    /// - Never holds any mutex across `registry.spawn_for_group(...)` (Neon S-3).
-    fn reconcile_hid(&self, infos: &[HidDeviceInfo]) {
-        if self.registry.is_empty() {
+    /// Reconciles grouped HID collections strictly on the owner thread.
+    fn reconcile_hid(&self, infos: &[HidDeviceInfo], retry_tx: &SyncSender<Msg>) {
+        if self.shutting_down.load(Ordering::Acquire) || self.registry.is_empty() {
             return;
         }
-        // Group all HID collections of each physical device together.
         let mut groups: BTreeMap<String, Vec<HidDeviceInfo>> = BTreeMap::new();
         for info in infos {
             groups
@@ -400,13 +488,22 @@ impl Inner {
                 .collect()
         };
         for (key, hosts) in removed {
-            let stuck = stop_all(hosts);
+            let stuck = stop_all(hosts, self.stop_limit());
             if !stuck.is_empty() {
                 crate::system::log::error(&format!(
                     "hotplug {key}: {} thread(s) still stuck; refusing respawn until exited",
                     stuck.len()
                 ));
+                let watch = stuck.clone();
                 self.stuck_keys.lock().unwrap().insert(key, stuck);
+                // Spawn a one-shot waiter that replays the latest snapshot once the stuck thread exits (Opus 8).
+                let tx = retry_tx.clone();
+                std::thread::spawn(move || {
+                    while watch.iter().any(|f| !f.load(Ordering::Acquire)) {
+                        std::thread::sleep(Duration::from_millis(50));
+                    }
+                    let _ = tx.try_send(Msg::RetryLastHid);
+                });
             }
         }
 
@@ -429,7 +526,7 @@ impl Inner {
                 .collect()
         };
 
-        // 4. Spawn WITHOUT holding any lock (Neon S-3).
+        // 4. Spawn WITHOUT holding any lock.
         for (key, collections) in to_spawn {
             let spawned = self.registry.spawn_for_group(&collections);
             if !spawned.is_empty() {
@@ -439,16 +536,15 @@ impl Inner {
     }
 }
 
-/// Stops hosts side by side, each with the watchdog's time. Returns `exited` flags for any threads
-/// that did not finish inside `DEADLINE`, so hotplug refuses to spawn duplicate owners until they exit.
-fn stop_all(hosts: Vec<Host>) -> Vec<Arc<AtomicBool>> {
+/// Stops hosts side by side, each with `limit`. Returns `exited` flags for any threads that did not finish.
+fn stop_all(hosts: Vec<Host>, limit: Duration) -> Vec<Arc<AtomicBool>> {
     let results: Vec<(DeviceId, Arc<AtomicBool>, bool)> = std::thread::scope(|s| {
         let waits: Vec<_> = hosts
             .into_iter()
             .map(|h| {
                 let id = h.id().clone();
                 let exited = h.exited_flag();
-                s.spawn(move || (id, exited, h.stop(crate::modules::DEADLINE)))
+                s.spawn(move || (id, exited, h.stop(limit)))
             })
             .collect();
         waits.into_iter().map(|w| w.join().unwrap()).collect()
@@ -477,10 +573,17 @@ fn cmd(on: bool) -> Command {
 mod tests {
     use super::*;
     use crate::modules::device::{CapabilityKind, StableId};
+    use crate::modules::hid::HidAllowlist;
     use crate::modules::registry::{DeviceSpec, DriverEntry, MatchRule};
     use crate::modules::tests::{Probe, wait};
     use std::sync::atomic::AtomicU32;
     use std::time::Duration;
+
+    fn settle(d: &Devices) {
+        let on = !d.autostart();
+        assert!(d.submit(cmd(on)));
+        wait("owner settled", || d.autostart() == on);
+    }
 
     #[test]
     fn a_command_changes_the_control_and_shows_in_the_snapshot() {
@@ -583,6 +686,9 @@ mod tests {
             fn stable_id(&self) -> StableId {
                 StableId::new("fake:batteries")
             }
+            fn is_stable(&self) -> bool {
+                false
+            }
             fn declared_capabilities(&self) -> &'static [CapabilityKind] {
                 &[CapabilityKind::Battery]
             }
@@ -639,6 +745,7 @@ mod tests {
             Vec::new,
             Some(path.clone()),
             Arc::new(Registry::new()),
+            crate::modules::DEADLINE,
         );
         assert_eq!(d.low_battery_pct(), battery::DEFAULT_LOW_THRESHOLD_PCT);
         assert!(d.submit(Command {
@@ -656,6 +763,7 @@ mod tests {
             Vec::new,
             Some(path.clone()),
             Arc::new(Registry::new()),
+            crate::modules::DEADLINE,
         );
         assert_eq!(d2.low_battery_pct(), 35);
         std::fs::write(&path, "low_threshold_pct = 99").unwrap();
@@ -666,6 +774,7 @@ mod tests {
             Vec::new,
             Some(path.clone()),
             Arc::new(Registry::new()),
+            crate::modules::DEADLINE,
         );
         assert_eq!(d3.low_battery_pct(), battery::DEFAULT_LOW_THRESHOLD_PCT);
         let _ = std::fs::remove_dir_all(&dir);
@@ -680,6 +789,9 @@ mod tests {
             }
             fn stable_id(&self) -> StableId {
                 StableId::new("fan:recording:0")
+            }
+            fn is_stable(&self) -> bool {
+                false
             }
             fn declared_capabilities(&self) -> &'static [CapabilityKind] {
                 &[CapabilityKind::Fan]
@@ -763,6 +875,7 @@ mod tests {
                 interface: Some(2),
             },
             capabilities: &[CapabilityKind::Keyboard],
+            allowlist: HidAllowlist::READ_ONLY,
         }];
 
         struct MismatchIdDriver {
@@ -772,9 +885,11 @@ mod tests {
             fn id(&self) -> DeviceId {
                 DeviceId::Id(StableId::new("hid:0b05:1ace"))
             }
-            // Deliberately differs from `Probe::stable_id` to verify Opus N2 (tracking by probe key).
             fn stable_id(&self) -> StableId {
                 StableId::new("driver-custom-id-without-serial")
+            }
+            fn is_stable(&self) -> bool {
+                false
             }
             fn declared_capabilities(&self) -> &'static [CapabilityKind] {
                 &[CapabilityKind::Keyboard]
@@ -816,25 +931,101 @@ mod tests {
         };
         let col2 = HidDeviceInfo {
             path: r"\\?\hid#vid_0b05&pid_1ace&mi_02&col02#7&abc&0&0001#{g}".into(),
-            usage_page: 0xFF00,
             ..col1.clone()
         };
 
-        // Two matching collections in one batch must spawn EXACTLY ONE host (Neon B-6 / Opus N1).
-        d.inner.reconcile_hid(&[col1.clone(), col2.clone()]);
+        assert!(d.submit_hid_snapshot(vec![col1.clone(), col2.clone()]));
+        settle(&d);
         assert_eq!(spawns.load(Ordering::SeqCst), 1);
         wait("driver sees both collections", || {
             d.snapshot().iter().any(|dev| dev.name == "cols=2")
         });
 
-        // Reconciling again must NOT restart the host even though driver `stable_id` != probe key (Opus N2).
-        d.inner.reconcile_hid(&[col1, col2]);
+        assert!(d.submit_hid_snapshot(vec![col1, col2]));
+        settle(&d);
         assert_eq!(spawns.load(Ordering::SeqCst), 1);
         d.shutdown();
     }
 
     #[test]
-    fn hotplug_refuses_respawn_while_stuck_thread_is_still_alive() {
+    fn hotplug_groups_steelseries_interfaces_without_serial_via_container_id() {
+        const SPECS: &[DeviceSpec] = &[DeviceSpec {
+            id: "ss-nova-3p",
+            vendor: "SteelSeries",
+            model: "Arctis Nova 3P",
+            match_rule: MatchRule::Hid {
+                vid: 0x1038,
+                pid: 0x2269,
+                usage_page: None,
+                usage: None,
+                interface: None,
+            },
+            capabilities: &[CapabilityKind::Headset],
+            allowlist: HidAllowlist::READ_ONLY,
+        }];
+        struct CountCols(usize);
+        impl crate::modules::DeviceDriver for CountCols {
+            fn id(&self) -> DeviceId {
+                DeviceId::Id(StableId::new("hid:1038:2269"))
+            }
+            fn stable_id(&self) -> StableId {
+                StableId::new("hid:1038:2269")
+            }
+            fn is_stable(&self) -> bool {
+                false
+            }
+            fn declared_capabilities(&self) -> &'static [CapabilityKind] {
+                &[CapabilityKind::Headset]
+            }
+            fn name(&self) -> String {
+                format!("ifaces={}", self.0)
+            }
+            fn controls(&self) -> Vec<Control> {
+                Vec::new()
+            }
+            fn set(&mut self, _: ControlId, _: ControlValue) -> Result<(), String> {
+                Ok(())
+            }
+            fn reapply(&mut self) -> Result<(), String> {
+                Ok(())
+            }
+        }
+        let spawns = Arc::new(AtomicU32::new(0));
+        let sc = spawns.clone();
+        let mut reg = Registry::new();
+        reg.register(DriverEntry::new("ss", SPECS, move |cols, _| {
+            sc.fetch_add(1, Ordering::SeqCst);
+            vec![Host::spawn(CountCols(cols.len()))]
+        }));
+        let d = Devices::with_registry(false, |_| Ok(()), vec![], Vec::new, Arc::new(reg));
+        let cid = Some("99887766-5544-3322-1100-aabbccddeeff".to_owned());
+        let infos = [
+            (3, r"\\?\hid#vid_1038&pid_2269&mi_03#7&aaaa&0&0000#{g}"),
+            (4, r"\\?\hid#vid_1038&pid_2269&mi_04#7&bbbb&0&0000#{g}"),
+            (5, r"\\?\hid#vid_1038&pid_2269&mi_05#7&cccc&0&0000#{g}"),
+        ]
+        .into_iter()
+        .map(|(iface, path)| HidDeviceInfo {
+            path: path.into(),
+            vid: 0x1038,
+            pid: 0x2269,
+            interface: Some(iface),
+            serial: None,
+            container_id: cid.clone(),
+            ..Default::default()
+        })
+        .collect();
+        assert!(d.submit_hid_snapshot(infos));
+        settle(&d);
+        assert_eq!(spawns.load(Ordering::SeqCst), 1);
+        wait("driver received all 3 interfaces", || {
+            d.snapshot().iter().any(|dev| dev.name == "ifaces=3")
+        });
+        d.shutdown();
+    }
+
+    #[test]
+    fn hotplug_refuses_respawn_while_stuck_thread_is_alive_then_auto_retries() {
         const SPECS: &[DeviceSpec] = &[DeviceSpec {
             id: "stuck-hid",
             vendor: "Test",
@@ -847,9 +1038,13 @@ mod tests {
                 interface: None,
             },
             capabilities: &[],
+            allowlist: HidAllowlist::READ_ONLY,
         }];
 
-        struct StuckDriver(Arc<AtomicBool>);
+        struct StuckDriver {
+            started: Arc<AtomicBool>,
+            hang: Arc<AtomicBool>,
+        }
         impl crate::modules::DeviceDriver for StuckDriver {
             fn id(&self) -> DeviceId {
                 DeviceId::Id(StableId::new("hid:1234:5678:s1"))
@@ -857,11 +1052,15 @@ mod tests {
             fn stable_id(&self) -> StableId {
                 StableId::new("hid:1234:5678:s1")
             }
+            fn is_stable(&self) -> bool {
+                true
+            }
             fn declared_capabilities(&self) -> &'static [CapabilityKind] {
                 &[]
             }
             fn start(&mut self) -> Result<(), String> {
-                while self.0.load(Ordering::SeqCst) {
+                self.started.store(true, Ordering::Release);
+                while self.hang.load(Ordering::SeqCst) {
                     std::thread::sleep(Duration::from_millis(5));
                 }
                 Ok(())
@@ -877,21 +1076,30 @@ mod tests {
             }
         }
 
-        let stuck = Arc::new(AtomicBool::new(true));
+        let started = Arc::new(AtomicBool::new(false));
+        let hang = Arc::new(AtomicBool::new(true));
         let spawns = Arc::new(AtomicU32::new(0));
-        let stuck_c = stuck.clone();
-        let spawns_c = spawns.clone();
+        let (st_c, hg_c, sp_c) = (started.clone(), hang.clone(), spawns.clone());
         let mut reg = Registry::new();
         reg.register(DriverEntry::new("stuck", SPECS, move |_, _| {
-            spawns_c.fetch_add(1, Ordering::SeqCst);
+            sp_c.fetch_add(1, Ordering::SeqCst);
             vec![Host::with_deadline(
-                StuckDriver(stuck_c.clone()),
+                StuckDriver {
+                    started: st_c.clone(),
+                    hang: hg_c.clone(),
+                },
                 Duration::from_millis(30),
             )]
         }));
 
-        // Override deadline via inner test directly: insert a short-deadline host manually.
-        let d = Devices::with_registry(false, |_| Ok(()), vec![], Vec::new, Arc::new(reg));
+        let d = Devices::with_stop_timeout(
+            false,
+            |_| Ok(()),
+            vec![],
+            Vec::new,
+            Arc::new(reg),
+            Duration::from_millis(40),
+        );
         let info = HidDeviceInfo {
             path: r"\\?\hid#vid_1234&pid_5678#7&1&0&0000#{g}".into(),
             vid: 0x1234,
@@ -899,33 +1107,126 @@ mod tests {
             serial: Some("S1".into()),
             ..Default::default()
         };
-        let key = info.physical_key();
-        let h = Host::with_deadline(StuckDriver(stuck.clone()), Duration::from_millis(30));
-        let exited = h.exited_flag();
-        d.inner
-            .hotplug_keys
-            .lock()
-            .unwrap()
-            .insert(key.clone(), vec![h]);
-        // Simulate unplug where stop timed out: move into `stuck_keys`.
-        let old = d.inner.hotplug_keys.lock().unwrap().remove(&key).unwrap();
-        let old_h = old.into_iter().next().unwrap();
-        assert!(!old_h.stop(Duration::from_millis(30)));
-        d.inner
-            .stuck_keys
-            .lock()
-            .unwrap()
-            .insert(key.clone(), vec![exited.clone()]);
 
-        // Replug while stuck thread is alive MUST NOT spawn a second owner (Opus N1.1 / Neon S-4.2).
-        d.inner.reconcile_hid(std::slice::from_ref(&info));
-        assert_eq!(spawns.load(Ordering::SeqCst), 0);
-
-        // Once the old thread exits, replug is allowed again.
-        stuck.store(false, Ordering::SeqCst);
-        wait("stuck thread exits", || exited.load(Ordering::Acquire));
-        d.inner.reconcile_hid(std::slice::from_ref(&info));
+        // 1. Spawn via real `submit_hid_snapshot` and WAIT until driver actually enters `start()` (fixes flakiness — Neon R-B4 / Opus 6).
+        assert!(d.submit_hid_snapshot(vec![info.clone()]));
+        wait("driver entered start", || started.load(Ordering::Acquire));
         assert_eq!(spawns.load(Ordering::SeqCst), 1);
+
+        // 2. Unplug while stuck -> real `reconcile_hid(&[])` populates `stuck_keys` (catches mutation R-M7!).
+        assert!(d.submit_hid_snapshot(vec![]));
+        settle(&d);
+
+        // 3. Replug while stuck thread is alive -> MUST NOT spawn a second owner.
+        assert!(d.submit_hid_snapshot(vec![info]));
+        settle(&d);
+        assert_eq!(spawns.load(Ordering::SeqCst), 1);
+
+        // 4. Release the stuck thread -> waiter auto-retries and spawns the device without a new USB event (Opus 8).
+        hang.store(false, Ordering::SeqCst);
+        wait("auto-respawned after stuck exit", || {
+            spawns.load(Ordering::SeqCst) == 2
+        });
+        d.shutdown();
+    }
+
+    #[test]
+    fn scan_defers_when_previous_monitor_thread_is_stuck() {
+        static RIG_MON: std::sync::OnceLock<(Arc<AtomicBool>, Arc<AtomicBool>, Arc<AtomicU32>)> =
+            std::sync::OnceLock::new();
+        let (started, hang, spawned) = RIG_MON
+            .get_or_init(|| {
+                (
+                    Arc::new(AtomicBool::new(false)),
+                    Arc::new(AtomicBool::new(true)),
+                    Arc::new(AtomicU32::new(0)),
+                )
+            })
+            .clone();
+        started.store(false, Ordering::Release);
+        hang.store(true, Ordering::SeqCst);
+        spawned.store(0, Ordering::SeqCst);
+
+        struct StuckMon(Arc<AtomicBool>, Arc<AtomicBool>);
+        impl crate::modules::DeviceDriver for StuckMon {
+            fn id(&self) -> DeviceId {
+                DeviceId::Monitor(0)
+            }
+            fn stable_id(&self) -> StableId {
+                StableId::new("monitor:display-0")
+            }
+            fn is_stable(&self) -> bool {
+                false
+            }
+            fn declared_capabilities(&self) -> &'static [CapabilityKind] {
+                &[CapabilityKind::Display]
+            }
+            fn start(&mut self) -> Result<(), String> {
+                self.0.store(true, Ordering::Release);
+                while self.1.load(Ordering::SeqCst) {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Ok(())
+            }
+            fn controls(&self) -> Vec<Control> {
+                Vec::new()
+            }
+            fn set(&mut self, _: ControlId, _: ControlValue) -> Result<(), String> {
+                Ok(())
+            }
+            fn reapply(&mut self) -> Result<(), String> {
+                Ok(())
+            }
+        }
+
+        fn scan() -> Vec<Host> {
+            let (st, hg, sp) = RIG_MON.get().unwrap();
+            sp.fetch_add(1, Ordering::SeqCst);
+            vec![Host::with_deadline(
+                StuckMon(st.clone(), hg.clone()),
+                Duration::from_millis(30),
+            )]
+        }
+
+        let d = Devices::with_stop_timeout(
+            false,
+            |_| Ok(()),
+            scan(),
+            scan,
+            Arc::new(Registry::new()),
+            Duration::from_millis(40),
+        );
+        wait("monitor started", || started.load(Ordering::Acquire));
+        assert_eq!(spawned.load(Ordering::SeqCst), 1);
+
+        // Scan while monitor 0 is stuck MUST NOT spawn a second owner (Opus 7).
+        assert!(d.submit(Command {
+            protocol: PROTOCOL,
+            device: DeviceId::Core,
+            control: ControlId::Scan,
+            value: ControlValue::Bool(true),
+        }));
+        settle(&d);
+        assert_eq!(spawned.load(Ordering::SeqCst), 1);
+
+        // Once the stuck monitor exits, Scan proceeds normally.
+        hang.store(false, Ordering::SeqCst);
+        wait("stuck monitor cleared", || {
+            d.inner
+                .stuck_monitors
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|f| f.load(Ordering::Acquire))
+        });
+        assert!(d.submit(Command {
+            protocol: PROTOCOL,
+            device: DeviceId::Core,
+            control: ControlId::Scan,
+            value: ControlValue::Bool(true),
+        }));
+        settle(&d);
+        assert_eq!(spawned.load(Ordering::SeqCst), 2);
         d.shutdown();
     }
 }

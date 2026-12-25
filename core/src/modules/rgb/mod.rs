@@ -250,14 +250,23 @@ impl<B: Backend, C: Conflicts> Rgb<B, C> {
             }
         }
         if report.dynamic_lighting == DynamicLightingState::On {
-            match self.conflicts.set_dynamic_lighting(false) {
-                Ok(()) => {
-                    self.cfg.disabled_dynamic_lighting = true;
+            // Persist flag BEFORE turning Dynamic Lighting off so a crash/kill never forgets it (Opus 2).
+            let added_dl = !self.cfg.disabled_dynamic_lighting;
+            if added_dl {
+                self.cfg.disabled_dynamic_lighting = true;
+                if let Err(e) = self.save() {
+                    self.cfg.disabled_dynamic_lighting = false;
+                    first.get_or_insert(e);
+                    first_err(&mut first, self.refresh_blockers().map(|_| ()));
+                    return first.map_or(Ok(()), Err);
+                }
+            }
+            if let Err(e) = self.conflicts.set_dynamic_lighting(false) {
+                if added_dl {
+                    self.cfg.disabled_dynamic_lighting = false;
                     first_err(&mut first, self.save());
                 }
-                Err(e) => {
-                    first.get_or_insert(e);
-                }
+                first.get_or_insert(e);
             }
         }
         first_err(&mut first, self.refresh_blockers().map(|_| ()));
@@ -478,6 +487,10 @@ impl<B: Backend, C: Conflicts> DeviceDriver for Rgb<B, C> {
 
     fn stable_id(&self) -> StableId {
         StableId::new("openrgb:service")
+    }
+
+    fn is_stable(&self) -> bool {
+        true
     }
 
     fn declared_capabilities(&self) -> &'static [CapabilityKind] {
@@ -1000,10 +1013,44 @@ mod tests {
             ["LightingService"],
             "service persisted before stop must stay saved when outcome is uncertain (Opus N4)"
         );
+        // Reverting while STOP_PENDING must FAIL and KEEP the service saved (Opus 2).
+        let err = m
+            .set(ControlId::TakeControl, ControlValue::Bool(false))
+            .unwrap_err();
+        assert!(err.contains("still stopping"), "{err}");
+        assert_eq!(saved(&dir).stopped_services, ["LightingService"]);
+        // Once the service finishes stopping, Revert restarts it and clears `rgb.toml`.
+        {
+            let mut s = conflicts.state();
+            s.stop_pending.clear();
+            s.running_services.clear();
+        }
         m.set(ControlId::TakeControl, ControlValue::Bool(false))
             .unwrap();
-        assert_eq!(conflicts.state().started_calls, ["LightingService"]);
+        assert_eq!(
+            conflicts.state().started_calls.last().map(String::as_str),
+            Some("LightingService")
+        );
+        assert!(
+            conflicts
+                .state()
+                .running_services
+                .contains(&"LightingService".into())
+        );
         assert!(saved(&dir).stopped_services.is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn dynamic_lighting_is_persisted_before_disabling_and_reverted_on_failure() {
+        let (mut m, _b, conflicts, dir) = rig("dl-order", &[]);
+        conflicts.state().dynamic_lighting = DynamicLightingState::On;
+        conflicts.state().fail_dl = true;
+        let err = m
+            .set(ControlId::TakeControl, ControlValue::Bool(true))
+            .unwrap_err();
+        assert!(err.contains("Dynamic Lighting"), "{err}");
+        assert!(!saved(&dir).disabled_dynamic_lighting);
         let _ = std::fs::remove_dir_all(dir);
     }
 

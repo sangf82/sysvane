@@ -2,18 +2,20 @@
 //! and `Host`.
 //!
 //! What IS enforced by the Rust type system (cannot be bypassed by safe code):
-//! - Fan writes require `FanWriteToken` (no production constructor under D-8).
-//! - HID outbound transfers go through `GuardedHid` + `HidAllowlist`.
-//! - Monitor DDC writes require `vcp::WriteToken` (created only in `vcp::write`).
-//! - LCD USB sends require `frame::SendToken` (created only in `frame::Guarded`).
+//! - `FanWriteBackend` writes require `FanWriteToken` (no production constructor under D-8).
+//! - HID outbound transfers go through `GuardedHid` bound to `DeviceSpec::allowlist` (multi-byte `prefix`).
+//! - Monitor DDC writes require `vcp::WriteToken` carrying the validated `(code, value)`.
+//! - LCD USB sends require `frame::SendToken` carrying the validated byte slice.
 //!
-//! What is enforced at runtime here (filters UI/pipe commands and sanitized snapshots):
-//! - `guard_command` rejects fan writes and undeclared/read-only/out-of-range `ControlId::Setting`.
+//! What is enforced at runtime here:
+//! - `guard_command` rejects fan writes (including `ControlId::Setting` on any target with `Fan`)
+//!   and undeclared/read-only/out-of-range `ControlId::Setting`.
 //! - `sanitize_fans`, `sanitize_batteries`, `sanitize_lighting` keep snapshots consistent.
 //!
-//! Convention / code-review only: a driver calling `windows-sys` directly outside the shared
-//! transports, or mutating hardware inside `start`/`tick`/`reapply`/`Drop` without going through
-//! the guarded transport tokens above.
+//! Convention / code-review only (cannot be prevented by types alone):
+//! - `HidCommandRule::read_query` is declared by the driver author; reviewers MUST verify it against `source`.
+//! - A driver calling `windows-sys` directly outside the shared transports, or misdeclaring capabilities.
+//! - HID-controlled fans do not go through `FanWriteToken`.
 
 use crate::modules::battery;
 use crate::modules::device::CapabilityKind;
@@ -55,7 +57,9 @@ pub fn guard_command(
     Ok(())
 }
 
-/// Controls known to target lighting/display/peripheral state rather than fan curves or speeds.
+/// Controls known to target lighting/display state rather than fan curves or speeds.
+/// `ControlId::Setting(_)` is intentionally excluded so a fan-capable device cannot receive
+/// e.g. `Setting("pump_speed")` while D-8 is active (Opus 5).
 fn is_explicitly_non_fan_control(control: &ControlId) -> bool {
     matches!(
         control,
@@ -65,7 +69,6 @@ fn is_explicitly_non_fan_control(control: &ControlId) -> bool {
             | ControlId::RgbZone
             | ControlId::Brightness
             | ControlId::Contrast
-            | ControlId::Setting(_)
     )
 }
 
@@ -97,11 +100,12 @@ pub fn guard_setting_command(
             };
             let min = spec.min.unwrap_or(0);
             let max = spec.max.unwrap_or(100);
-            let step = spec.step.unwrap_or(1).max(1);
-            if v < min || v > max {
+            let step = spec.step.unwrap_or(1).max(1) as u64;
+            if min > max || v < min || v > max {
                 return Err(format!("setting {key:?} must be between {min} and {max}"));
             }
-            if (v - min) % step != 0 {
+            // `abs_diff` avoids signed overflow when `min == i64::MIN` and `v >= 0` (Neon R-N1).
+            if v.abs_diff(min) % step != 0 {
                 return Err(format!(
                     "setting {key:?} must advance in steps of {step} from {min}"
                 ));
@@ -275,6 +279,46 @@ mod tests {
             )
             .is_ok()
         );
+        // `ControlId::Setting` on a target declaring `Fan` MUST be refused (Opus 5).
+        let pump_key = SettingKey::new("pump_speed");
+        let pump_extra = [Extra::range(
+            pump_key.clone(),
+            "pump_speed",
+            0,
+            100,
+            1,
+            Some("%"),
+            false,
+        )];
+        assert!(
+            guard_command(
+                &DeviceId::Fake,
+                &[CapabilityKind::Fan, CapabilityKind::Lighting],
+                &pump_extra,
+                &ControlId::Setting(pump_key),
+                &ControlValue::Int(50),
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn guard_setting_handles_extreme_i64_bounds_without_overflow() {
+        let extras = [
+            Extra::range(
+                SettingKey::new("wide"),
+                "wide",
+                i64::MIN,
+                i64::MAX,
+                2,
+                None,
+                false,
+            ),
+            Extra::range(SettingKey::new("inv"), "inv", 10, 5, 1, None, false),
+        ];
+        assert!(guard_setting_command(&extras, "wide", &ControlValue::Int(0)).is_ok());
+        assert!(guard_setting_command(&extras, "wide", &ControlValue::Int(i64::MIN)).is_ok());
+        assert!(guard_setting_command(&extras, "inv", &ControlValue::Int(7)).is_err());
     }
 
     #[test]

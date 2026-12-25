@@ -196,6 +196,8 @@ pub fn sample() -> Snapshot {
                 }],
                 write_denied_reason: None,
             }],
+            capabilities: vec![DeviceCapability::Display],
+            connection: ConnectionState::Online,
             stable: true,
             parent: None,
         }],
@@ -264,6 +266,8 @@ mod tests {
                                 | "ControlId"
                                 | "DeviceStatus"
                                 | "ExtraKind"
+                                | "DeviceCapability"
+                                | "ConnectionState"
                                 | "BatteryKind"
                                 | "ConnectionKind"
                                 | "BatteryStatus"
@@ -466,6 +470,27 @@ mod tests {
             ],
         );
         check_enum(
+            "DeviceCapability",
+            vec![
+                serde_json::to_value(DeviceCapability::Lighting).unwrap(),
+                serde_json::to_value(DeviceCapability::Fan).unwrap(),
+                serde_json::to_value(DeviceCapability::Display).unwrap(),
+                serde_json::to_value(DeviceCapability::Keyboard).unwrap(),
+                serde_json::to_value(DeviceCapability::Mouse).unwrap(),
+                serde_json::to_value(DeviceCapability::Headset).unwrap(),
+                serde_json::to_value(DeviceCapability::Lcd).unwrap(),
+                serde_json::to_value(DeviceCapability::Battery).unwrap(),
+            ],
+        );
+        check_enum(
+            "ConnectionState",
+            vec![
+                serde_json::to_value(ConnectionState::Online).unwrap(),
+                serde_json::to_value(ConnectionState::Sleeping).unwrap(),
+                serde_json::to_value(ConnectionState::Disconnected).unwrap(),
+            ],
+        );
+        check_enum(
             "BatteryKind",
             vec![
                 serde_json::to_value(BatteryKind::Keyboard).unwrap(),
@@ -552,6 +577,38 @@ mod tests {
             TICK.as_secs().to_string(),
             "TICK_S in wire.ts"
         );
+    }
+
+    #[test]
+    fn old_protocol_10_device_and_extra_json_still_deserializes() {
+        // Exact shape produced by `feat/wire-contract` commit `3977ee7` before new fields were added.
+        let old_extra = r#"{"code":98,"label":"volume","kind":"range","values":[]}"#;
+        let ex: Extra = serde_json::from_str(old_extra).unwrap();
+        assert_eq!((ex.code, ex.key, ex.read_only), (98, None, false));
+        assert!(ex.choices.is_empty());
+
+        let old_device = r#"{
+            "id":{"monitor":0},
+            "name":"AL258Q",
+            "model":null,
+            "status":"ok",
+            "error":null,
+            "controls":[],
+            "profiles":[],
+            "modes":[],
+            "presets":[],
+            "extras":[{"code":98,"label":"volume","kind":"range","values":[]}],
+            "cards":[],
+            "busy":false,
+            "rgb_devices":[],
+            "fans":[]
+        }"#;
+        let dev: Device = serde_json::from_str(old_device).unwrap();
+        assert_eq!(dev.id, DeviceId::Monitor(0));
+        assert!(!dev.stable);
+        assert_eq!(dev.parent, None);
+        assert!(dev.capabilities.is_empty());
+        assert_eq!(dev.connection, ConnectionState::Online);
     }
 
     #[test]

@@ -637,6 +637,10 @@ impl<T: Transport> DeviceDriver for Display<T> {
         StableId::new("usb:87ad:70db")
     }
 
+    fn is_stable(&self) -> bool {
+        true
+    }
+
     fn declared_capabilities(&self) -> &'static [CapabilityKind] {
         &[CapabilityKind::Lcd]
     }

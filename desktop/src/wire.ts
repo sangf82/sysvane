@@ -53,6 +53,10 @@ export type DeviceStatus = "ok" | "failed";
 
 export type ExtraKind = "range" | "list" | "toggle";
 
+export type DeviceCapability = "lighting" | "fan" | "display" | "keyboard" | "mouse" | "headset" | "lcd" | "battery";
+
+export type ConnectionState = "online" | "sleeping" | "disconnected";
+
 export type BatteryKind = "keyboard" | "mouse" | "headset" | "controller" | "other";
 
 export type ConnectionKind = "wireless24" | "bluetooth" | "wired" | "unknown";
@@ -217,6 +221,8 @@ export type Device = {
   busy: boolean;
   rgb_devices: RgbDevice[];
   fans: FanHeader[];
+  capabilities: DeviceCapability[];
+  connection: ConnectionState;
   stable: boolean;
   parent: DeviceId | null;
 };

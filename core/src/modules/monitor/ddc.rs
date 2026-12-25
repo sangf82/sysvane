@@ -192,14 +192,9 @@ impl Bus for Physical {
         Ok((clamp(current), clamp(max)))
     }
 
-    fn write_raw(
-        &mut self,
-        _token: super::vcp::WriteToken,
-        code: u8,
-        value: u16,
-    ) -> Result<(), String> {
-        // SAFETY: valid handle. `vcp::write` has checked the code and the value.
-        if unsafe { SetVCPFeature(self.handle, code, value.into()) } == 0 {
+    fn write_raw(&mut self, token: super::vcp::WriteToken) -> Result<(), String> {
+        // SAFETY: valid handle. `vcp::write` minted `token` with the validated code and value.
+        if unsafe { SetVCPFeature(self.handle, token.code(), token.value().into()) } == 0 {
             return Err(std::io::Error::last_os_error().to_string());
         }
         Ok(())

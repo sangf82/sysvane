@@ -44,6 +44,10 @@ impl DeviceDriver for Fake {
         StableId::new("fake:level")
     }
 
+    fn is_stable(&self) -> bool {
+        false
+    }
+
     fn declared_capabilities(&self) -> &'static [CapabilityKind] {
         &[]
     }

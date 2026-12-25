@@ -595,6 +595,9 @@ mod tests {
         fn stable_id(&self) -> crate::modules::device::StableId {
             crate::modules::device::StableId::new("fan:fake:0")
         }
+        fn is_stable(&self) -> bool {
+            false
+        }
         fn declared_capabilities(&self) -> &'static [crate::modules::device::CapabilityKind] {
             &[crate::modules::device::CapabilityKind::Fan]
         }

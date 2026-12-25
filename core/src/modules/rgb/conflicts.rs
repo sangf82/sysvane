@@ -5,7 +5,9 @@
 use std::ptr::null;
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{
-    ERROR_MORE_DATA, ERROR_SERVICE_ALREADY_RUNNING, ERROR_SERVICE_DOES_NOT_EXIST,
+    ERROR_ACCESS_DENIED, ERROR_DEPENDENT_SERVICES_RUNNING, ERROR_INVALID_HANDLE,
+    ERROR_INVALID_NAME, ERROR_INVALID_SERVICE_CONTROL, ERROR_MORE_DATA,
+    ERROR_SERVICE_ALREADY_RUNNING, ERROR_SERVICE_CANNOT_ACCEPT_CTRL, ERROR_SERVICE_DOES_NOT_EXIST,
     ERROR_SERVICE_NOT_ACTIVE, GetLastError,
 };
 use windows_sys::Win32::System::Registry::{
@@ -16,7 +18,7 @@ use windows_sys::Win32::System::Services::{
     OpenSCManagerW, OpenServiceW, QueryServiceStatus, SC_ENUM_PROCESS_INFO, SC_HANDLE,
     SC_MANAGER_CONNECT, SC_MANAGER_ENUMERATE_SERVICE, SERVICE_ACTIVE, SERVICE_CONTROL_STOP,
     SERVICE_QUERY_STATUS, SERVICE_RUNNING, SERVICE_START, SERVICE_STATUS, SERVICE_STOP,
-    SERVICE_STOPPED, SERVICE_WIN32, StartServiceW,
+    SERVICE_STOP_PENDING, SERVICE_STOPPED, SERVICE_WIN32, StartServiceW,
 };
 
 /// Services that hold an RGB bus while they run (research §1), matched by name, case-insensitive.
@@ -102,6 +104,23 @@ pub fn blocker_from(report: &Report) -> Option<String> {
 
 pub struct WinConflicts;
 
+/// Classifies `ControlService` failure codes: ONLY errors guaranteeing Windows refused the stop
+/// request before dispatching it are `NotAccepted`; everything else (including 1053
+/// `ERROR_SERVICE_REQUEST_TIMEOUT`) is treated as `Uncertain` so `rgb.toml` keeps the name (Opus 2).
+fn classify_control_service_err(name: &str, code: u32) -> StopError {
+    let msg = format!("cannot stop {name} (error {code})");
+    match code {
+        ERROR_ACCESS_DENIED
+        | ERROR_DEPENDENT_SERVICES_RUNNING
+        | ERROR_INVALID_HANDLE
+        | ERROR_INVALID_NAME
+        | ERROR_INVALID_SERVICE_CONTROL
+        | ERROR_SERVICE_CANNOT_ACCEPT_CTRL
+        | ERROR_SERVICE_DOES_NOT_EXIST => StopError::NotAccepted(msg),
+        _ => StopError::Uncertain(msg),
+    }
+}
+
 impl Conflicts for WinConflicts {
     fn scan(&self) -> Result<Report, String> {
         let mut services: Vec<String> = running_services()?
@@ -132,9 +151,7 @@ impl Conflicts for WinConflicts {
                     return if code == ERROR_SERVICE_NOT_ACTIVE {
                         Ok(())
                     } else {
-                        Err(StopError::NotAccepted(format!(
-                            "cannot stop {name} (error {code})"
-                        )))
+                        Err(classify_control_service_err(name, code))
                     };
                 }
                 let deadline = Instant::now() + STOP_WAIT;
@@ -162,8 +179,38 @@ impl Conflicts for WinConflicts {
     fn start_service(&self, name: &str) -> Result<(), String> {
         check_owned(name)?;
         with_service(name, SERVICE_START | SERVICE_QUERY_STATUS, |svc| {
-            // SAFETY: `svc` is open with SERVICE_START for the call; no argument vector is passed.
+            // SAFETY: `svc` is open with SERVICE_START and SERVICE_QUERY_STATUS for the call.
             unsafe {
+                let mut status: SERVICE_STATUS = std::mem::zeroed();
+                if QueryServiceStatus(svc, &mut status) == 0 {
+                    return Err(StopError::Uncertain(format!(
+                        "cannot read the state of {name}"
+                    )));
+                }
+                // If the service is still stopping (`SERVICE_STOP_PENDING`), wait until `SERVICE_STOPPED`
+                // before calling `StartServiceW` (Opus 2 — Microsoft "Starting a Service" guidance).
+                if status.dwCurrentState == SERVICE_STOP_PENDING {
+                    let deadline = Instant::now() + STOP_WAIT;
+                    loop {
+                        if Instant::now() >= deadline {
+                            return Err(StopError::Uncertain(format!(
+                                "{name} is still stopping; keep saved to restart later"
+                            )));
+                        }
+                        std::thread::sleep(Duration::from_millis(100));
+                        if QueryServiceStatus(svc, &mut status) == 0 {
+                            return Err(StopError::Uncertain(format!(
+                                "cannot read the state of {name}"
+                            )));
+                        }
+                        if status.dwCurrentState == SERVICE_STOPPED {
+                            break;
+                        }
+                        if status.dwCurrentState == SERVICE_RUNNING {
+                            return Ok(());
+                        }
+                    }
+                }
                 if StartServiceW(svc, 0, null()) != 0 {
                     return Ok(());
                 }
@@ -372,6 +419,8 @@ pub mod fake {
         /// Services whose stop fails definitely (`NotAccepted`) or with uncertain state (`Uncertain`).
         pub fail_stop: Vec<String>,
         pub fail_stop_uncertain: Vec<String>,
+        /// Services currently simulated as `SERVICE_STOP_PENDING` (cannot start until cleared — Opus 2).
+        pub stop_pending: Vec<String>,
         pub fail_start: Vec<String>,
         pub fail_dl: bool,
         pub fail_scan: bool,
@@ -422,8 +471,10 @@ pub mod fake {
             let mut s = self.state();
             s.stopped_calls.push(name.to_owned());
             if s.fail_stop_uncertain.iter().any(|n| n == name) {
-                // Simulate Windows accepting stop but taking >5 s so it finishes stopping afterwards.
-                s.running_services.retain(|n| n != name);
+                // Simulate Windows accepting stop and entering STOP_PENDING (finishing after 5 s).
+                if !s.stop_pending.iter().any(|n| n == name) {
+                    s.stop_pending.push(name.to_owned());
+                }
                 return Err(StopError::Uncertain(format!(
                     "{name} did not stop within 5 s (fake)"
                 )));
@@ -439,6 +490,11 @@ pub mod fake {
             check_owned(name)?;
             let mut s = self.state();
             s.started_calls.push(name.to_owned());
+            if s.stop_pending.iter().any(|n| n == name) {
+                return Err(format!(
+                    "{name} is still stopping; keep saved to restart later"
+                ));
+            }
             if s.fail_start.iter().any(|n| n == name) {
                 return Err(format!("cannot start {name} (fake)"));
             }
@@ -526,6 +582,22 @@ mod tests {
         assert!(fake.start_service("Dhcp").is_err());
         assert!(fake.state().stopped_calls.is_empty());
         assert!(fake.state().started_calls.is_empty());
+    }
+
+    #[test]
+    fn control_service_error_1053_is_classified_as_uncertain() {
+        assert!(matches!(
+            classify_control_service_err("LightingService", 1053),
+            StopError::Uncertain(_)
+        ));
+        assert!(matches!(
+            classify_control_service_err("LightingService", ERROR_ACCESS_DENIED),
+            StopError::NotAccepted(_)
+        ));
+        assert!(matches!(
+            classify_control_service_err("LightingService", 9999),
+            StopError::Uncertain(_)
+        ));
     }
 
     #[test]

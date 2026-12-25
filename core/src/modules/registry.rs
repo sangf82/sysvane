@@ -10,7 +10,7 @@
 
 use crate::modules::Host;
 use crate::modules::device::CapabilityKind;
-use crate::modules::hid::HidDeviceInfo;
+use crate::modules::hid::{HidAllowlist, HidDeviceInfo};
 
 /// How a dynamic HID driver identifies a physical device without running protocol commands.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -39,6 +39,7 @@ impl MatchRule {
 
 /// Static model data descriptor. Kept purely declarative so a new model sharing an existing protocol
 /// only adds data instead of branching inside `Host`, `Devices`, or `safety`.
+/// `allowlist` binds outbound HID command rules directly to the matched model spec (Opus 5).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DeviceSpec {
     pub id: &'static str,
@@ -46,6 +47,7 @@ pub struct DeviceSpec {
     pub model: &'static str,
     pub match_rule: MatchRule,
     pub capabilities: &'static [CapabilityKind],
+    pub allowlist: HidAllowlist,
 }
 
 /// Spawns one or more `Host`s for a physical HID device, receiving ALL sibling HID collections
@@ -160,6 +162,7 @@ mod tests {
                 CapabilityKind::Lighting,
                 CapabilityKind::Battery,
             ],
+            allowlist: HidAllowlist::READ_ONLY,
         },
         DeviceSpec {
             id: "steelseries-nova-3p",
@@ -173,6 +176,7 @@ mod tests {
                 interface: Some(3),
             },
             capabilities: &[CapabilityKind::Headset, CapabilityKind::Battery],
+            allowlist: HidAllowlist::READ_ONLY,
         },
     ];
 
@@ -194,6 +198,7 @@ mod tests {
             manufacturer: None,
             product: None,
             serial: Some("ABC123".into()),
+            container_id: None,
         }
     }
 

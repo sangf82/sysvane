@@ -31,6 +31,30 @@ pub enum DeviceStatus {
     Failed,
 }
 
+/// Capabilities a device driver can declare (D-6). Shared across `wire` and `core`.
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[serde(rename_all = "snake_case")]
+pub enum DeviceCapability {
+    Lighting,
+    Fan,
+    Display,
+    Keyboard,
+    Mouse,
+    Headset,
+    Lcd,
+    Battery,
+}
+
+/// Current link/power state of a physical or paired logical device.
+#[derive(Serialize, Deserialize, Clone, Copy, Default, PartialEq, Eq, Hash, Debug)]
+#[serde(rename_all = "snake_case")]
+pub enum ConnectionState {
+    #[default]
+    Online,
+    Sleeping,
+    Disconnected,
+}
+
 #[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
 pub struct Device {
     pub id: DeviceId,
@@ -57,9 +81,17 @@ pub struct Device {
     pub rgb_devices: Vec<RgbDevice>,
     /// Fan only: monitored fan headers and their read-only state. Empty for other devices.
     pub fans: Vec<FanHeader>,
+    /// Capabilities declared by this device or paired logical child.
+    #[serde(default)]
+    pub capabilities: Vec<DeviceCapability>,
+    /// Link/power state of this device (for wireless peripherals/receivers).
+    #[serde(default)]
+    pub connection: ConnectionState,
     /// True when this device's identity stays stable across restarts and port moves.
+    #[serde(default)]
     pub stable: bool,
     /// Parent device when this entry is a paired logical child (for example, a mouse behind a receiver).
+    #[serde(default)]
     pub parent: Option<DeviceId>,
 }
 
@@ -258,6 +290,7 @@ pub struct FanHeader {
 pub struct Extra {
     pub code: u8,
     /// Stable key for `ControlId::Setting(key)`; `None` for VCP monitor extras.
+    #[serde(default)]
     pub key: Option<SettingKey>,
     /// English key such as `sharpness` or `sidetone`; the UI translates it.
     pub label: String,
@@ -265,14 +298,20 @@ pub struct Extra {
     /// List (monitor VCP): the raw values the monitor declares, in its order. Empty for a range/toggle.
     pub values: Vec<u16>,
     /// List (peripheral setting): allowed text choices (e.g. `["flat", "bass"]` or `["125", "1000"]`).
+    #[serde(default)]
     pub choices: Vec<String>,
     /// Range bounds and step (inclusive). `None` when not a ranged peripheral setting.
+    #[serde(default)]
     pub min: Option<i64>,
+    #[serde(default)]
     pub max: Option<i64>,
+    #[serde(default)]
     pub step: Option<i64>,
     /// Optional unit shown in UI (`"%"`, `"min"`, `"DPI"`, `"Hz"`).
+    #[serde(default)]
     pub unit: Option<String>,
     /// True when the setting is displayed only; core refuses writes targeting it.
+    #[serde(default)]
     pub read_only: bool,
 }
 

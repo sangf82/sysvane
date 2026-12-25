@@ -1,33 +1,8 @@
 //! Core device framework types: capabilities, connection state, logical child devices (for wireless
 //! receivers carrying paired peripherals), and flat capability snapshots.
 
-pub use sysvane_wire::StableId;
 use sysvane_wire::{BatteryDevice, Extra, FanHeader, LcdCard, RgbDevice};
-
-/// Capabilities a device driver can declare (D-6). Shared services and safety gates key off these
-/// rather than vendor or driver names.
-#[allow(dead_code)] // shortcut: Keyboard/Mouse/Headset/Battery used by incoming ROG & SteelSeries drivers.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum CapabilityKind {
-    Lighting,
-    Fan,
-    Display,
-    Keyboard,
-    Mouse,
-    Headset,
-    Lcd,
-    Battery,
-}
-
-/// Current link/power state of a physical or paired logical device.
-#[allow(dead_code)] // shortcut: Sleeping/Disconnected used by incoming wireless drivers.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum ConnectionState {
-    #[default]
-    Online,
-    Sleeping,
-    Disconnected,
-}
+pub use sysvane_wire::{ConnectionState, DeviceCapability as CapabilityKind, StableId};
 
 /// A logical device owned by a parent `Host` thread (for example, a paired keyboard or mouse behind
 /// a single ROG Omni Receiver USB handle). Published in `Snapshot.devices` with `parent: Some(parent_id)`
@@ -44,6 +19,8 @@ pub struct LogicalDevice {
     pub extras: Vec<Extra>,
     /// Current control values for this child device (e.g. `Control { id: Setting("dpi"), value }`).
     pub controls: Vec<sysvane_wire::Control>,
+    /// Per-child RGB controllers (e.g. lighting on a paired keyboard or mouse).
+    pub rgb_devices: Vec<RgbDevice>,
 }
 
 /// Flat capability-grouped snapshot emitted by a `DeviceDriver` after each job/tick.

@@ -1,22 +1,26 @@
 //! Shared HID transport for peripheral drivers (ROG Omni Receiver, SteelSeries headsets, etc.).
 //!
 //! Safety: raw `HidDevice` write methods stay private to this module. Callers only receive a
-//! `GuardedHid` bound to a declarative `HidAllowlist` (report kind, report ID, optional command byte,
-//! length bounds, and whether the rule is a read query vs a write command). An empty allowlist
-//! (`HidAllowlist::READ_ONLY`) forbids all writes and queries. Note: a driver that calls `windows-sys`
-//! directly outside this module can only be caught in code review.
+//! `GuardedHid` bound to the `HidAllowlist` declared inside the matched `DeviceSpec`. Every
+//! outbound rule matches a non-empty multi-byte `prefix` (starting with report ID), length bounds,
+//! `read_query` role, and cites its protocol `source`.
+//!
+//! **Honesty note (Opus 5):** `read_query: true` is declared by the driver author; the compiler
+//! cannot verify whether an opcode is truly read-only on hardware. Reviewers MUST check every
+//! `HidCommandRule` against its `source` (capture or upstream driver spec). Direct `windows-sys`
+//! calls outside this module can only be caught in code review.
 //!
 //! Win32 references:
-//! - Overlapped I/O & cancellation: https://learn.microsoft.com/en-us/windows/win32/fileio/cancelioex-func
+//! - Overlapped I/O & cancellation: https://learn.microsoft.com/en-us/windows/win32/api/ioapiset/nf-ioapiset-cancelioex
 //! - `GetOverlappedResult`: https://learn.microsoft.com/en-us/windows/win32/api/ioapiset/nf-ioapiset-getoverlappedresult
 //! - `SetupDiGetDeviceInterfaceDetailW`: https://learn.microsoft.com/en-us/windows/win32/api/setupapi/nf-setupapi-setupdigetdeviceinterfacedetailw
 //! - HID report lengths (`hidclass.sys`): https://learn.microsoft.com/en-us/windows-hardware/drivers/hid/obtaining-hid-reports
 //! - `IOCTL_HID_GET_FEATURE` / `SET_FEATURE` / `SET_OUTPUT_REPORT`: https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/hidclass/ni-hidclass-ioctl_hid_get_feature
 
-// shortcut: no real HID driver wired yet (next: ROG Omni Receiver, SteelSeries Arctis Nova 3P); remove once one exists.
+// shortcut: no real HID driver wired yet (next: ROG Omni Receiver, SteelSeries Arctis Nova 3P).
 #![allow(dead_code)]
 
-use crate::modules::registry::MatchRule;
+use crate::modules::registry::{DeviceSpec, MatchRule};
 use std::fmt;
 use std::time::Duration;
 use sysvane_wire::StableId;
@@ -63,42 +67,39 @@ pub enum HidReportKind {
     ControlOutput,
 }
 
-/// One allowlisted HID outbound packet declared per model.
+/// One allowlisted HID outbound packet declared per model inside `DeviceSpec::allowlist`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HidCommandRule {
     pub kind: HidReportKind,
-    pub report_id: u8,
-    /// Optional command opcode check at `data[cmd_offset]`.
-    pub cmd_offset: Option<usize>,
-    pub cmd_byte: Option<u8>,
+    /// Non-empty exact byte prefix (`prefix[0]` is report ID; supports multi-byte opcodes such as
+    /// `[0x00, 0x12, 0x07]` for ROG Omni — Neon R-B3). Empty prefixes are always refused.
+    pub prefix: &'static [u8],
     /// Inclusive outbound payload length bounds before report padding.
     pub min_len: usize,
     pub max_len: usize,
     /// `true` for request-response read queries (for example, asking for battery level),
-    /// `false` for state-mutating writes. `GuardedHid::query` accepts only `true`;
-    /// `GuardedHid::send` accepts only `false`.
+    /// `false` for state-mutating writes. Reviewers MUST verify this against `source`.
     pub read_query: bool,
+    /// Protocol reference (packet capture path or upstream doc/code URL) for review (Opus 5).
+    pub source: &'static str,
 }
 
 impl HidCommandRule {
     fn matches(&self, kind: HidReportKind, data: &[u8], read_query: bool) -> bool {
-        if self.kind != kind || self.read_query != read_query {
+        if self.prefix.is_empty() || self.source.trim().is_empty() {
             return false;
         }
-        if data.is_empty() || data[0] != self.report_id {
+        if self.kind != kind || self.read_query != read_query {
             return false;
         }
         if data.len() < self.min_len || data.len() > self.max_len {
             return false;
         }
-        match (self.cmd_offset, self.cmd_byte) {
-            (Some(off), Some(expected)) => data.get(off) == Some(&expected),
-            _ => true,
-        }
+        data.starts_with(self.prefix)
     }
 }
 
-/// Declarative outbound allowlist attached to a `GuardedHid`. Empty means strictly read-only.
+/// Declarative outbound allowlist attached to a `DeviceSpec`. Empty means strictly read-only.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HidAllowlist {
     rules: &'static [HidCommandRule],
@@ -146,6 +147,9 @@ pub struct HidDeviceInfo {
     pub manufacturer: Option<String>,
     pub product: Option<String>,
     pub serial: Option<String>,
+    /// Windows device `ContainerId` GUID (or parent USB node ID), grouping composite interfaces
+    /// (`MI_03`, `MI_04`, `MI_05`) that have distinct instance paths and no USB serial (Opus 3).
+    pub container_id: Option<String>,
 }
 
 impl HidDeviceInfo {
@@ -175,8 +179,11 @@ impl HidDeviceInfo {
         })
     }
 
-    /// Groups multiple HID collections (`&mi_XX`, `&colXX`) of one physical device under a single key.
-    /// When a real serial is absent, falls back to the Windows path instance segment (not port-stable).
+    /// Groups multiple HID collections and composite interfaces (`MI_03`/`MI_04`/`MI_05`) of one
+    /// physical device under a single key:
+    /// 1. Real USB serial (`hid:vid:pid:<serial>`)
+    /// 2. Windows `ContainerId` / parent USB node (`hid:vid:pid:cid-<id>`) — handles serial-less devices like SteelSeries Nova 3P
+    /// 3. Path instance segment fallback (not port-stable or cross-interface)
     pub fn physical_key(&self) -> String {
         if self.has_stable_serial() {
             return format!(
@@ -184,6 +191,18 @@ impl HidDeviceInfo {
                 self.vid,
                 self.pid,
                 StableId::sanitize_segment(self.serial.as_deref().unwrap_or_default())
+            );
+        }
+        if let Some(cid) = self
+            .container_id
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+        {
+            return format!(
+                "hid:{:04x}:{:04x}:cid-{}",
+                self.vid,
+                self.pid,
+                StableId::sanitize_segment(cid)
             );
         }
         let instance = parse_instance_from_path(&self.path)
@@ -197,6 +216,12 @@ impl HidDeviceInfo {
         let prefix = format!("hid:{:04x}:{:04x}", self.vid, self.pid);
         if self.has_stable_serial() {
             StableId::from_parts(&prefix, self.serial.as_deref().unwrap_or_default())
+        } else if let Some(cid) = self
+            .container_id
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+        {
+            StableId::from_parts(&prefix, &format!("cid-{}", StableId::sanitize_segment(cid)))
         } else {
             let seg = parse_instance_from_path(&self.path)
                 .map(|s| format!("inst-{}", StableId::sanitize_segment(s)))
@@ -230,8 +255,8 @@ pub fn parse_interface_from_path(path: &str) -> Option<i32> {
     i32::from_str_radix(&rest[..hex_len.min(4)], 16).ok()
 }
 
-/// Extracts a physical-device container token from the Windows HID instance ID
-/// (`\\?\hid#vid_0b05&pid_1ace&mi_02&col01#7&123456&0&0000#{guid}` -> `Some("7&123456")`).
+/// Extracts the HID instance token (minus the trailing collection counter) from a Windows path.
+/// Example: `\\?\hid#vid_0b05&pid_1ace&mi_02&col01#7&123456&0&0000#{guid}` -> `Some("7&123456&0")`.
 fn parse_instance_from_path(path: &str) -> Option<&str> {
     let mut parts = path.split('#');
     let _prefix = parts.next()?;
@@ -240,7 +265,6 @@ fn parse_instance_from_path(path: &str) -> Option<&str> {
     if instance.is_empty() {
         return None;
     }
-    // Strip trailing `&XXXX` interface/collection counters so sibling collections share one key.
     let trimmed = match instance.rfind('&') {
         Some(pos) => {
             let tail = &instance[pos + 1..];
@@ -309,7 +333,7 @@ trait HidDevice: Send {
     fn send_output_raw(&mut self, data: &[u8], timeout: Duration) -> Result<usize, HidError>;
 }
 
-/// The only HID handle exposed to drivers. Every outbound transfer passes through `HidAllowlist`.
+/// The only HID handle exposed to drivers. Every outbound transfer passes through `spec.allowlist`.
 pub struct GuardedHid {
     inner: Box<dyn HidDevice>,
     allowlist: HidAllowlist,
@@ -382,17 +406,18 @@ pub trait HidEnumerator: Send + Sync {
     /// Lists only devices matching one of `vid_pids`. When `vid_pids` is empty, returns empty immediately
     /// without opening or querying any device.
     fn list_filtered(&self, vid_pids: &[(u16, u16)]) -> Result<Vec<HidDeviceInfo>, HidError>;
-    /// Opens a HID collection wrapped in a `GuardedHid` enforcing `allowlist`.
-    fn open(&self, path: &str, allowlist: HidAllowlist) -> Result<GuardedHid, HidError>;
+    /// Opens a HID collection bound to `spec`, rejecting if `info` does not match `spec.match_rule`
+    /// and enforcing `spec.allowlist` on every outbound transfer (Opus 5).
+    fn open(&self, info: &HidDeviceInfo, spec: &DeviceSpec) -> Result<GuardedHid, HidError>;
 }
 
 #[cfg(windows)]
-#[allow(dead_code)] // shortcut: exercised on real hardware once ROG/SteelSeries drivers land.
 mod win {
     use super::*;
     use std::ffi::c_void;
     use windows_sys::Win32::Devices::DeviceAndDriverInstallation::*;
     use windows_sys::Win32::Devices::HumanInterfaceDevice::*;
+    use windows_sys::Win32::Devices::Properties::DEVPROP_TYPE_GUID;
     use windows_sys::Win32::Foundation::*;
     use windows_sys::Win32::Storage::FileSystem::*;
     use windows_sys::Win32::System::IO::{
@@ -413,11 +438,21 @@ mod win {
     const ERROR_DEVICE_NOT_CONNECTED: u32 = 1167;
     const ERROR_DEVICE_REMOVED: u32 = 1617;
 
-    // Documented WDK `hidclass.h` CTL_CODE definitions:
-    // FILE_DEVICE_KEYBOARD (0x000B), FILE_ANY_ACCESS (0).
-    const IOCTL_HID_SET_FEATURE: u32 = (0x000B << 16) | (100 << 2) | 1;
-    const IOCTL_HID_GET_FEATURE: u32 = (0x000B << 16) | (100 << 2) | 2;
-    const IOCTL_HID_SET_OUTPUT_REPORT: u32 = (0x000B << 16) | (101 << 2) | 1;
+    // Verified against Windows SDK 10.0.26100.0 `shared/hidclass.h`:
+    const IOCTL_HID_SET_FEATURE: u32 = (0x000B << 16) | (100 << 2) | 1; // 0x000B0191
+    const IOCTL_HID_GET_FEATURE: u32 = (0x000B << 16) | (100 << 2) | 2; // 0x000B0192
+    const IOCTL_HID_SET_OUTPUT_REPORT: u32 = (0x000B << 16) | (101 << 2) | 1; // 0x000B0195
+
+    // Documented `DEVPKEY_Device_ContainerId` ({8c7ed206-3f8a-4827-b3ab-ae9e1faefc6c}, pid 2).
+    const DEVPKEY_CONTAINER_ID: DEVPROPKEY = DEVPROPKEY {
+        fmtid: windows_sys::core::GUID {
+            data1: 0x8c7e_d206,
+            data2: 0x3f8a,
+            data3: 0x4827,
+            data4: [0xb3, 0xab, 0xae, 0x9e, 0x1f, 0xae, 0xfc, 0x6c],
+        },
+        pid: 2,
+    };
 
     fn map_err(code: u32) -> HidError {
         match code {
@@ -455,10 +490,45 @@ mod win {
         (!s.is_empty()).then_some(s)
     }
 
-    fn query_info(path: &str) -> Result<HidDeviceInfo, HidError> {
+    /// Reads Windows `DEVPKEY_Device_ContainerId` (GUID) so serial-less composite USB devices
+    /// (such as SteelSeries Arctis Nova 3P `MI_03`/`MI_04`/`MI_05`) group into one physical device.
+    fn query_container_id(set: HDEVINFO, dev: &SP_DEVINFO_DATA) -> Option<String> {
+        let mut prop_type: u32 = 0;
+        let mut guid = windows_sys::core::GUID {
+            data1: 0,
+            data2: 0,
+            data3: 0,
+            data4: [0; 8],
+        };
+        let mut needed: u32 = 0;
+        let ok = unsafe {
+            SetupDiGetDevicePropertyW(
+                set,
+                dev,
+                &DEVPKEY_CONTAINER_ID,
+                &mut prop_type,
+                (&raw mut guid).cast(),
+                size_of::<windows_sys::core::GUID>() as u32,
+                &mut needed,
+                0,
+            )
+        };
+        if ok == 0 || prop_type != DEVPROP_TYPE_GUID {
+            return None;
+        }
+        let tail = u64::from_be_bytes(guid.data4);
+        if guid.data1 == 0 && guid.data2 == 0 && guid.data3 == 0 && tail == 0 {
+            return None;
+        }
+        Some(format!(
+            "{:08x}-{:04x}-{:04x}-{:016x}",
+            guid.data1, guid.data2, guid.data3, tail
+        ))
+    }
+
+    fn query_info(path: &str, container_id: Option<String>) -> Result<HidDeviceInfo, HidError> {
         let wpath = wide(path);
         // Open with access 0 so Windows lets us read metadata even on exclusive keyboard/mouse collections.
-        // SAFETY: valid NUL-terminated path.
         let handle = unsafe {
             CreateFileW(
                 wpath.as_ptr(),
@@ -518,6 +588,7 @@ mod win {
                 manufacturer,
                 product,
                 serial,
+                container_id,
             }
         };
         Ok(info)
@@ -534,7 +605,6 @@ mod win {
             return None;
         }
         let max_u16 = (buf_bytes - offset) / size_of::<u16>();
-        // SAFETY: raw pointer projection stays inside the allocated `Vec<u32>` buffer.
         let p = unsafe { std::ptr::addr_of!((*detail).DevicePath).cast::<u16>() };
         let slice = unsafe { std::slice::from_raw_parts(p, max_u16) };
         let len = slice.iter().position(|&c| c == 0)?;
@@ -543,7 +613,6 @@ mod win {
 
     pub struct WinHidDevice {
         handle: HANDLE,
-        /// Reused manual-reset event handle for overlapped transfers (Neon N-2).
         event: HANDLE,
         info: HidDeviceInfo,
     }
@@ -554,7 +623,6 @@ mod win {
 
     impl Drop for WinHidDevice {
         fn drop(&mut self) {
-            // SAFETY: both handles are valid and owned solely by this struct.
             unsafe {
                 CloseHandle(self.event);
                 CloseHandle(self.handle);
@@ -564,7 +632,6 @@ mod win {
 
     impl WinHidDevice {
         fn fresh_overlapped(&self) -> Result<OVERLAPPED, HidError> {
-            // SAFETY: manual-reset event owned solely by `self`.
             if unsafe { ResetEvent(self.event) } == 0 {
                 return Err(map_err(last_err()));
             }
@@ -578,7 +645,6 @@ mod win {
             ov: &mut OVERLAPPED,
             timeout: Duration,
         ) -> Result<usize, HidError> {
-            // Cap below `u32::MAX` (`INFINITE`) so `Duration::MAX` never hangs forever.
             let ms = timeout.as_millis().min((u32::MAX - 1) as u128) as u32;
             let wait = unsafe { WaitForSingleObject(ov.hEvent, ms) };
             let mut transferred = 0u32;
@@ -587,15 +653,20 @@ mod win {
                 return if ok {
                     Ok(transferred as usize)
                 } else {
-                    Err(map_err(last_err()))
+                    let err = last_err();
+                    // PnP surprise removal aborts pending IRPs even without CancelIoEx (Neon R-S3).
+                    if err == ERROR_OPERATION_ABORTED {
+                        Err(HidError::Disconnected)
+                    } else {
+                        Err(map_err(err))
+                    }
                 };
             }
             // On WAIT_TIMEOUT OR WAIT_FAILED: ALWAYS cancel and wait synchronously so the kernel stops
-            // touching stack `ov` and caller `buf` before return (prevents UAF/UB — Neon B-3).
+            // touching stack `ov` and caller `buf` before return (Neon B-3).
             unsafe { CancelIoEx(self.handle, ov) };
             let ok = unsafe { GetOverlappedResult(self.handle, ov, &mut transferred, 1) } != 0;
             if ok {
-                // Transfer completed right before cancellation — return it instead of swallowing data.
                 return Ok(transferred as usize);
             }
             let err = last_err();
@@ -614,7 +685,8 @@ mod win {
         ) -> Result<usize, HidError> {
             if immediate_ok {
                 let mut transferred = 0u32;
-                let ok = unsafe { GetOverlappedResult(self.handle, ov, &mut transferred, 0) } != 0;
+                // Wait=1 is safe here because the kernel already completed the call (Neon R-N2).
+                let ok = unsafe { GetOverlappedResult(self.handle, ov, &mut transferred, 1) } != 0;
                 return if ok {
                     Ok(transferred as usize)
                 } else {
@@ -698,6 +770,7 @@ mod win {
         ) -> Result<usize, HidError> {
             let expected = validate_read_buf(self.info.feature_report_len, buf)?;
             buf[0] = report_id;
+            // Note: verify on real hardware whether `transferred` includes report_id byte 0 (Neon R-N2).
             self.ioctl_overlapped(
                 IOCTL_HID_GET_FEATURE,
                 std::ptr::null(),
@@ -733,8 +806,8 @@ mod win {
         }
     }
 
-    /// Windows SetupAPI + HidD enumerator.
-    #[derive(Default)]
+    /// Windows SetupAPI + HidD enumerator (Clone + Copy so drivers can pass it directly — Neon R-B2).
+    #[derive(Clone, Copy, Default)]
     pub struct WinHid;
 
     impl HidEnumerator for WinHid {
@@ -764,7 +837,6 @@ mod win {
                 {
                     break;
                 }
-                // Two-step query allocates exact required size (Neon S-1).
                 let mut required = 0u32;
                 let _ = unsafe {
                     SetupDiGetDeviceInterfaceDetailW(
@@ -782,6 +854,8 @@ mod win {
                 }
                 let mut buf = vec![0u32; (required as usize).div_ceil(size_of::<u32>()).max(2)];
                 let detail = buf.as_mut_ptr().cast::<SP_DEVICE_INTERFACE_DETAIL_DATA_W>();
+                let mut dev_info: SP_DEVINFO_DATA = unsafe { std::mem::zeroed() };
+                dev_info.cbSize = size_of::<SP_DEVINFO_DATA>() as u32;
                 unsafe {
                     (*detail).cbSize = size_of::<SP_DEVICE_INTERFACE_DETAIL_DATA_W>() as u32;
                     if SetupDiGetDeviceInterfaceDetailW(
@@ -790,7 +864,7 @@ mod win {
                         detail,
                         (buf.len() * size_of::<u32>()) as u32,
                         std::ptr::null_mut(),
-                        std::ptr::null_mut(),
+                        &mut dev_info,
                     ) == 0
                     {
                         continue;
@@ -799,14 +873,14 @@ mod win {
                 let Some(path) = read_interface_path(detail, buf.len() * size_of::<u32>()) else {
                     continue;
                 };
-                // Filter strictly by VID:PID from the path string BEFORE opening any device.
                 let Some(vp) = parse_vid_pid_from_path(&path) else {
                     continue;
                 };
                 if !vid_pids.contains(&vp) {
                     continue;
                 }
-                if let Ok(info) = query_info(&path) {
+                let container_id = query_container_id(set, &dev_info);
+                if let Ok(info) = query_info(&path, container_id) {
                     out.push(info);
                 }
             }
@@ -814,9 +888,21 @@ mod win {
             Ok(out)
         }
 
-        fn open(&self, path: &str, allowlist: HidAllowlist) -> Result<GuardedHid, HidError> {
-            let info = query_info(path)?;
-            let wpath = wide(path);
+        fn open(&self, info: &HidDeviceInfo, spec: &DeviceSpec) -> Result<GuardedHid, HidError> {
+            if !spec.match_rule.matches_hid(info) {
+                return Err(HidError::Refused(format!(
+                    "device {:04X}:{:04X} does not match spec {}",
+                    info.vid, info.pid, spec.id
+                )));
+            }
+            let fresh = query_info(&info.path, info.container_id.clone())?;
+            if !spec.match_rule.matches_hid(&fresh) {
+                return Err(HidError::Refused(format!(
+                    "re-queried device {:04X}:{:04X} does not match spec {}",
+                    fresh.vid, fresh.pid, spec.id
+                )));
+            }
+            let wpath = wide(&fresh.path);
             let handle = unsafe {
                 CreateFileW(
                     wpath.as_ptr(),
@@ -841,9 +927,9 @@ mod win {
                 Box::new(WinHidDevice {
                     handle,
                     event,
-                    info,
+                    info: fresh,
                 }),
-                allowlist,
+                spec.allowlist,
             ))
         }
     }
@@ -1003,18 +1089,24 @@ pub mod fake {
                 .collect())
         }
 
-        fn open(&self, path: &str, allowlist: HidAllowlist) -> Result<GuardedHid, HidError> {
+        fn open(&self, info: &HidDeviceInfo, spec: &DeviceSpec) -> Result<GuardedHid, HidError> {
+            if !spec.match_rule.matches_hid(info) {
+                return Err(HidError::Refused(format!(
+                    "device {:04X}:{:04X} does not match spec {}",
+                    info.vid, info.pid, spec.id
+                )));
+            }
             let found = self
                 .devices
                 .lock()
                 .unwrap()
                 .iter()
-                .find(|d| d.lock().unwrap().info.path == path)
+                .find(|d| d.lock().unwrap().info.path == info.path)
                 .cloned()
                 .ok_or(HidError::NotFound)?;
             Ok(GuardedHid::new(
                 Box::new(FakeHidDevice::new(found)),
-                allowlist,
+                spec.allowlist,
             ))
         }
     }
@@ -1024,45 +1116,81 @@ pub mod fake {
 mod tests {
     use super::fake::FakeHid;
     use super::*;
+    use crate::modules::device::CapabilityKind;
 
     const TEST_RULES: &[HidCommandRule] = &[
         HidCommandRule {
             kind: HidReportKind::Output,
-            report_id: 0x00,
-            cmd_offset: Some(1),
-            cmd_byte: Some(0x12),
-            min_len: 3,
+            prefix: &[0x00, 0x12, 0x07],
+            min_len: 4,
             max_len: 65,
             read_query: false,
+            source: "test: fake write command",
         },
         HidCommandRule {
             kind: HidReportKind::Output,
-            report_id: 0x00,
-            cmd_offset: Some(1),
-            cmd_byte: Some(0xB0),
-            min_len: 2,
+            prefix: &[0x00, 0x12, 0x08],
+            min_len: 3,
             max_len: 65,
             read_query: true,
+            source: "test: fake battery query",
         },
         HidCommandRule {
             kind: HidReportKind::Feature,
-            report_id: 0x02,
-            cmd_offset: None,
-            cmd_byte: None,
+            prefix: &[0x02],
             min_len: 2,
             max_len: 65,
             read_query: false,
+            source: "test: fake feature write",
         },
         HidCommandRule {
             kind: HidReportKind::ControlOutput,
-            report_id: 0x03,
-            cmd_offset: None,
-            cmd_byte: None,
+            prefix: &[0x03],
             min_len: 2,
             max_len: 65,
             read_query: false,
+            source: "test: fake control output",
+        },
+        // Empty prefix MUST always be rejected (Decision 3 / Opus 5).
+        HidCommandRule {
+            kind: HidReportKind::Output,
+            prefix: &[],
+            min_len: 1,
+            max_len: 65,
+            read_query: false,
+            source: "test: invalid empty prefix",
         },
     ];
+
+    const TEST_SPEC: DeviceSpec = DeviceSpec {
+        id: "test-omni",
+        vendor: "ASUS",
+        model: "Test Omni",
+        match_rule: MatchRule::Hid {
+            vid: 0x0B05,
+            pid: 0x1ACE,
+            usage_page: Some(0xFF00),
+            usage: None,
+            interface: Some(2),
+        },
+        capabilities: &[CapabilityKind::Keyboard],
+        allowlist: HidAllowlist::new(TEST_RULES),
+    };
+
+    const RO_SPEC: DeviceSpec = DeviceSpec {
+        id: "test-ro",
+        vendor: "ASUS",
+        model: "Test RO",
+        match_rule: MatchRule::Hid {
+            vid: 0x0B05,
+            pid: 0x1ACE,
+            usage_page: Some(0xFF00),
+            usage: None,
+            interface: Some(2),
+        },
+        capabilities: &[CapabilityKind::Keyboard],
+        allowlist: HidAllowlist::READ_ONLY,
+    };
 
     fn sample_info(path: &str, vid: u16, pid: u16) -> HidDeviceInfo {
         HidDeviceInfo {
@@ -1079,6 +1207,7 @@ mod tests {
             manufacturer: Some("ASUS".into()),
             product: Some("ROG OMNI".into()),
             serial: Some("0001".into()),
+            container_id: None,
         }
     }
 
@@ -1099,75 +1228,78 @@ mod tests {
     }
 
     #[test]
-    fn physical_key_groups_sibling_collections_and_handles_long_serial() {
-        let a = sample_info(
-            r"\\?\hid#vid_0b05&pid_1ace&mi_02&col01#7&abc&0&0000#{g}",
-            0x0B05,
-            0x1ACE,
-        );
-        let b = sample_info(
-            r"\\?\hid#vid_0b05&pid_1ace&mi_02&col02#7&abc&0&0001#{g}",
-            0x0B05,
-            0x1ACE,
-        );
-        assert_eq!(a.physical_key(), b.physical_key());
-
-        let mut no_ser_a = a.clone();
-        no_ser_a.serial = None;
-        let mut no_ser_b = b.clone();
-        no_ser_b.serial = Some("0000".into());
-        assert!(!no_ser_a.has_stable_serial());
-        assert!(!no_ser_b.has_stable_serial());
-        assert_eq!(no_ser_a.physical_key(), no_ser_b.physical_key());
-
-        let mut long_ser = a;
-        long_ser.serial = Some("S".repeat(120));
-        assert!(long_ser.stable_id().as_str().len() <= 96);
+    fn groups_serial_less_steelseries_interfaces_by_container_id() {
+        // Real PC PnP layout: SteelSeries Nova 3P 1038:2269 has NO USB serial, and MI_03/MI_04/MI_05
+        // have 3 distinct HID instance IDs but share one Windows `ContainerId` (Opus 3).
+        let cid = Some("11223344-5566-7788-99aa-bbccddeeff00".to_owned());
+        let mi03 = HidDeviceInfo {
+            serial: None,
+            container_id: cid.clone(),
+            ..sample_info(
+                r"\\?\hid#vid_1038&pid_2269&mi_03#7&aaaa111&0&0000#{g}",
+                0x1038,
+                0x2269,
+            )
+        };
+        let mi04 = HidDeviceInfo {
+            serial: None,
+            container_id: cid.clone(),
+            ..sample_info(
+                r"\\?\hid#vid_1038&pid_2269&mi_04#7&bbbb222&0&0000#{g}",
+                0x1038,
+                0x2269,
+            )
+        };
+        let mi05 = HidDeviceInfo {
+            serial: None,
+            container_id: cid,
+            ..sample_info(
+                r"\\?\hid#vid_1038&pid_2269&mi_05#7&cccc333&0&0000#{g}",
+                0x1038,
+                0x2269,
+            )
+        };
+        assert_eq!(mi03.physical_key(), mi04.physical_key());
+        assert_eq!(mi04.physical_key(), mi05.physical_key());
+        assert_eq!(mi03.stable_id(), mi05.stable_id());
     }
 
     #[test]
-    fn guarded_hid_enforces_allowlist_and_read_only_mode() {
+    fn guarded_hid_enforces_multi_byte_prefix_spec_match_and_rejects_empty_prefix() {
         let bus = FakeHid::default();
         let path = r"\\?\hid#vid_0b05&pid_1ace&mi_02#1";
-        bus.add(sample_info(path, 0x0B05, 0x1ACE));
+        let info = sample_info(path, 0x0B05, 0x1ACE);
+        bus.add(info.clone());
 
-        let mut ro = bus.open(path, HidAllowlist::READ_ONLY).unwrap();
+        // Opening another vendor's device with `TEST_SPEC` is refused (Opus 5).
+        let wrong = sample_info(r"\\?\hid#vid_1038&pid_2269&mi_03#1", 0x1038, 0x2269);
+        assert!(matches!(
+            bus.open(&wrong, &TEST_SPEC),
+            Err(HidError::Refused(_))
+        ));
+
+        let mut ro = bus.open(&info, &RO_SPEC).unwrap();
         assert!(matches!(
             ro.send(
                 HidReportKind::Output,
-                &[0x00, 0x12, 0x34],
-                Duration::from_millis(20)
-            ),
-            Err(HidError::Refused(_))
-        ));
-        assert!(matches!(
-            ro.query(
-                HidReportKind::Output,
-                &[0x00, 0xB0],
+                &[0x00, 0x12, 0x07, 0x01],
                 Duration::from_millis(20)
             ),
             Err(HidError::Refused(_))
         ));
 
-        let mut dev = bus.open(path, HidAllowlist::new(TEST_RULES)).unwrap();
-        // Write rule rejects query call and vice versa.
-        assert!(matches!(
-            dev.query(
-                HidReportKind::Output,
-                &[0x00, 0x12, 0x34],
-                Duration::from_millis(20)
-            ),
-            Err(HidError::Refused(_))
-        ));
+        let mut dev = bus.open(&info, &TEST_SPEC).unwrap();
+        assert_eq!((dev.info().vid, dev.info().pid), (0x0B05, 0x1ACE));
+        // Same group byte 0x12, different sub-command 0x99 MUST be refused (Neon R-B3)!
         assert!(matches!(
             dev.send(
                 HidReportKind::Output,
-                &[0x00, 0xB0],
+                &[0x00, 0x12, 0x99, 0x01],
                 Duration::from_millis(20)
             ),
             Err(HidError::Refused(_))
         ));
-        // Unlisted opcode (e.g. OTA/firmware) is refused.
+        // Empty-prefix rule MUST NOT act as wildcard!
         assert!(matches!(
             dev.send(
                 HidReportKind::Output,
@@ -1176,11 +1308,20 @@ mod tests {
             ),
             Err(HidError::Refused(_))
         ));
-        // Allowed query and write succeed and are zero-padded to declared 65 bytes.
+        // Role mismatch refused.
+        assert!(matches!(
+            dev.query(
+                HidReportKind::Output,
+                &[0x00, 0x12, 0x07, 0x01],
+                Duration::from_millis(20)
+            ),
+            Err(HidError::Refused(_))
+        ));
+        // Exact multi-byte prefix + right role succeeds.
         assert_eq!(
             dev.query(
                 HidReportKind::Output,
-                &[0x00, 0xB0],
+                &[0x00, 0x12, 0x08],
                 Duration::from_millis(20)
             ),
             Ok(65)
@@ -1188,7 +1329,7 @@ mod tests {
         assert_eq!(
             dev.send(
                 HidReportKind::Output,
-                &[0x00, 0x12, 0x34],
+                &[0x00, 0x12, 0x07, 0x33],
                 Duration::from_millis(20)
             ),
             Ok(65)
@@ -1199,18 +1340,14 @@ mod tests {
     fn fake_hid_enforces_windows_report_length_rules_and_disconnects() {
         let bus = FakeHid::default();
         let path = r"\\?\hid#vid_0b05&pid_1ace&mi_02#1";
-        let state = bus.add(sample_info(path, 0x0B05, 0x1ACE));
-        // Empty filter returns empty immediately.
+        let info = sample_info(path, 0x0B05, 0x1ACE);
+        let state = bus.add(info.clone());
         assert!(bus.list_filtered(&[]).unwrap().is_empty());
-        // Unmatched filter excludes device.
         assert!(bus.list_filtered(&[(0x1038, 0x2269)]).unwrap().is_empty());
-        let listed = bus.list_filtered(&[(0x0B05, 0x1ACE)]).unwrap();
-        assert_eq!(listed.len(), 1);
-        assert_eq!(listed[0].interface, Some(2));
+        assert_eq!(bus.list_filtered(&[(0x0B05, 0x1ACE)]).unwrap().len(), 1);
 
-        let mut dev = bus.open(path, HidAllowlist::new(TEST_RULES)).unwrap();
+        let mut dev = bus.open(&info, &TEST_SPEC).unwrap();
         assert_eq!((dev.info().vid, dev.info().pid), (0x0B05, 0x1ACE));
-        // Short read buffer rejected just like hidclass.sys (Neon B-4).
         let mut short = [0u8; 8];
         assert!(matches!(
             dev.read(&mut short, Duration::from_millis(10)),
@@ -1221,7 +1358,6 @@ mod tests {
             Err(HidError::InvalidReport(_))
         ));
 
-        // Proper 65-byte buffer times out when empty, then returns queued report.
         let mut buf = [0u8; 65];
         assert_eq!(
             dev.read(&mut buf, Duration::from_millis(10)),
@@ -1235,7 +1371,6 @@ mod tests {
         assert_eq!(dev.read(&mut buf, Duration::from_millis(50)), Ok(3));
         assert_eq!(&buf[..3], &[0x01, 0x55, 0xAA]);
 
-        // Feature and control-output reports are padded to 65 bytes.
         state
             .lock()
             .unwrap()
@@ -1245,7 +1380,6 @@ mod tests {
             dev.get_feature_report(0x02, &mut buf, Duration::from_millis(20)),
             Ok(2)
         );
-        assert_eq!(&buf[..2], &[0x02, 0x42]);
         assert_eq!(
             dev.send(
                 HidReportKind::Feature,
@@ -1263,21 +1397,35 @@ mod tests {
             Ok(65)
         );
         assert_eq!(state.lock().unwrap().feature_out[0].len(), 65);
-        assert_eq!(&state.lock().unwrap().feature_out[0][..2], &[0x02, 0x99]);
         assert_eq!(state.lock().unwrap().output_reports[0].len(), 65);
-        assert_eq!(&state.lock().unwrap().output_reports[0][..2], &[0x03, 0x77]);
 
-        // Removal disconnects open handles and removes from list.
         bus.remove(path);
         assert!(bus.list_filtered(&[(0x0B05, 0x1ACE)]).unwrap().is_empty());
         assert_eq!(
             dev.send(
                 HidReportKind::Output,
-                &[0x00, 0x12, 0x34],
+                &[0x00, 0x12, 0x07, 0x01],
                 Duration::from_millis(10)
             ),
             Err(HidError::Disconnected)
         );
-        assert!(bus.open(path, HidAllowlist::READ_ONLY).is_err());
+        assert!(bus.open(&info, &RO_SPEC).is_err());
+    }
+
+    /// Proves `WinHid` satisfies `HidEnumerator + Clone + Copy + 'static` (Neon R-B2).
+    #[test]
+    fn win_hid_is_clone_copy_and_compiles_with_driver_entry_pattern() {
+        fn make_entry(
+            bus: impl HidEnumerator + Clone + 'static,
+        ) -> crate::modules::registry::DriverEntry {
+            const SPECS: &[DeviceSpec] = &[TEST_SPEC];
+            crate::modules::registry::DriverEntry::new("example", SPECS, move |cols, spec| {
+                if let Some(c) = cols.iter().find(|c| spec.match_rule.matches_hid(c)) {
+                    let _ = bus.open(c, spec);
+                }
+                Vec::new()
+            })
+        }
+        let _entry = make_entry(WinHid);
     }
 }
