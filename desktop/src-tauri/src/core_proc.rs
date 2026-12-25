@@ -185,23 +185,46 @@ fn wide(s: &str) -> Vec<u16> {
 /// Launches `exe` directly with UAC (`runas`). When `wait_timeout` is `Some`, waits for exit and
 /// returns its exit code; when `None`, closes the handle immediately and returns `Ok(Some(0))`.
 fn shell_execute_runas(
+    hwnd: isize,
     exe: &Path,
     args: Option<&str>,
     wait_timeout: Option<Duration>,
 ) -> Result<Option<i32>, (u32, String)> {
     use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, WAIT_OBJECT_0, WAIT_TIMEOUT};
+    use windows_sys::Win32::System::Com::{
+        COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize,
+    };
     use windows_sys::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject};
     use windows_sys::Win32::UI::Shell::{
-        SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW,
+        SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE;
+
+    struct ComGuard(bool);
+    impl Drop for ComGuard {
+        fn drop(&mut self) {
+            if self.0 {
+                // SAFETY: balances a successful `CoInitializeEx` on this same thread.
+                unsafe { CoUninitialize() };
+            }
+        }
+    }
+    // SAFETY: called on this worker thread; `ComGuard` balances S_OK (0) / S_FALSE (1).
+    let hr = unsafe {
+        CoInitializeEx(
+            std::ptr::null(),
+            (COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) as u32,
+        )
+    };
+    let _com = ComGuard(hr == 0 || hr == 1);
 
     let verb = wide("runas");
     let file = wide(&exe.display().to_string());
     let params = args.map(wide);
     let mut info: SHELLEXECUTEINFOW = unsafe { std::mem::zeroed() };
     info.cbSize = size_of::<SHELLEXECUTEINFOW>() as u32;
-    info.fMask = SEE_MASK_NOCLOSEPROCESS;
+    info.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC;
+    info.hwnd = hwnd as _;
     info.lpVerb = verb.as_ptr();
     info.lpFile = file.as_ptr();
     info.lpParameters = params.as_ref().map_or(std::ptr::null(), Vec::as_ptr);
@@ -296,6 +319,7 @@ fn restart_elevated_with(
     }
     if is_debug {
         if let Err(e) = kill_core() {
+            fallback_start();
             return ElevateResult::kill_failed(e);
         }
         let res = interpret_debug_launch(run_elevated(core, None, None));
@@ -313,6 +337,7 @@ fn restart_elevated_with(
         return reg;
     }
     if let Err(e) = kill_core() {
+        fallback_start();
         return ElevateResult::kill_failed(e);
     }
     std::thread::sleep(Duration::from_secs(1));
@@ -327,10 +352,14 @@ fn restart_elevated_with(
 
 fn restart_elevated(app: &AppHandle) -> ElevateResult {
     let core = core_exe_path();
+    let hwnd = app
+        .get_webview_window("main")
+        .and_then(|w| w.hwnd().ok())
+        .map_or(0, |h| h.0 as isize);
     let result = restart_elevated_with(
         cfg!(debug_assertions),
         core.as_deref(),
-        shell_execute_runas,
+        |exe, args, timeout| shell_execute_runas(hwnd, exe, args, timeout),
         kill_core_process,
         run_task,
         || {
@@ -472,6 +501,7 @@ mod tests {
         std::fs::write(&tmp, b"fake").unwrap();
 
         let uac_called = Cell::new(false);
+        let restored = Cell::new(false);
         let res = restart_elevated_with(
             true,
             Some(&tmp),
@@ -481,10 +511,11 @@ mod tests {
             },
             || Err("cannot terminate".into()),
             || Ok(()),
-            || {},
+            || restored.set(true),
         );
         let _ = std::fs::remove_file(&tmp);
         assert!(!uac_called.get());
+        assert!(restored.get(), "kill failure must also call fallback_start");
         assert_eq!(res.status, "kill_failed");
         assert_eq!(res.detail.as_deref(), Some("cannot terminate"));
     }

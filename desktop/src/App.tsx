@@ -145,6 +145,8 @@ export default function App() {
   const isAdmin = !!st.snap?.host.admin;
   const latest = useRef(st.snap);
   latest.current = st.snap;
+  const latestConnected = useRef(st.connected);
+  latestConnected.current = st.connected;
   useEffect(() => {
     setNoTemp(false); // a restarted core reconnects or gains admin: judge temperature again
     if (isAdmin) setElevateError(null); // clear stale elevation errors once admin is active
@@ -185,7 +187,10 @@ export default function App() {
     for (let i = 0; i < 20 && !hasAdmin(); i++) await new Promise((ok) => setTimeout(ok, 1000));
     setElevating(false);
     if (hasAdmin()) setElevateError(null);
-    else setElevateError({ status: "not_elevated", code: null, detail: null });
+    else {
+      setElevateError({ status: "not_elevated", code: null, detail: null });
+      if (!latestConnected.current) void startCore().then(setCoreProblem);
+    }
   };
   // Phases: no snapshot -> only the mark (or the calm disconnected message); first snapshot -> sidebar, content, then corner chips (CSS stagger).
   if (!s)
