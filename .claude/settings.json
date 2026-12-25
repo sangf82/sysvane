@@ -12,7 +12,7 @@
               "-ExecutionPolicy",
               "Bypass",
               "-Command",
-              "$d=if($env:CLAUDE_PROJECT_DIR){$env:CLAUDE_PROJECT_DIR}else{(Get-Location).Path}; while($d){$s=Join-Path $d '.claude\\hooks\\guard-monitor.ps1'; if(Test-Path -LiteralPath $s){& $s; if($null -ne $LASTEXITCODE){exit $LASTEXITCODE}; exit 0}; $p=Split-Path -Parent $d; if($p -eq $d){break}; $d=$p}; [Console]::Error.WriteLine('guard-monitor.ps1 not found above CLAUDE_PROJECT_DIR'); exit 2"
+              "$ErrorActionPreference='Stop'; $d=if($env:CLAUDE_PROJECT_DIR){$env:CLAUDE_PROJECT_DIR}else{(Get-Location).Path}; while($d){$s=Join-Path $d '.claude\\hooks\\guard-monitor.ps1'; if(Test-Path -LiteralPath $s){try{& $s; if(-not $?){exit 2}; if($null -ne $LASTEXITCODE){exit $LASTEXITCODE}; exit 0}catch{[Console]::Error.WriteLine($_); exit 2}}; $p=Split-Path -Parent $d; if($p -eq $d){break}; $d=$p}; [Console]::Error.WriteLine('guard-monitor.ps1 not found above CLAUDE_PROJECT_DIR'); exit 2"
             ],
             "onFailure": "block",
             "timeout": 10,

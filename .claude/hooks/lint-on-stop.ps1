@@ -130,9 +130,8 @@ for ($i = 0; $i -lt $tokens.Length; $i++) {
         $structEntries.Add("$x$y`t$path`t$oldPath")
         $structPaths.Add($path)
         if ($oldPath) { $structPaths.Add($oldPath) }
-        continue
-    }
-    if ($x -eq 'D' -or $y -eq 'D') {
+        # Fall through so subsequent edits on RM/CM files still check LastWriteTimeUtc > $since.
+    } elseif ($x -eq 'D' -or $y -eq 'D') {
         $structEntries.Add("$x$y`t$path")
         $structPaths.Add($path)
         continue

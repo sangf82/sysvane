@@ -107,15 +107,19 @@ if (Test-Path -LiteralPath $ClaudeSettings) {
     $rSubBlock = Invoke-Hook -scriptPath '' -stdinText $unsafeJson -commandOverride $launcherCmd -envOverride @{ CLAUDE_PROJECT_DIR = (Join-Path $repoRoot 'desktop') }
     $rSubAllow = Invoke-Hook -scriptPath '' -stdinText $safeJson -commandOverride $launcherCmd -envOverride @{ CLAUDE_PROJECT_DIR = (Join-Path $repoRoot 'desktop') }
     $noHookDir = Join-Path ([System.IO.Path]::GetTempPath()) ('sv-nohook-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
-    New-Item -ItemType Directory -Force -Path $noHookDir | Out-Null
+    $brokenDir = Join-Path ([System.IO.Path]::GetTempPath()) ('sv-broken-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
+    New-Item -ItemType Directory -Force -Path $noHookDir, (Join-Path $brokenDir '.claude\hooks') | Out-Null
+    Set-Content -Path (Join-Path $brokenDir '.claude\hooks\guard-monitor.ps1') -Value "function Broken( {`n"
     try {
         $rMissing = Invoke-Hook -scriptPath '' -stdinText $safeJson -commandOverride $launcherCmd -envOverride @{ CLAUDE_PROJECT_DIR = $noHookDir }
+        $rBroken = Invoke-Hook -scriptPath '' -stdinText $unsafeJson -commandOverride $launcherCmd -envOverride @{ CLAUDE_PROJECT_DIR = $brokenDir }
     } finally {
-        Remove-Item -Recurse -Force -LiteralPath $noHookDir -ErrorAction SilentlyContinue
+        Remove-Item -Recurse -Force -LiteralPath $noHookDir, $brokenDir -ErrorAction SilentlyContinue
     }
     Record-Result 'claude launcher from desktop/ blocks unsafe' ($rSubBlock.ExitCode -eq 2) "exit=$($rSubBlock.ExitCode) stderr=$($rSubBlock.StdErr)"
     Record-Result 'claude launcher from desktop/ allows safe' ($rSubAllow.ExitCode -eq 0) "exit=$($rSubAllow.ExitCode) stderr=$($rSubAllow.StdErr)"
     Record-Result 'claude launcher missing script blocks' ($rMissing.ExitCode -eq 2) "exit=$($rMissing.ExitCode) stderr=$($rMissing.StdErr)"
+    Record-Result 'claude launcher syntax-broken script blocks' ($rBroken.ExitCode -eq 2) "exit=$($rBroken.ExitCode) stderr=$($rBroken.StdErr)"
 }
 if (Test-Path -LiteralPath $AgyHooksJson) {
     $ah = Get-Content -Raw -LiteralPath $AgyHooksJson | ConvertFrom-Json
@@ -166,6 +170,17 @@ $claudeCases = @(
     @{ n = 'bash block SetVCPFeature git -c';   b = $true;  j = @{ tool_name = 'Bash'; tool_input = @{ command = 'git -c core.pager=pwsh diff "SetVCPFeature(h, 0x60, 15)"' } } }
     @{ n = 'bash block SetVCPFeature ext-diff'; b = $true;  j = @{ tool_name = 'Bash'; tool_input = @{ command = 'git diff --ext-diff "SetVCPFeature(h, 0x60, 15)"' } } }
     @{ n = 'bash block SetVCPFeature chained';  b = $true;  j = @{ tool_name = 'Bash'; tool_input = @{ command = 'rg foo src/; SetVCPFeature(h, 0x60, 15)' } } }
+    @{ n = 'bash block SetVCPFeature rg subexpr'; b = $true; j = @{ tool_name = 'PowerShell'; tool_input = @{ command = 'rg ([Ddc]::SetVCPFeature($h, 0x60, 15))' } } }
+    @{ n = 'bash block SetVCPFeature rg array subexpr'; b = $true; j = @{ tool_name = 'PowerShell'; tool_input = @{ command = 'rg @([Ddc]::SetVCPFeature($h, 0x60, 15))' } } }
+    @{ n = 'bash block SetVCPFeature git commit subexpr'; b = $true; j = @{ tool_name = 'PowerShell'; tool_input = @{ command = 'git commit -m ([Ddc]::SetVCPFeature($h, 0x60, 15))' } } }
+    @{ n = 'bash block SetVCPFeature git show subexpr'; b = $true; j = @{ tool_name = 'PowerShell'; tool_input = @{ command = 'git show (SetVCPFeature($h, 0x60, 15))' } } }
+    @{ n = 'bash block SetVCPFeature rg.ps1';   b = $true;  j = @{ tool_name = 'PowerShell'; tool_input = @{ command = 'rg.ps1 SetVCPFeature(h, 0x60, 15)' } } }
+    @{ n = 'bash block SetVCPFeature rg-ddc.ps1'; b = $true; j = @{ tool_name = 'PowerShell'; tool_input = @{ command = 'rg-ddc.ps1 SetVCPFeature(h, 0x60, 15)' } } }
+    @{ n = 'bash block SetVCPFeature rg/run.py'; b = $true; j = @{ tool_name = 'Bash'; tool_input = @{ command = 'rg/run.py SetVCPFeature(h, 0x60, 15)' } } }
+    @{ n = 'bash block SetVCPFeature dquote dollar-paren'; b = $true; j = @{ tool_name = 'PowerShell'; tool_input = @{ command = 'rg "$(SetVCPFeature($h, 0x60, 15))"' } } }
+    @{ n = 'bash block SetVCPFeature dquote backtick'; b = $true; j = @{ tool_name = 'Bash'; tool_input = @{ command = 'rg "`SetVCPFeature(h, 0x60, 15)`"' } } }
+    @{ n = 'bash block SetVCPFeature unquoted paren'; b = $true; j = @{ tool_name = 'Bash'; tool_input = @{ command = 'rg SetVCPFeature(h, 0x60, 15) core/' } } }
+    @{ n = 'bash block SetVCPFeature unclosed quote'; b = $true; j = @{ tool_name = 'Bash'; tool_input = @{ command = 'rg "SetVCPFeature(h, 0x60, 15) core/' } } }
     @{ n = 'bash block agent-desktop no app';   b = $true;  j = @{ tool_name = 'Bash'; tool_input = @{ command = 'agent-desktop snapshot' } } }
     @{ n = 'bash block agent-desktop other app'; b = $true; j = @{ tool_name = 'Bash'; tool_input = @{ command = 'agent-desktop snapshot --app notepad.exe' } } }
     @{ n = 'bash block agent-desktop headed';   b = $true;  j = @{ tool_name = 'Bash'; tool_input = @{ command = 'agent-desktop snapshot --app sysvane-ui.exe --headed' } } }
@@ -174,6 +189,7 @@ $claudeCases = @(
     @{ n = 'bash allow git status';             b = $false; j = @{ tool_name = 'Bash'; tool_input = @{ command = 'git status' } } }
     @{ n = 'bash allow rg SetVCPFeature';       b = $false; j = @{ tool_name = 'Bash'; tool_input = @{ command = 'rg -n SetVCPFeature core/' } } }
     @{ n = 'bash allow rg SetVCPFeature call';  b = $false; j = @{ tool_name = 'Bash'; tool_input = @{ command = 'rg "SetVCPFeature(h, 0x60, 15)" core/' } } }
+    @{ n = 'bash allow rg SetVCPFeature squote'; b = $false; j = @{ tool_name = 'Bash'; tool_input = @{ command = "rg 'SetVCPFeature(h, 0x60, 15)' core/" } } }
     @{ n = 'bash allow grep SetVCPFeature call'; b = $false; j = @{ tool_name = 'Bash'; tool_input = @{ command = 'grep "SetVCPFeature(h, 0x60, 15)" core/' } } }
     @{ n = 'bash allow git commit SetVCPFeature'; b = $false; j = @{ tool_name = 'Bash'; tool_input = @{ command = 'git commit -m "Block SetVCPFeature(h, 0x60, v) in hook"' } } }
     @{ n = 'bash allow SetVCPFeature 0x10';     b = $false; j = @{ tool_name = 'PowerShell'; tool_input = @{ command = 'SetVCPFeature($h, 0x10, 50)' } } }
@@ -440,6 +456,26 @@ if (-not $SkipLint) {
         $rMid = Invoke-Hook -scriptPath $LintScript -stdinText '{}' -envOverride @{ CLAUDE_PROJECT_DIR = $wtC; TEMP = $fakeTemp; PATH = "$slowShim;$($env:PATH)" }
         $rAfter = Invoke-Hook -scriptPath $LintScript -stdinText '{}' -envOverride @{ CLAUDE_PROJECT_DIR = $wtC; TEMP = $fakeTemp; PATH = $shimPath }
         Record-Result 'lint captures stamp before lint (mid-run edit caught)' (($rMid.ExitCode -eq 0) -and ($rAfter.ExitCode -eq 2)) "mid=$($rMid.ExitCode) after=$($rAfter.ExitCode)"
+
+        # 10. RM file edited a SECOND time must still trigger lint (mtime check must not be skipped).
+        $wtD = Join-Path $tmpBase 'wt-d'
+        git -C $wtA worktree add -q -b wt-d $wtD
+        $rmOkShim = Join-Path $tmpBase 'shim-rm-ok'
+        New-Item -ItemType Directory -Force -Path $rmOkShim | Out-Null
+        Set-Content -Path (Join-Path $rmOkShim 'cargo.cmd') -Value "@echo off`r`nexit /b 0`r`n"
+        $rmOkPath = "$rmOkShim;$($env:PATH)"
+        Push-Location $wtD
+        git mv 'src/to_rename.rs' 'src/rm_second.rs'
+        Pop-Location
+        $rmFile = Join-Path $wtD 'src\rm_second.rs'
+        $rRm1 = Invoke-Hook -scriptPath $LintScript -stdinText '{}' -envOverride @{ CLAUDE_PROJECT_DIR = $wtD; TEMP = $fakeTemp; PATH = $rmOkPath }
+        Start-Sleep -Milliseconds 50
+        Set-Content -Path $rmFile -Value "pub fn edit1() {}`n"
+        $rRm2 = Invoke-Hook -scriptPath $LintScript -stdinText '{}' -envOverride @{ CLAUDE_PROJECT_DIR = $wtD; TEMP = $fakeTemp; PATH = $rmOkPath }
+        Start-Sleep -Milliseconds 50
+        Set-Content -Path $rmFile -Value "pub fn   edit2( ){`n"
+        $rRm3 = Invoke-Hook -scriptPath $LintScript -stdinText '{}' -envOverride @{ CLAUDE_PROJECT_DIR = $wtD; TEMP = $fakeTemp; PATH = $shimPath }
+        Record-Result 'lint detects 2nd edit on RM file' (($rRm1.ExitCode -eq 0) -and ($rRm2.ExitCode -eq 0) -and ($rRm3.ExitCode -eq 2) -and ($rRm3.StdErr -match 'FAKE_CARGO')) "r1=$($rRm1.ExitCode) r2=$($rRm2.ExitCode) r3=$($rRm3.ExitCode) err=$($rRm3.StdErr)"
     } finally {
         if (Test-Path -LiteralPath $tmpBase) {
             Remove-Item -Recurse -Force -LiteralPath $tmpBase -ErrorAction SilentlyContinue

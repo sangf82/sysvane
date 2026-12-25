@@ -152,12 +152,25 @@ function Extract-Commands([string]$toolName, $argsDict) {
 }
 
 # Only used to suppress the NEW SetVCPFeature rule on standalone read/commit commands with no
-# shell chaining, subshells, redirects, or flags that execute external programs.
+# shell chaining, subshells, redirects, flags that execute external programs, or unquoted '('.
+# In Bash and PowerShell, double-quoted strings still expand $(...) and backticks, so those are
+# rejected globally above the quote scan.
 function Test-PlainReadOrCommit([string]$c) {
-    if ($c -notmatch '^\s*(rg|grep|git\s+(?:diff|log|show|commit))\b') { return $false }
+    if ($c -notmatch '^\s*(?:rg(?:\.exe)?|grep(?:\.exe)?|git(?:\.exe)?\s+(?:diff|log|show|commit))(?=\s|$)') { return $false }
     if ($c -match '[;|&`<>\r\n]' -or $c -match '\$\(') { return $false }
     if ($c -match '--(pre|pre-glob|ext-diff|textconv|pager|exec|command|filter|output)\b') { return $false }
-    if ($c -match '^\s*git\b' -and $c -match '(?<![a-z0-9-])-c\b') { return $false }
+    if ($c -match '^\s*git(?:\.exe)?\b' -and $c -match '(?<![a-z0-9-])-c\b') { return $false }
+    $quote = ''
+    foreach ($ch in $c.ToCharArray()) {
+        if ($quote) {
+            if ($ch -eq $quote) { $quote = '' }
+        } elseif ($ch -eq '"' -or $ch -eq "'") {
+            $quote = $ch
+        } elseif ($ch -eq '(') {
+            return $false
+        }
+    }
+    if ($quote) { return $false }
     return $true
 }
 
