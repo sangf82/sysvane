@@ -516,14 +516,22 @@ mod win {
         if ok == 0 || prop_type != DEVPROP_TYPE_GUID {
             return None;
         }
-        let tail = u64::from_be_bytes(guid.data4);
-        if guid.data1 == 0 && guid.data2 == 0 && guid.data3 == 0 && tail == 0 {
+        format_container_id(guid.data1, guid.data2, guid.data3, guid.data4)
+    }
+
+    /// Formats a `DEVPKEY_Device_ContainerId` GUID, ignoring `GUID_NULL` and Windows'
+    /// `GUID_BASE_CONTAINERID` (`{00000000-0000-0000-ffff-ffffffffffff}`) used for internal devices.
+    pub(super) fn format_container_id(
+        data1: u32,
+        data2: u16,
+        data3: u16,
+        data4: [u8; 8],
+    ) -> Option<String> {
+        let tail = u64::from_be_bytes(data4);
+        if data1 == 0 && data2 == 0 && data3 == 0 && (tail == 0 || tail == u64::MAX) {
             return None;
         }
-        Some(format!(
-            "{:08x}-{:04x}-{:04x}-{:016x}",
-            guid.data1, guid.data2, guid.data3, tail
-        ))
+        Some(format!("{data1:08x}-{data2:04x}-{data3:04x}-{tail:016x}"))
     }
 
     fn query_info(path: &str, container_id: Option<String>) -> Result<HidDeviceInfo, HidError> {
@@ -1104,6 +1112,13 @@ pub mod fake {
                 .find(|d| d.lock().unwrap().info.path == info.path)
                 .cloned()
                 .ok_or(HidError::NotFound)?;
+            let found_info = found.lock().unwrap().info.clone();
+            if !spec.match_rule.matches_hid(&found_info) {
+                return Err(HidError::Refused(format!(
+                    "device {:04X}:{:04X} at {} does not match spec {}",
+                    found_info.vid, found_info.pid, found_info.path, spec.id
+                )));
+            }
             Ok(GuardedHid::new(
                 Box::new(FakeHidDevice::new(found)),
                 spec.allowlist,
@@ -1427,5 +1442,38 @@ mod tests {
             })
         }
         let _entry = make_entry(WinHid);
+    }
+
+    #[test]
+    fn fake_hid_open_rechecks_stored_device_against_spec() {
+        let bus = FakeHid::default();
+        let path = r"\\?\hid#vid_9999&pid_0001&mi_02#swapped";
+        let actual = sample_info(path, 0x9999, 0x0001);
+        let spoofed = HidDeviceInfo {
+            vid: 0x0B05,
+            pid: 0x1ACE,
+            ..actual.clone()
+        };
+        bus.add(actual);
+        assert!(matches!(
+            bus.open(&spoofed, &TEST_SPEC),
+            Err(HidError::Refused(_))
+        ));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn format_container_id_filters_null_and_base_container_guid() {
+        assert_eq!(win::format_container_id(0, 0, 0, [0; 8]), None);
+        assert_eq!(win::format_container_id(0, 0, 0, [0xff; 8]), None);
+        assert_eq!(
+            win::format_container_id(
+                0x8c7e_d206,
+                0x3f8a,
+                0x4827,
+                [0xb3, 0xab, 0xae, 0x9e, 0x1f, 0xae, 0xfc, 0x6c],
+            ),
+            Some("8c7ed206-3f8a-4827-b3abae9e1faefc6c".into())
+        );
     }
 }

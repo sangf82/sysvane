@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 use sysvane_wire::{
     BatteryDevice, Command, Control, ControlId, ControlValue, Device, DeviceId, DeviceStatus,
@@ -53,7 +53,7 @@ struct Inner {
 
 pub struct Devices {
     inner: Arc<Inner>,
-    tx: SyncSender<Msg>,
+    tx: Arc<SyncSender<Msg>>,
 }
 
 impl Devices {
@@ -167,9 +167,10 @@ impl Devices {
             stop_timeout,
         });
         let _ = stop_timeout;
+        let tx = Arc::new(tx);
         let worker = inner.clone();
-        let retry_tx = tx.clone();
-        // Weak reference prevents keeping `tx` alive past `Devices` drop (Neon N-1).
+        let retry_tx = Arc::downgrade(&tx);
+        // Weak reference prevents keeping `tx` alive past `Devices` drop (Neon N-1 / F-1).
         std::thread::spawn(move || worker.run(rx, retry_tx));
         Arc::new(Self { inner, tx })
     }
@@ -316,9 +317,9 @@ impl Inner {
         }
     }
 
-    fn run(&self, rx: Receiver<Msg>, retry_tx: SyncSender<Msg>) {
-        // Keep `retry_tx` only while waiting on stuck threads via spawned waiter clones; drop local copy
-        // so dropping `Devices` closes the channel normally when no waiter exists.
+    fn run(&self, rx: Receiver<Msg>, retry_tx: Weak<SyncSender<Msg>>) {
+        // Only a weak sender lives on the owner thread, so dropping `Devices` closes the channel
+        // and exits this loop cleanly even without a separate shutdown signal (F-1).
         while let Ok(msg) = rx.recv() {
             match msg {
                 Msg::Command(cmd) => self.apply(cmd),
@@ -461,7 +462,7 @@ impl Inner {
     }
 
     /// Reconciles grouped HID collections strictly on the owner thread.
-    fn reconcile_hid(&self, infos: &[HidDeviceInfo], retry_tx: &SyncSender<Msg>) {
+    fn reconcile_hid(&self, infos: &[HidDeviceInfo], retry_tx: &Weak<SyncSender<Msg>>) {
         if self.shutting_down.load(Ordering::Acquire) || self.registry.is_empty() {
             return;
         }
@@ -497,12 +498,14 @@ impl Inner {
                 let watch = stuck.clone();
                 self.stuck_keys.lock().unwrap().insert(key, stuck);
                 // Spawn a one-shot waiter that replays the latest snapshot once the stuck thread exits (Opus 8).
-                let tx = retry_tx.clone();
+                let weak_tx = retry_tx.clone();
                 std::thread::spawn(move || {
                     while watch.iter().any(|f| !f.load(Ordering::Acquire)) {
                         std::thread::sleep(Duration::from_millis(50));
                     }
-                    let _ = tx.try_send(Msg::RetryLastHid);
+                    if let Some(tx) = weak_tx.upgrade() {
+                        let _ = tx.try_send(Msg::RetryLastHid);
+                    }
                 });
             }
         }
@@ -1228,5 +1231,23 @@ mod tests {
         settle(&d);
         assert_eq!(spawned.load(Ordering::SeqCst), 2);
         d.shutdown();
+    }
+
+    #[test]
+    fn dropping_devices_exits_owner_thread() {
+        let d = Devices::with_stop_timeout(
+            false,
+            |_| Ok(()),
+            Vec::new(),
+            Vec::new,
+            Arc::new(Registry::new()),
+            Duration::from_millis(40),
+        );
+        let weak_inner = Arc::downgrade(&d.inner);
+        assert!(weak_inner.upgrade().is_some());
+        drop(d);
+        wait("owner thread exited after drop(Devices)", || {
+            weak_inner.upgrade().is_none()
+        });
     }
 }
