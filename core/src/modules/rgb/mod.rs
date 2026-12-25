@@ -447,6 +447,10 @@ fn merge_devices(
                 mode,
                 color: old.map_or_else(|| color.to_owned(), |s| s.color.clone()),
                 brightness: old.map_or(brightness, |s| s.brightness),
+                speed: old.and_then(|s| s.speed),
+                direction: old.and_then(|s| s.direction),
+                mode_caps: old.map_or_else(Vec::new, |s| s.mode_caps.clone()),
+                zones: old.map_or_else(Vec::new, |s| s.zones.clone()),
             }
         })
         .collect()
@@ -513,6 +517,10 @@ impl<B: Backend, C: Conflicts> Module for Rgb<B, C> {
                 mode: d.mode.clone(),
                 color: d.color.clone(),
                 brightness: d.brightness,
+                speed: d.speed,
+                direction: d.direction,
+                mode_caps: d.mode_caps.clone(),
+                zones: d.zones.clone(),
             })
             .collect()
     }
@@ -576,6 +584,34 @@ impl<B: Backend, C: Conflicts> Module for Rgb<B, C> {
                 dev.mode = mode;
                 dev.color = color;
                 dev.brightness = brightness;
+                self.cfg.scope = Scope::PerDevice;
+                self.save()?;
+                self.resume()
+            }
+            (ControlId::RgbZone, ControlValue::Text(text)) => {
+                let update = config::parse_zone(&text)?;
+                let dev = self
+                    .cfg
+                    .devices
+                    .iter_mut()
+                    .find(|d| d.index == update.device_index)
+                    .ok_or_else(|| format!("no RGB device {}; press Scan", update.device_index))?;
+                config::validate_zone_caps(&dev.mode_caps, &update)?;
+                let zone = dev
+                    .zones
+                    .iter_mut()
+                    .find(|z| z.index == update.zone_index)
+                    .ok_or_else(|| {
+                        format!(
+                            "no RGB zone {} on device {}",
+                            update.zone_index, update.device_index
+                        )
+                    })?;
+                zone.mode = update.mode;
+                zone.color = update.color;
+                zone.brightness = update.brightness;
+                zone.speed = update.speed;
+                zone.direction = update.direction;
                 self.cfg.scope = Scope::PerDevice;
                 self.save()?;
                 self.resume()
@@ -1179,6 +1215,7 @@ mod tests {
                 mode: "static".into(),
                 color: "FFFFFF".into(),
                 brightness: 100,
+                ..SavedDevice::default()
             },
             SavedDevice {
                 index: 1,
@@ -1187,6 +1224,7 @@ mod tests {
                 mode: "static".into(),
                 color: "38BDF8".into(),
                 brightness: 100,
+                ..SavedDevice::default()
             },
         ];
         *b.detected.lock().unwrap() = vec![
@@ -1310,6 +1348,77 @@ mod tests {
                 },
             ]))
         );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn rgb_zone_updates_and_enforces_mode_capabilities() {
+        use sysvane_wire::{RgbDirection, RgbModeCaps, RgbZone};
+        let (mut m, _b, _c, dir) = rig("zones", &[]);
+        m.cfg.devices = vec![SavedDevice {
+            index: 0,
+            name: "ASUS B850M (fake)".into(),
+            modes: vec!["Static".into(), "Rainbow".into()],
+            mode: "Static".into(),
+            color: "3ECF8E".into(),
+            brightness: 100,
+            speed: None,
+            direction: None,
+            mode_caps: vec![
+                RgbModeCaps {
+                    mode: "Static".into(),
+                    color: true,
+                    speed: false,
+                    direction: false,
+                    brightness: true,
+                    per_zone: true,
+                },
+                RgbModeCaps {
+                    mode: "Rainbow".into(),
+                    color: false,
+                    speed: true,
+                    direction: true,
+                    brightness: true,
+                    per_zone: true,
+                },
+            ],
+            zones: vec![RgbZone {
+                index: 1,
+                name: "Gen2 ARGB 1".into(),
+                led_count: 32,
+                mode: "Static".into(),
+                color: "3ECF8E".into(),
+                speed: None,
+                direction: None,
+                brightness: 100,
+            }],
+        }];
+        assert!(
+            m.set(
+                ControlId::RgbZone,
+                ControlValue::Text("0,1,Static,FFFFFF,80,50,".into())
+            )
+            .is_err(),
+            "Static does not support speed"
+        );
+        assert!(
+            m.set(
+                ControlId::RgbZone,
+                ControlValue::Text("0,9,Static,FFFFFF,80,,".into())
+            )
+            .is_err(),
+            "unknown zone index"
+        );
+        m.set(
+            ControlId::RgbZone,
+            ControlValue::Text("0,1,Rainbow,3ECF8E,70,40,clockwise".into()),
+        )
+        .unwrap();
+        let z = &m.rgb_devices()[0].zones[0];
+        assert_eq!(z.mode, "Rainbow");
+        assert_eq!(z.brightness, 70);
+        assert_eq!(z.speed, Some(40));
+        assert_eq!(z.direction, Some(RgbDirection::Clockwise));
         let _ = std::fs::remove_dir_all(dir);
     }
 }

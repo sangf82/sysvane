@@ -3,7 +3,7 @@
 
 export type TempKind = "cpu" | "ccd" | "sensor";
 
-export type DeviceId = "core" | "fake" | "lcd" | "rgb" | { monitor: number };
+export type DeviceId = "core" | "fake" | "lcd" | "rgb" | { monitor: number } | { fan: number };
 
 export type ControlId =
   | "autostart"
@@ -39,7 +39,12 @@ export type ControlId =
   | "rgb_scope"
   | "rgb_all"
   | "rgb_device"
-  | { vcp: number };
+  | "rgb_zone"
+  | "battery_low_threshold"
+  | "fan_mode"
+  | "fan_curve"
+  | { vcp: number }
+  | { fan_speed: number };
 
 export type ControlValue = boolean | number | string;
 
@@ -47,8 +52,24 @@ export type DeviceStatus = "ok" | "failed";
 
 export type ExtraKind = "range" | "list";
 
+export type BatteryKind = "keyboard" | "mouse" | "headset" | "controller" | "other";
+
+export type ConnectionKind = "wireless24" | "bluetooth" | "wired" | "unknown";
+
+export type BatteryStatus = "ok" | "sleeping" | "disconnected" | "unreadable";
+
+export type RgbDirection = "forward" | "backward" | "left" | "right" | "up" | "down" | "clockwise" | "counter_clockwise";
+
+export type FanKind = "pump" | "cpu_fan" | "chassis_fan";
+
+export type FanMode = "bios" | "manual";
+
+export type FanTempSource = "cpu" | "gpu" | "motherboard" | "coolant" | "unknown";
+
+export type FanProfile = "bios" | "silent" | "standard" | "turbo" | "full_speed" | "manual";
+
 // Protocol version, as `PROTOCOL` in the wire crate.
-export const PROTOCOL = 9;
+export const PROTOCOL = 10;
 
 // Seconds between snapshots, as TICK in the wire crate.
 export const TICK_S = 1;
@@ -187,6 +208,7 @@ export type Device = {
   cards: LcdCard[];
   busy: boolean;
   rgb_devices: RgbDevice[];
+  fans: FanHeader[];
 };
 export type LcdCard = {
   kind: string;
@@ -205,6 +227,61 @@ export type RgbDevice = {
   mode: string;
   color: string;
   brightness: number;
+  speed: number | null;
+  direction: RgbDirection | null;
+  mode_caps: RgbModeCaps[];
+  zones: RgbZone[];
+};
+
+export type RgbModeCaps = {
+  mode: string;
+  color: boolean;
+  speed: boolean;
+  direction: boolean;
+  brightness: boolean;
+  per_zone: boolean;
+};
+
+export type RgbZone = {
+  index: number;
+  name: string;
+  led_count: number;
+  mode: string;
+  color: string;
+  speed: number | null;
+  direction: RgbDirection | null;
+  brightness: number;
+};
+
+export type BatteryDevice = {
+  id: string;
+  name: string;
+  kind: BatteryKind;
+  connection: ConnectionKind;
+  status: BatteryStatus;
+  percent: number | null;
+  charging: boolean | null;
+  read_at_s: number | null;
+  low_threshold_pct: number;
+};
+
+export type FanCurvePoint = {
+  temp_c: number;
+  duty_pct: number;
+};
+
+export type FanHeader = {
+  id: number;
+  name: string;
+  kind: FanKind;
+  rpm: number | null;
+  duty_pct: number | null;
+  mode: FanMode;
+  temp_source: FanTempSource;
+  min_duty_pct: number;
+  profile: FanProfile;
+  curve: FanCurvePoint[];
+  write_denied_reason: string | null;
 };
 
 export type Snapshot = {
@@ -218,4 +295,5 @@ export type Snapshot = {
   temps: Temp[];
   processes: Proc[];
   devices: Device[];
+  batteries: BatteryDevice[];
 };

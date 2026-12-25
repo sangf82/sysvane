@@ -2,6 +2,7 @@
 //! costs only its own device: the core, the pipe and the other modules keep going. The watchdog is the
 //! clock on the call in progress; a module is reported failed while a call outlasts `DEADLINE`.
 
+pub mod battery;
 pub mod config;
 pub mod devices;
 #[cfg(debug_assertions)]
@@ -59,6 +60,14 @@ pub trait Module: Send + 'static {
     fn rgb_devices(&self) -> Vec<sysvane_wire::RgbDevice> {
         Vec::new()
     }
+    /// Fan only: monitored fan headers (read-only in this protocol version).
+    fn fans(&self) -> Vec<sysvane_wire::FanHeader> {
+        Vec::new()
+    }
+    /// Wireless peripheral batteries reported by this module.
+    fn batteries(&self) -> Vec<sysvane_wire::BatteryDevice> {
+        Vec::new()
+    }
     /// True while asynchronous hardware work (such as a child process) is still in flight.
     fn busy(&self) -> bool {
         false
@@ -99,6 +108,8 @@ struct Shared {
     extras: Vec<sysvane_wire::Extra>,
     cards: Vec<sysvane_wire::LcdCard>,
     rgb_devices: Vec<sysvane_wire::RgbDevice>,
+    fans: Vec<sysvane_wire::FanHeader>,
+    batteries: Vec<sysvane_wire::BatteryDevice>,
     error: Option<String>,
     /// Start of the call in progress, if any.
     busy_since: Option<Instant>,
@@ -180,6 +191,8 @@ impl Host {
                     extras,
                     cards,
                     rgb,
+                    fans,
+                    batteries,
                     m_busy,
                     m_clear,
                 ) = (
@@ -192,6 +205,8 @@ impl Host {
                     module.extras(),
                     module.cards(),
                     module.rgb_devices(),
+                    module.fans(),
+                    module.batteries(),
                     module.busy(),
                     module.clear_error(),
                 );
@@ -205,6 +220,8 @@ impl Host {
                 s.extras = extras;
                 s.cards = cards;
                 s.rgb_devices = rgb;
+                s.fans = fans;
+                s.batteries = batteries;
                 s.module_busy = m_busy;
                 // A quiet tick keeps the last error on show unless the module recovered cleanly.
                 if !(tick && result.is_ok()) || m_clear {
@@ -235,6 +252,10 @@ impl Host {
         self.tx.try_send(Job::Reapply).is_ok()
     }
 
+    pub fn batteries(&self) -> Vec<sysvane_wire::BatteryDevice> {
+        self.shared.lock().unwrap().batteries.clone()
+    }
+
     pub fn device(&self) -> Device {
         let s = self.shared.lock().unwrap();
         let hung = s.busy_since.is_some_and(|t| t.elapsed() > self.deadline);
@@ -260,6 +281,7 @@ impl Host {
             extras: s.extras.clone(),
             cards: s.cards.clone(),
             rgb_devices: s.rgb_devices.clone(),
+            fans: s.fans.clone(),
             busy: s.module_busy || (s.busy_since.is_some() && !s.quiet),
         }
     }

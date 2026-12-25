@@ -4,6 +4,7 @@
 use super::conflicts::DYNAMIC_LIGHTING;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
+use sysvane_wire::{RgbDirection, RgbModeCaps, RgbZone};
 
 const MAX_NAME: usize = 64;
 const MAX_PROFILES: usize = 64;
@@ -32,6 +33,12 @@ pub struct SavedDevice {
     pub mode: String,
     pub color: String,
     pub brightness: u8,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub speed: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub direction: Option<RgbDirection>,
+    pub mode_caps: Vec<RgbModeCaps>,
+    pub zones: Vec<RgbZone>,
 }
 
 /// Off by default: nothing is applied until the owner turns it on.
@@ -113,6 +120,113 @@ pub fn valid_brightness(v: i64) -> Result<u8, String> {
         Ok(b @ 0..=100) => Ok(b),
         _ => Err(format!("brightness is 0 to 100, not {v}")),
     }
+}
+
+pub fn valid_speed(v: i64) -> Result<u8, String> {
+    match u8::try_from(v) {
+        Ok(s @ 0..=100) => Ok(s),
+        _ => Err(format!("speed is 0 to 100, not {v}")),
+    }
+}
+
+pub fn valid_direction(s: &str) -> Result<RgbDirection, String> {
+    match s.trim() {
+        "forward" => Ok(RgbDirection::Forward),
+        "backward" => Ok(RgbDirection::Backward),
+        "left" => Ok(RgbDirection::Left),
+        "right" => Ok(RgbDirection::Right),
+        "up" => Ok(RgbDirection::Up),
+        "down" => Ok(RgbDirection::Down),
+        "clockwise" => Ok(RgbDirection::Clockwise),
+        "counter_clockwise" => Ok(RgbDirection::CounterClockwise),
+        other => Err(format!("not a direction: {other:?}")),
+    }
+}
+
+/// Validated payload of `ControlId::RgbZone`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ZoneUpdate {
+    pub device_index: u8,
+    pub zone_index: u8,
+    pub mode: String,
+    pub color: String,
+    pub brightness: u8,
+    pub speed: Option<u8>,
+    pub direction: Option<RgbDirection>,
+}
+
+/// `<device_index>,<zone_index>,<mode>,<RRGGBB>,<brightness>,<speed>,<direction>`.
+/// `speed` and `direction` may be empty when unsupported by the mode.
+pub fn parse_zone(text: &str) -> Result<ZoneUpdate, String> {
+    let parts: Vec<&str> = text.split(',').collect();
+    let &[
+        device_index,
+        zone_index,
+        mode,
+        color,
+        brightness,
+        speed,
+        direction,
+    ] = parts.as_slice()
+    else {
+        return Err(
+            "expected device_index,zone_index,mode,colour,brightness,speed,direction".to_owned(),
+        );
+    };
+    let device_index: u8 = device_index
+        .trim()
+        .parse()
+        .map_err(|_| format!("not a device number: {device_index:?}"))?;
+    let zone_index: u8 = zone_index
+        .trim()
+        .parse()
+        .map_err(|_| format!("not a zone number: {zone_index:?}"))?;
+    let speed = if speed.trim().is_empty() {
+        None
+    } else {
+        let v: i64 = speed
+            .trim()
+            .parse()
+            .map_err(|_| format!("speed is not a number: {speed:?}"))?;
+        Some(valid_speed(v)?)
+    };
+    let direction = if direction.trim().is_empty() {
+        None
+    } else {
+        Some(valid_direction(direction)?)
+    };
+    Ok(ZoneUpdate {
+        device_index,
+        zone_index,
+        mode: valid_mode(mode)?,
+        color: valid_hex_color(color)?,
+        brightness: parse_brightness(brightness)?,
+        speed,
+        direction,
+    })
+}
+
+/// Checks a zone update against the mode's declared capabilities, when the device reports them.
+pub fn validate_zone_caps(caps: &[RgbModeCaps], update: &ZoneUpdate) -> Result<(), String> {
+    let Some(cap) = caps
+        .iter()
+        .find(|c| c.mode.eq_ignore_ascii_case(&update.mode))
+    else {
+        return Ok(());
+    };
+    if !cap.per_zone {
+        return Err(format!(
+            "mode {} does not support per-zone control",
+            update.mode
+        ));
+    }
+    if update.speed.is_some() && !cap.speed {
+        return Err(format!("mode {} does not support speed", update.mode));
+    }
+    if update.direction.is_some() && !cap.direction {
+        return Err(format!("mode {} does not support direction", update.mode));
+    }
+    Ok(())
 }
 
 fn parse_brightness(s: &str) -> Result<u8, String> {
@@ -309,10 +423,89 @@ mod tests {
             mode: "Static".into(),
             color: "00FF00".into(),
             brightness: 40,
+            speed: None,
+            direction: None,
+            mode_caps: vec![RgbModeCaps {
+                mode: "Static".into(),
+                color: true,
+                speed: false,
+                direction: false,
+                brightness: true,
+                per_zone: true,
+            }],
+            zones: vec![RgbZone {
+                index: 0,
+                name: "DIMM".into(),
+                led_count: 10,
+                mode: "Static".into(),
+                color: "00FF00".into(),
+                speed: None,
+                direction: None,
+                brightness: 40,
+            }],
         });
         let text = toml::to_string(&cfg).unwrap();
         let back: Config = toml::from_str(&text).unwrap();
         assert_eq!(back, cfg);
+    }
+
+    #[test]
+    fn zone_updates_and_capabilities_are_validated() {
+        let u = parse_zone("0,1,Rainbow,3ECF8E,80,50,clockwise").unwrap();
+        assert_eq!(
+            u,
+            ZoneUpdate {
+                device_index: 0,
+                zone_index: 1,
+                mode: "Rainbow".into(),
+                color: "3ECF8E".into(),
+                brightness: 80,
+                speed: Some(50),
+                direction: Some(RgbDirection::Clockwise),
+            }
+        );
+        let static_u = parse_zone("0,1,Static,FFFFFF,100,,").unwrap();
+        assert_eq!(static_u.speed, None);
+        assert_eq!(static_u.direction, None);
+        for bad in [
+            "0,1,Static,FFFFFF,100",
+            "0,1,Static,FFFFFF,101,,",
+            "0,1,Static,FFFFFF,80,101,",
+            "0,1,Static,FFFFFF,80,-1,",
+            "0,1,Static,FFFFFF,80,50,diagonal",
+            "0,256,Static,FFFFFF,80,,",
+            "0,1,--evil,FFFFFF,80,,",
+        ] {
+            assert!(parse_zone(bad).is_err(), "{bad}");
+        }
+        let caps = [
+            RgbModeCaps {
+                mode: "Static".into(),
+                color: true,
+                speed: false,
+                direction: false,
+                brightness: true,
+                per_zone: true,
+            },
+            RgbModeCaps {
+                mode: "Autonomous".into(),
+                color: false,
+                speed: false,
+                direction: false,
+                brightness: false,
+                per_zone: false,
+            },
+        ];
+        assert!(validate_zone_caps(&caps, &static_u).is_ok());
+        assert!(
+            validate_zone_caps(&caps, &parse_zone("0,1,Static,FFFFFF,80,50,").unwrap()).is_err()
+        );
+        assert!(
+            validate_zone_caps(&caps, &parse_zone("0,1,Static,FFFFFF,80,,left").unwrap()).is_err()
+        );
+        assert!(
+            validate_zone_caps(&caps, &parse_zone("0,1,Autonomous,FFFFFF,80,,").unwrap()).is_err()
+        );
     }
 
     #[test]

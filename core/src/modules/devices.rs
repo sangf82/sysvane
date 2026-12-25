@@ -2,12 +2,13 @@
 //! the command pipe never touches a device and two commands never run together. The result shows in the
 //! next snapshot (`snapshot()`); there is no reply.
 
-use crate::modules::Host;
-use std::sync::atomic::{AtomicBool, Ordering};
+use crate::modules::{Host, battery, fan};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::sync::{Arc, Mutex};
 use sysvane_wire::{
-    Command, Control, ControlId, ControlValue, Device, DeviceId, DeviceStatus, PROTOCOL,
+    BatteryDevice, Command, Control, ControlId, ControlValue, Device, DeviceId, DeviceStatus,
+    PROTOCOL,
 };
 
 /// A client that floods the pipe loses its commands instead of growing a queue.
@@ -15,6 +16,7 @@ const QUEUE: usize = 16;
 
 pub struct Devices {
     autostart: AtomicBool,
+    low_battery_pct: AtomicU8,
     error: Mutex<Option<String>>,
     register: fn(bool) -> Result<(), String>,
     modules: Mutex<Vec<Host>>,
@@ -41,6 +43,7 @@ impl Devices {
         let (tx, rx) = sync_channel(QUEUE);
         let devices = Arc::new(Self {
             autostart: AtomicBool::new(initial),
+            low_battery_pct: AtomicU8::new(battery::DEFAULT_LOW_THRESHOLD_PCT),
             error: Mutex::new(None),
             register,
             modules: Mutex::new(modules),
@@ -68,6 +71,17 @@ impl Devices {
     }
 
     fn apply(&self, command: Command) {
+        if matches!(command.device, DeviceId::Fan(_))
+            || matches!(
+                command.control,
+                ControlId::FanMode | ControlId::FanCurve | ControlId::FanSpeed(_)
+            )
+        {
+            let msg = fan::reject_write(command.control, &command.value).unwrap_err();
+            crate::system::log::error(&format!("command failed: {msg}"));
+            *self.error.lock().unwrap() = Some(msg);
+            return;
+        }
         if command.device != DeviceId::Core {
             // A module reports its own failure in its own device entry.
             let sent = self
@@ -92,6 +106,9 @@ impl Devices {
             (DeviceId::Core, ControlId::Scan, ControlValue::Bool(true)) => {
                 self.rescan();
                 Ok(())
+            }
+            (DeviceId::Core, ControlId::BatteryLowThreshold, ControlValue::Int(pct)) => {
+                self.set_low_battery_pct(pct)
             }
             _ => Err("that control does not take this value".to_owned()),
         };
@@ -136,6 +153,32 @@ impl Devices {
         taken
     }
 
+    pub fn set_low_battery_pct(&self, pct: i64) -> Result<(), String> {
+        let valid = battery::valid_low_threshold(pct)?;
+        self.low_battery_pct.store(valid, Ordering::Relaxed);
+        Ok(())
+    }
+
+    pub fn low_battery_pct(&self) -> u8 {
+        self.low_battery_pct.load(Ordering::Relaxed)
+    }
+
+    pub fn batteries(&self) -> Vec<BatteryDevice> {
+        self.modules
+            .lock()
+            .unwrap()
+            .iter()
+            .flat_map(Host::batteries)
+            .filter(|b| match battery::valid_reading(b) {
+                Ok(()) => true,
+                Err(e) => {
+                    crate::system::log::error(&format!("battery reading dropped: {e}"));
+                    false
+                }
+            })
+            .collect()
+    }
+
     pub fn autostart(&self) -> bool {
         self.autostart.load(Ordering::Relaxed)
     }
@@ -161,6 +204,7 @@ impl Devices {
             extras: Vec::new(),
             cards: Vec::new(),
             rgb_devices: Vec::new(),
+            fans: Vec::new(),
             busy: false,
             status: if error.is_some() {
                 DeviceStatus::Failed
@@ -168,10 +212,16 @@ impl Devices {
                 DeviceStatus::Ok
             },
             error,
-            controls: vec![Control {
-                id: ControlId::Autostart,
-                value: ControlValue::Bool(self.autostart()),
-            }],
+            controls: vec![
+                Control {
+                    id: ControlId::Autostart,
+                    value: ControlValue::Bool(self.autostart()),
+                },
+                Control {
+                    id: ControlId::BatteryLowThreshold,
+                    value: ControlValue::Int(self.low_battery_pct().into()),
+                },
+            ],
         };
         std::iter::once(core)
             .chain(self.modules.lock().unwrap().iter().map(Host::device))
@@ -278,5 +328,101 @@ mod tests {
         wait("re-applied after resume", || {
             reapplied.load(Ordering::SeqCst) == 1
         });
+    }
+
+    #[test]
+    fn battery_threshold_is_validated() {
+        let d = Devices::with(false, |_| Ok(()), vec![], Vec::new);
+        assert_eq!(d.low_battery_pct(), battery::DEFAULT_LOW_THRESHOLD_PCT);
+        assert!(d.submit(Command {
+            protocol: PROTOCOL,
+            device: DeviceId::Core,
+            control: ControlId::BatteryLowThreshold,
+            value: ControlValue::Int(15),
+        }));
+        wait("threshold updated", || d.low_battery_pct() == 15);
+        for bad in [0, -1, 51, 100] {
+            assert!(d.submit(Command {
+                protocol: PROTOCOL,
+                device: DeviceId::Core,
+                control: ControlId::BatteryLowThreshold,
+                value: ControlValue::Int(bad),
+            }));
+            wait("bad threshold refused", || {
+                d.snapshot()[0].status == DeviceStatus::Failed
+            });
+            assert_eq!(d.low_battery_pct(), 15);
+        }
+    }
+
+    #[test]
+    fn fan_writes_are_refused_before_reaching_any_module() {
+        struct RecordingFan(Arc<AtomicBool>);
+        impl crate::modules::Module for RecordingFan {
+            fn id(&self) -> DeviceId {
+                DeviceId::Fan(0)
+            }
+            fn controls(&self) -> Vec<Control> {
+                Vec::new()
+            }
+            fn set(&mut self, _: ControlId, _: ControlValue) -> Result<(), String> {
+                self.0.store(true, Ordering::SeqCst);
+                Ok(())
+            }
+            fn reapply(&mut self) -> Result<(), String> {
+                Ok(())
+            }
+        }
+        let called = Arc::new(AtomicBool::new(false));
+        let d = Devices::with(
+            false,
+            |_| Ok(()),
+            vec![Host::spawn(RecordingFan(called.clone()))],
+            Vec::new,
+        );
+        for (device, control, value) in [
+            (
+                DeviceId::Fan(0),
+                ControlId::FanSpeed(0),
+                ControlValue::Int(80),
+            ),
+            (
+                DeviceId::Fan(0),
+                ControlId::FanMode,
+                ControlValue::Text("manual".into()),
+            ),
+            (
+                DeviceId::Fan(0),
+                ControlId::FanCurve,
+                ControlValue::Text("[]".into()),
+            ),
+            (
+                DeviceId::Fan(0),
+                ControlId::Profile,
+                ControlValue::Text("turbo".into()),
+            ),
+            (
+                DeviceId::Core,
+                ControlId::FanSpeed(0),
+                ControlValue::Int(80),
+            ),
+        ] {
+            assert!(d.submit(Command {
+                protocol: PROTOCOL,
+                device,
+                control,
+                value,
+            }));
+            wait("fan write refused", || {
+                d.snapshot()[0]
+                    .error
+                    .as_deref()
+                    .is_some_and(|e| e.contains("read-only"))
+            });
+        }
+        assert!(
+            !called.load(Ordering::SeqCst),
+            "fan module set() must never be called"
+        );
     }
 }

@@ -14,6 +14,8 @@ pub enum DeviceId {
     Lcd,
     /// OpenRGB lighting, run as an external `openrgb.exe`. Off until `ControlId::Enable` turns it on.
     Rgb,
+    /// A motherboard/controller fan chip, numbered in scan order. Read-only in this protocol version.
+    Fan(u8),
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Debug)]
@@ -93,6 +95,18 @@ pub enum ControlId {
     /// RGB: one detected controller, `Text("<index>,<mode>,<RRGGBB>,<brightness>")`, e.g. `"0,static,3ECF8E,80"`.
     /// Sets the scope to `per_device`; the index must be one of `Device.rgb_devices`.
     RgbDevice,
+    /// RGB: one zone of a detected controller,
+    /// `Text("<device_index>,<zone_index>,<mode>,<RRGGBB>,<brightness>,<speed>,<direction>")`.
+    /// `speed` (`0..=100`) and `direction` may be empty when unsupported by the mode.
+    RgbZone,
+    /// Core: low-battery warning threshold percentage, `Int(1..=50)`.
+    BatteryLowThreshold,
+    /// Fan: `Text("bios" | "manual")`. Refused by the core while fan support is read-only.
+    FanMode,
+    /// Fan: multi-point curve payload (`Text`). Refused by the core while fan support is read-only.
+    FanCurve,
+    /// Fan: manual duty (`Int(0..=100)`) for one header. Refused by the core while fan support is read-only.
+    FanSpeed(u8),
 }
 
 #[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]

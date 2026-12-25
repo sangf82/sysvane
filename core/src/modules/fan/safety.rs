@@ -1,17 +1,8 @@
 //! Fan safety rules that no setting, file or caller can bypass. Pure logic: the caller passes `now`, so no
 //! rule reads the clock or touches hardware. Emergency steps are not rate-limited (see `curve.rs`).
 
-use serde::{Deserialize, Serialize};
 use std::time::{Duration, Instant};
-
-/// What a header is for. Closed: an unknown kind fails the whole config file, it is never mapped.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum FanKind {
-    Pump,
-    CpuFan,
-    ChassisFan,
-}
+pub use sysvane_wire::FanKind;
 
 // TODO(owner): confirm before Phase 3
 pub const PUMP_FLOOR_PCT: u8 = 60;

@@ -13,6 +13,17 @@ use curve::{Curve, Follower};
 use safety::{FanKind, Guard, SafeDuty, Thermal, clamp_duty};
 use std::time::{Duration, Instant};
 
+/// Reason reported whenever any fan write command is refused in this read-only milestone.
+pub const READ_ONLY_REASON: &str = "read-only: fan writes are disabled in this build";
+
+/// Refuses every fan write command while fan control is read-only.
+pub fn reject_write(
+    control: sysvane_wire::ControlId,
+    _value: &sysvane_wire::ControlValue,
+) -> Result<(), String> {
+    Err(format!("{READ_ONLY_REASON} ({control:?})"))
+}
+
 /// A validated header from `config`. `curve: None` leaves the header to BIOS Q-Fan, and the engine never
 /// touches it.
 #[derive(Debug)]
@@ -481,5 +492,139 @@ mod tests {
         // A NaN step must not poison the hysteresis: a later real reading still retargets.
         let low = curve(FanKind::ChassisFan, &[(20.0, 20), (100.0, 20)]);
         assert_eq!(f.step(&low, 40.0, Duration::from_secs(10)), 20);
+    }
+
+    /// Read-only fake fan module for tests: exposes sample headers and refuses every `set`.
+    pub struct FakeReadOnlyFan {
+        id: sysvane_wire::DeviceId,
+        headers: Vec<sysvane_wire::FanHeader>,
+    }
+
+    impl FakeReadOnlyFan {
+        pub fn sample(index: u8) -> Self {
+            use sysvane_wire::{DeviceId, FanCurvePoint, FanHeader, FanProfile, FanTempSource};
+            let denied = Some(READ_ONLY_REASON.to_owned());
+            Self {
+                id: DeviceId::Fan(index),
+                headers: vec![
+                    FanHeader {
+                        id: 0,
+                        name: "CPU_FAN".into(),
+                        kind: FanKind::CpuFan,
+                        rpm: Some(1120),
+                        duty_pct: Some(45),
+                        mode: FanMode::Bios,
+                        temp_source: FanTempSource::Cpu,
+                        min_duty_pct: safety::CPU_FAN_FLOOR_PCT,
+                        profile: FanProfile::Standard,
+                        curve: vec![
+                            FanCurvePoint {
+                                temp_c: 30.0,
+                                duty_pct: 25,
+                            },
+                            FanCurvePoint {
+                                temp_c: 75.0,
+                                duty_pct: 80,
+                            },
+                            FanCurvePoint {
+                                temp_c: 85.0,
+                                duty_pct: 100,
+                            },
+                        ],
+                        write_denied_reason: denied.clone(),
+                    },
+                    FanHeader {
+                        id: 1,
+                        name: "CHA_FAN1".into(),
+                        kind: FanKind::ChassisFan,
+                        rpm: Some(820),
+                        duty_pct: Some(35),
+                        mode: FanMode::Bios,
+                        temp_source: FanTempSource::Motherboard,
+                        min_duty_pct: 0,
+                        profile: FanProfile::Silent,
+                        curve: vec![],
+                        write_denied_reason: denied.clone(),
+                    },
+                    FanHeader {
+                        id: 4,
+                        name: "AIO_PUMP".into(),
+                        kind: FanKind::Pump,
+                        rpm: Some(2450),
+                        duty_pct: Some(80),
+                        mode: FanMode::Bios,
+                        temp_source: FanTempSource::Cpu,
+                        min_duty_pct: safety::PUMP_FLOOR_PCT,
+                        profile: FanProfile::FullSpeed,
+                        curve: vec![
+                            FanCurvePoint {
+                                temp_c: 20.0,
+                                duty_pct: 60,
+                            },
+                            FanCurvePoint {
+                                temp_c: 80.0,
+                                duty_pct: 100,
+                            },
+                        ],
+                        write_denied_reason: denied,
+                    },
+                ],
+            }
+        }
+    }
+
+    impl crate::modules::Module for FakeReadOnlyFan {
+        fn id(&self) -> sysvane_wire::DeviceId {
+            self.id
+        }
+        fn name(&self) -> String {
+            "Fake Super I/O".into()
+        }
+        fn controls(&self) -> Vec<sysvane_wire::Control> {
+            Vec::new()
+        }
+        fn fans(&self) -> Vec<sysvane_wire::FanHeader> {
+            self.headers.clone()
+        }
+        fn set(
+            &mut self,
+            control: sysvane_wire::ControlId,
+            value: sysvane_wire::ControlValue,
+        ) -> Result<(), String> {
+            reject_write(control, &value)
+        }
+        fn reapply(&mut self) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn fake_read_only_fan_reports_sample_headers_and_refuses_every_write() {
+        use crate::modules::Module;
+        use sysvane_wire::{ControlId, ControlValue};
+        let mut fan = FakeReadOnlyFan::sample(0);
+        let headers = fan.fans();
+        assert_eq!(headers.len(), 3);
+        assert!(
+            headers
+                .iter()
+                .all(|h| h.write_denied_reason.as_deref() == Some(READ_ONLY_REASON))
+        );
+        for h in &headers {
+            assert_eq!(h.min_duty_pct, safety::floor_pct(h.kind));
+            if !h.curve.is_empty() {
+                assert!(curve::validate_wire_curve(h.kind, &h.curve).is_ok());
+            }
+        }
+        for (ctl, val) in [
+            (ControlId::FanSpeed(0), ControlValue::Int(80)),
+            (ControlId::FanMode, ControlValue::Text("manual".into())),
+            (ControlId::FanCurve, ControlValue::Text("[]".into())),
+            (ControlId::Profile, ControlValue::Text("turbo".into())),
+            (ControlId::Enable, ControlValue::Bool(true)),
+        ] {
+            let err = fan.set(ctl, val).unwrap_err();
+            assert!(err.contains("read-only"), "{err}");
+        }
     }
 }
