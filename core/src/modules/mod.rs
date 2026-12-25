@@ -18,6 +18,7 @@ pub mod monitor;
 pub mod registry;
 pub mod rgb;
 pub mod safety;
+pub mod steelseries;
 
 use device::{CapabilityKind, CapabilitySnapshot, ConnectionState, LogicalDevice, StableId};
 use std::collections::BTreeMap;

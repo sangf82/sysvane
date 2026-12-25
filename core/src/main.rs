@@ -102,9 +102,11 @@ fn monitors() -> Vec<modules::Host> {
 
 /// Compiled-in registry of **dynamic HID** device drivers (ROG Omni, SteelSeries, future Aura HID).
 /// Fixed backends (monitors, WinUSB LCD, OpenRGB CLI) are spawned directly in `main`/`modules` so
-/// they never shadow dynamic HID matching (Neon B-1). Currently empty until real HID drivers land.
+/// they never shadow dynamic HID matching (Neon B-1).
 fn builtin_registry() -> modules::registry::Registry {
-    modules::registry::Registry::new()
+    let mut reg = modules::registry::Registry::new();
+    reg.register(modules::steelseries::driver_entry(modules::hid::WinHid));
+    reg
 }
 
 /// The other compiled-in modules. The fake device exists in debug builds only. The LCD and RGB are always
