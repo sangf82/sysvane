@@ -97,15 +97,20 @@ struct Visibility {
 }
 
 impl Visibility {
-    /// `Some(visible)` when that changed.
-    fn update(&mut self, open: PageId) -> Option<bool> {
-        let visible = open == self.page;
+    /// `Some(visible)` when that changed. Without data the shell covers every page.
+    fn update(&mut self, open: PageId, has_data: bool) -> Option<bool> {
+        let visible = open == self.page && has_data;
         (visible != std::mem::replace(&mut self.visible, visible)).then_some(visible)
     }
 }
 
-/// Redraws the page's view on store changes only while the page is open. `changed` hears when it
-/// is left (`false`: stop timers, drop previews) and opened again (`true`); a page starts open.
+/// Whether `page` is on screen.
+pub fn shown(store: &Store, page: PageId) -> bool {
+    store.page == page && store.snap.is_some()
+}
+
+/// Redraws the page's view on store changes only while the page is on screen. `changed` hears when
+/// it leaves (`false`: stop timers, drop previews) and returns (`true`); a page starts on screen.
 /// Compute in `render`, not here: a hidden page does not render.
 pub fn follow<V: 'static>(
     store: &Entity<Store>,
@@ -118,7 +123,8 @@ pub fn follow<V: 'static>(
         visible: true,
     };
     cx.observe(store, move |view, store, cx| {
-        if let Some(visible) = seen.update(store.read(cx).page) {
+        let state = store.read(cx);
+        if let Some(visible) = seen.update(state.page, state.snap.is_some()) {
             changed(view, visible, cx);
         }
         if seen.visible {
@@ -187,9 +193,13 @@ mod tests {
             page: PageId::Lcd,
             visible: true,
         };
-        assert_eq!(v.update(PageId::Lcd), None);
-        assert_eq!(v.update(PageId::Fan), Some(false));
-        assert_eq!(v.update(PageId::Rgb), None);
-        assert_eq!(v.update(PageId::Lcd), Some(true));
+        assert_eq!(v.update(PageId::Lcd, true), None);
+        assert_eq!(v.update(PageId::Fan, true), Some(false));
+        assert_eq!(v.update(PageId::Rgb, true), None);
+        assert_eq!(v.update(PageId::Lcd, true), Some(true));
+        // The data goes (a core of another version) while the page stays open, and comes back.
+        assert_eq!(v.update(PageId::Lcd, false), Some(false));
+        assert_eq!(v.update(PageId::Lcd, false), None);
+        assert_eq!(v.update(PageId::Lcd, true), Some(true));
     }
 }

@@ -1,6 +1,7 @@
 //! Building blocks shared by pages: scroll area, panel, stat, meter, graph.
 
 use crate::i18n::{t, tf};
+use crate::pages::{self, PageId};
 use crate::store::Store;
 use crate::theme::{heat, strong_border};
 use gpui_kit::component::ActiveTheme;
@@ -256,12 +257,17 @@ pub fn chart(
         .child(row(muted(t("2 minutes ago"), cx), muted(t("now"), cx)))
 }
 
-/// A command's failure, or `Device.error` from the snapshot, on the page that asked.
+/// A command's failure, or `Device.error` from the snapshot, on the page that asked. `id` is
+/// unique on the page.
 #[allow(dead_code)] // For the control pages.
-pub fn error_line(message: impl Into<SharedString>, cx: &App) -> Stateful<Div> {
+pub fn error_line(
+    id: impl Into<ElementId>,
+    message: impl Into<SharedString>,
+    cx: &App,
+) -> Stateful<Div> {
     let message = message.into();
     div()
-        .id("command-error")
+        .id(id)
         .role(Role::Alert)
         .aria_label(message.clone())
         .flex()
@@ -278,13 +284,27 @@ pub fn error_line(message: impl Into<SharedString>, cx: &App) -> Stateful<Div> {
         .child(message)
 }
 
-/// A 0 to 100 control. It sends when the drag ends, keeps showing the chosen value while older
-/// snapshots arrive, is disabled while the core is away, and shows why a command failed.
-/// `read` finds the device's value in a snapshot.
+/// Which control a `HeldSlider` is, and where it lives.
+#[allow(dead_code)]
+pub struct SliderSpec {
+    pub page: PageId,
+    pub device: DeviceId,
+    pub control: ControlId,
+    /// An i18n key.
+    pub label: &'static str,
+    pub min: i64,
+    pub max: i64,
+}
+
+/// A whole-number slider. It sends when the drag ends, keeps showing the chosen value while older
+/// snapshots arrive, goes back to the device's value when the command fails, is disabled while the
+/// core is away, and does nothing while its page is hidden. `read` finds the device's value.
 #[allow(dead_code)] // For the control pages.
 pub struct HeldSlider {
     store: Entity<Store>,
     state: Entity<SliderState>,
+    /// Unique for each device and control.
+    id: SharedString,
     label: &'static str,
     held: Held,
     epoch: Instant,
@@ -294,71 +314,97 @@ pub struct HeldSlider {
 
 #[allow(dead_code)]
 impl HeldSlider {
-    /// `label` is an i18n key.
     pub fn new(
         store: Entity<Store>,
-        (device, control): (DeviceId, ControlId),
-        label: &'static str,
+        spec: SliderSpec,
         read: impl Fn(&Snapshot) -> Option<i64> + 'static,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let first = store.read(cx).snap.as_deref().and_then(&read).unwrap_or(0);
+        let SliderSpec {
+            page,
+            device,
+            control,
+            label,
+            min,
+            max,
+        } = spec;
+        let id = SharedString::from(format!("slider-{device:?}-{control:?}"));
+        let first = store
+            .read(cx)
+            .snap
+            .as_deref()
+            .and_then(&read)
+            .unwrap_or(min);
         let state = cx.new(|_| {
             SliderState::new()
-                .min(0.)
-                .max(100.)
+                .min(min as f32)
+                .max(max as f32)
                 .step(1.)
                 .default_value(first as f32)
         });
-        cx.subscribe(&state, move |this: &mut Self, _, event, cx| match event {
-            SliderEvent::Change(v) => {
-                this.held.drag(v.end().round() as i64);
-                cx.notify();
-            }
-            SliderEvent::Release(v) => {
-                let value = v.end().round() as i64;
-                this.held.release(value, this.epoch.elapsed());
-                let reply = this
-                    .store
-                    .read(cx)
-                    .send(device, control, ControlValue::Int(value));
-                cx.spawn(async move |this, cx| {
-                    let result = reply.await;
-                    let _ = this.update(cx, |this, cx| {
-                        if result.is_err() {
-                            this.held.cancel();
-                        }
-                        this.error = result.err();
-                        cx.notify();
-                    });
-                })
-                .detach();
-            }
-        })
+        cx.subscribe_in(
+            &state,
+            window,
+            move |this: &mut Self, _, event, window, cx| match event {
+                SliderEvent::Change(v) => {
+                    this.held.drag(v.end().round() as i64);
+                    cx.notify();
+                }
+                SliderEvent::Release(v) => {
+                    let value = v.end().round() as i64;
+                    let ticket = this.held.release(value, this.epoch.elapsed());
+                    this.error = None;
+                    let reply = this
+                        .store
+                        .read(cx)
+                        .send(device, control, ControlValue::Int(value));
+                    cx.spawn_in(window, async move |this, cx| {
+                        let result = reply.await;
+                        let _ = this.update_in(cx, |this, window, cx| {
+                            if this.held.answered(ticket, result.is_ok()) {
+                                this.error = result.err();
+                                this.sync(window, cx);
+                            }
+                        });
+                    })
+                    .detach();
+                }
+            },
+        )
         .detach();
         cx.observe_in(&store, window, move |this, store, window, cx| {
-            if let Some(value) = store.read(cx).snap.as_deref().and_then(&read) {
+            let store = store.read(cx);
+            if !pages::shown(store, page) {
+                return;
+            }
+            if let Some(value) = store.snap.as_deref().and_then(&read) {
                 this.device_value = value;
             }
-            let shown = this.held.shown(this.device_value, this.epoch.elapsed());
-            this.state.update(cx, |state, cx| {
-                if state.value().end().round() as i64 != shown {
-                    state.set_value(shown as f32, window, cx);
-                }
-            });
-            cx.notify();
+            this.sync(window, cx);
         })
         .detach();
         Self {
             store,
             state,
+            id,
             label,
             held: Held::default(),
             epoch: Instant::now(),
             device_value: first,
             error: None,
         }
+    }
+
+    /// Puts the thumb where `held` says.
+    fn sync(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let shown = self.held.shown(self.device_value, self.epoch.elapsed());
+        self.state.update(cx, |state, cx| {
+            if state.value().end().round() as i64 != shown {
+                state.set_value(shown as f32, window, cx);
+            }
+        });
+        cx.notify();
     }
 }
 
@@ -368,14 +414,22 @@ impl Render for HeldSlider {
         let value = self.state.read(cx).value().end().round();
         let label = t(self.label);
         div()
-            .id(self.label)
+            .id(self.id.clone())
             .role(Role::Group)
             .aria_label(format!("{label}: {value}"))
             .flex()
             .flex_col()
             .gap_1()
             .child(row(label, div().child(format!("{value}"))).text_xs())
-            .child(Slider::new(&self.state).disabled(!online))
-            .children(self.error.clone().map(|e| error_line(e, cx)))
+            .child(
+                Slider::new(&self.state)
+                    .accessibility_label(label)
+                    .disabled(!online),
+            )
+            .children(
+                self.error
+                    .clone()
+                    .map(|e| error_line(SharedString::from(format!("{}-error", self.id)), e, cx)),
+            )
     }
 }

@@ -9,22 +9,33 @@ const PATIENCE: Duration = Duration::from_secs(3);
 pub struct Held {
     value: Option<i64>,
     sent: Option<Duration>,
+    /// Counts gestures, so a late answer to an old one is ignored.
+    gesture: u64,
 }
 
 impl Held {
     /// The user is choosing: snapshots do not move the control.
     pub fn drag(&mut self, value: i64) {
+        self.gesture += 1;
         (self.value, self.sent) = (Some(value), None);
     }
 
     /// The value was sent at `now`, a time on any clock that only goes forward.
-    pub fn release(&mut self, value: i64, now: Duration) {
+    /// Returns the ticket to give `answered` when the command's result arrives.
+    pub fn release(&mut self, value: i64, now: Duration) -> u64 {
+        self.gesture += 1;
         (self.value, self.sent) = (Some(value), Some(now));
+        self.gesture
     }
 
-    /// The command failed: show the device's value again.
-    pub fn cancel(&mut self) {
-        (self.value, self.sent) = (None, None);
+    /// False when the user has moved the control since: ignore that result. A failure lets go of
+    /// the value, so the device's shows again.
+    pub fn answered(&mut self, ticket: u64, ok: bool) -> bool {
+        let current = ticket == self.gesture;
+        if current && !ok {
+            (self.value, self.sent) = (None, None);
+        }
+        current
     }
 
     /// The value to show, given what the latest snapshot says.
@@ -32,7 +43,7 @@ impl Held {
         if let (Some(value), Some(sent)) = (self.value, self.sent)
             && (value == device || now.saturating_sub(sent) >= PATIENCE)
         {
-            self.cancel();
+            (self.value, self.sent) = (None, None);
         }
         self.value.unwrap_or(device)
     }
@@ -55,5 +66,20 @@ mod tests {
         assert_eq!(held.shown(20, at(103)), 20);
         held.release(70, at(103));
         assert_eq!(held.shown(20, at(106)), 20);
+    }
+
+    #[test]
+    fn only_the_latest_gesture_is_answered() {
+        let at = Duration::from_secs;
+        let mut held = Held::default();
+        let first = held.release(40, at(0));
+        held.drag(60);
+        assert!(!held.answered(first, false));
+        assert_eq!(held.shown(10, at(1)), 60);
+        let second = held.release(60, at(1));
+        assert!(held.answered(second, true));
+        assert_eq!(held.shown(10, at(2)), 60);
+        assert!(held.answered(second, false));
+        assert_eq!(held.shown(10, at(2)), 10);
     }
 }

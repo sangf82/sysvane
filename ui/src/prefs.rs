@@ -11,6 +11,8 @@ pub struct Prefs {
     pub theme: String,
     /// `Lang::name`.
     pub lang: String,
+    /// Column names the Processes page hides.
+    pub hidden_columns: Vec<String>,
 }
 
 pub fn path() -> Option<PathBuf> {
@@ -51,6 +53,7 @@ mod tests {
         let prefs = Prefs {
             theme: "dark".into(),
             lang: "vi".into(),
+            hidden_columns: vec!["pid".into()],
         };
         prefs.save(&file).unwrap();
         prefs.save(&file).unwrap();
