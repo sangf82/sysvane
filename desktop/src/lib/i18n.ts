@@ -29,6 +29,7 @@ const VI = {
   "sysvane-core did not restart with administrator rights. Check the log folder or try again.": "sysvane-core chưa khởi động lại với quyền quản trị. Kiểm tra thư mục nhật ký hoặc thử lại.",
   "Restarting with administrator rights…": "Đang khởi động lại với quyền quản trị…",
   "Data folder is not trusted: {why}": "Thư mục dữ liệu không an toàn: {why}",
+  "Old data folder was moved to {name} to keep your files safe. SysVane started with default settings.": "Đã cất thư mục dữ liệu cũ sang {name} để giữ an toàn. SysVane đã khởi động với cài đặt mặc định.",
   "PawnIO is not installed. Reinstall SysVane to restore CPU temperature.": "Chưa cài đặt PawnIO. Hãy cài lại SysVane để khôi phục nhiệt độ CPU.",
   "sysvane-core.exe could not be started. Reinstall SysVane, or check that the file is next to sysvane-ui.exe.": "Không khởi động được sysvane-core.exe. Hãy cài lại SysVane hoặc kiểm tra file này nằm cạnh sysvane-ui.exe.",
   "Not now": "Để sau",

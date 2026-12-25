@@ -25,7 +25,7 @@ import "./styles.css";
 type Page = "overview" | "performance" | "processes" | "devices" | "settings";
 
 const BANNER_DISMISS_KEY = "sysvane.banner.dismissed";
-const NOTICE_KINDS: NoticeKind[] = ["admin", "trust", "pawnio", "notemp"];
+const NOTICE_KINDS: NoticeKind[] = ["admin", "trust", "quarantined", "pawnio", "notemp"];
 const readDismissedKinds = (): Set<NoticeKind> => {
   try {
     const raw = sessionStorage.getItem(BANNER_DISMISS_KEY);
@@ -201,6 +201,7 @@ export default function App() {
     );
   const needsAdmin = !s.host.admin;
   const dataDirError = s.host.data_dir_error;
+  const quarantinedDir = s.host.quarantined_data_dir;
   const missingPawnio = s.host.admin && !s.host.pawnio;
   const noTempBanner = noTemp && !cpuTemp(s);
   const notice = revealed
@@ -209,6 +210,7 @@ export default function App() {
         needsAdmin,
         elevateError,
         dataDirError,
+        quarantinedDir,
         missingPawnio,
         noTempBanner,
         dismissed: dismissedKinds,
@@ -217,6 +219,7 @@ export default function App() {
   const adminMessage = (() => {
     if (!notice) return null;
     if (notice.kind === "trust") return t("Data folder is not trusted: {why}", { why: notice.detail });
+    if (notice.kind === "quarantined") return t("Old data folder was moved to {name} to keep your files safe. SysVane started with default settings.", { name: notice.name });
     if (notice.kind === "pawnio") return t("PawnIO is not installed. Reinstall SysVane to restore CPU temperature.");
     if (notice.kind === "notemp") return t("CPU temperature unavailable");
     if (elevating) return t("Restarting with administrator rights…");

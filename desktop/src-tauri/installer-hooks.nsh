@@ -60,7 +60,7 @@
   nsExec::ExecToLog '"$INSTDIR\sysvane-core.exe" --register-task'
   Pop $0
   ${If} $0 = 2
-    MessageBox MB_OK|MB_ICONEXCLAMATION "SysVane could not register its elevated task because $%ProgramData%\SysVane is not trusted (often created by an earlier non-admin run).$\r$\n$\r$\nBack up or rename that folder once as administrator, then run the installer again." /SD IDOK
+    MessageBox MB_OK|MB_ICONEXCLAMATION "SysVane could not register its elevated task because $%ProgramData%\SysVane could not be secured or moved aside automatically.$\r$\n$\r$\nClose any program using that folder, back it up or rename it once as administrator, then run the installer again." /SD IDOK
   ${ElseIf} $0 = 3
     MessageBox MB_OK|MB_ICONEXCLAMATION "SysVane could not register its elevated task because sysvane-core.exe is not inside a trusted Program Files folder.$\r$\n$\r$\nInstall SysVane to the default Program Files folder and try again." /SD IDOK
   ${ElseIf} $0 != 0

@@ -1,4 +1,4 @@
-export type NoticeKind = "admin" | "trust" | "pawnio" | "notemp";
+export type NoticeKind = "admin" | "trust" | "quarantined" | "pawnio" | "notemp";
 
 export type ElevateError = {
   status: "cancelled" | "task_failed" | "start_failed" | "kill_failed" | "not_elevated";
@@ -11,6 +11,7 @@ export type NoticeInput = {
   needsAdmin: boolean;
   elevateError: ElevateError | null;
   dataDirError: string | null;
+  quarantinedDir: string | null;
   missingPawnio: boolean;
   noTempBanner: boolean;
   dismissed: ReadonlySet<NoticeKind>;
@@ -19,6 +20,7 @@ export type NoticeInput = {
 export type NoticeChoice =
   | { kind: "admin"; showAction: true; error: ElevateError | null }
   | { kind: "trust"; showAction: false; detail: string }
+  | { kind: "quarantined"; showAction: false; name: string }
   | { kind: "pawnio"; showAction: false }
   | { kind: "notemp"; showAction: false };
 
@@ -35,6 +37,9 @@ export function selectNotice(input: NoticeInput): NoticeChoice | null {
   }
   if (input.dataDirError && !input.dismissed.has("trust")) {
     return { kind: "trust", showAction: false, detail: input.dataDirError };
+  }
+  if (input.quarantinedDir && !input.dismissed.has("quarantined")) {
+    return { kind: "quarantined", showAction: false, name: input.quarantinedDir };
   }
   if (input.missingPawnio && !input.dismissed.has("pawnio")) {
     return { kind: "pawnio", showAction: false };

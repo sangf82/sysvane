@@ -48,6 +48,7 @@ fn host(totals: &SysTotals) -> Host {
         pawnio: crate::sensors::cputemp::pawnio_installed(),
         log_dir: crate::system::log::dir().display().to_string(),
         data_dir_error: crate::system::trust::refusal(),
+        quarantined_data_dir: crate::system::trust::quarantined(),
     }
 }
 

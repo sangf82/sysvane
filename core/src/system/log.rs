@@ -88,8 +88,8 @@ fn rotate(dir: &Path) {
     }
 }
 
-/// UTC as `2026-11-12T10:15:30Z`.
-fn timestamp(now: SystemTime) -> String {
+/// UTC date-time parts `(year, month, day, hour, minute, second)`.
+pub(crate) fn civil_utc(now: SystemTime) -> (i64, i64, i64, i64, i64, i64) {
     let secs = now.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs()) as i64;
     let (days, rest) = (secs.div_euclid(86_400), secs.rem_euclid(86_400));
     // Days since 1970-01-01 to a civil date (Howard Hinnant's algorithm).
@@ -102,12 +102,13 @@ fn timestamp(now: SystemTime) -> String {
     let day = doy - (153 * mp + 2) / 5 + 1;
     let month = if mp < 10 { mp + 3 } else { mp - 9 };
     let year = yoe + era * 400 + i64::from(month <= 2);
-    format!(
-        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
-        rest / 3600,
-        rest % 3600 / 60,
-        rest % 60
-    )
+    (year, month, day, rest / 3600, rest % 3600 / 60, rest % 60)
+}
+
+/// UTC as `2026-11-12T10:15:30Z`.
+fn timestamp(now: SystemTime) -> String {
+    let (year, month, day, h, m, s) = civil_utc(now);
+    format!("{year:04}-{month:02}-{day:02}T{h:02}:{m:02}:{s:02}Z")
 }
 
 #[cfg(test)]

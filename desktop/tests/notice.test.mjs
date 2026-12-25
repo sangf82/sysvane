@@ -7,6 +7,7 @@ const base = {
   needsAdmin: false,
   elevateError: null,
   dataDirError: null,
+  quarantinedDir: null,
   missingPawnio: false,
   noTempBanner: false,
   dismissed: new Set(),
@@ -63,12 +64,13 @@ test("elevating takes priority even when admin was dismissed", () => {
   );
 });
 
-test("priority order is admin > trust > pawnio > notemp", () => {
+test("priority order is admin > trust > quarantined > pawnio > notemp", () => {
   assert.equal(
     selectNotice({
       ...base,
       needsAdmin: true,
       dataDirError: "bad",
+      quarantinedDir: "SysVane.untrusted-20261226-003500",
       missingPawnio: true,
       noTempBanner: true,
     })?.kind,
@@ -78,16 +80,28 @@ test("priority order is admin > trust > pawnio > notemp", () => {
     selectNotice({
       ...base,
       dataDirError: "bad",
+      quarantinedDir: "SysVane.untrusted-20261226-003500",
       missingPawnio: true,
       noTempBanner: true,
     })?.kind,
     "trust",
   );
+  assert.deepEqual(
+    selectNotice({
+      ...base,
+      quarantinedDir: "SysVane.untrusted-20261226-003500",
+      missingPawnio: true,
+      noTempBanner: true,
+    }),
+    { kind: "quarantined", showAction: false, name: "SysVane.untrusted-20261226-003500" },
+  );
   assert.equal(
     selectNotice({
       ...base,
+      quarantinedDir: "SysVane.untrusted-20261226-003500",
       missingPawnio: true,
       noTempBanner: true,
+      dismissed: new Set(["quarantined"]),
     })?.kind,
     "pawnio",
   );
