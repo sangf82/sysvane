@@ -1,8 +1,9 @@
 //! Fake device: no hardware, one `level` control, saved in `fake.toml`. It is the reference for every later
 //! module (config load, validation, re-apply) and what the UI is tested against. Debug builds only.
 
-use crate::modules::Module;
+use crate::modules::DeviceDriver;
 use crate::modules::config;
+use crate::modules::device::{CapabilityKind, StableId};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use sysvane_wire::{Control, ControlId, ControlValue, DeviceId};
@@ -34,9 +35,21 @@ impl Fake {
     }
 }
 
-impl Module for Fake {
+impl DeviceDriver for Fake {
     fn id(&self) -> DeviceId {
         DeviceId::Fake
+    }
+
+    fn stable_id(&self) -> StableId {
+        StableId::new("fake:level")
+    }
+
+    fn is_stable(&self) -> bool {
+        false
+    }
+
+    fn declared_capabilities(&self) -> &'static [CapabilityKind] {
+        &[]
     }
 
     fn controls(&self) -> Vec<Control> {

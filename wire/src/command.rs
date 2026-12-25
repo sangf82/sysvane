@@ -1,7 +1,8 @@
+use crate::id::{SettingKey, StableId};
 use serde::{Deserialize, Serialize};
 
 /// Every device the core can be told to change. A command names one of these, never a free string.
-#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Debug)]
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Hash, Debug)]
 #[serde(rename_all = "snake_case")]
 pub enum DeviceId {
     /// The core itself: settings that live in the core, such as starting with Windows.
@@ -18,9 +19,12 @@ pub enum DeviceId {
     /// while read-only, the core refuses every command targeting `Fan(_)` before reaching any module and
     /// reports the refusal on `DeviceId::Core`'s `error`. UIs should display `FanHeader.write_denied_reason`.
     Fan(u8),
+    /// Any dynamic device or paired logical child addressed by a validated `StableId`.
+    /// JSON: `{"id": "hid:0b05:1ace"}` or `{"id": "hid:0b05:1ace#pid-1b05"}`.
+    Id(StableId),
 }
 
-#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Debug)]
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Hash, Debug)]
 #[serde(rename_all = "snake_case")]
 pub enum ControlId {
     Autostart,
@@ -116,6 +120,9 @@ pub enum ControlId {
     /// Fan: manual duty (`Int(0..=100)`) for one header. Refused before reaching any module while fan
     /// support is read-only (error is reported on `DeviceId::Core`).
     FanSpeed(u8),
+    /// Generic peripheral setting addressed by a validated `SettingKey` declared in `Device.extras`.
+    /// Core rejects undeclared keys, read-only settings, and out-of-range values before reaching the driver.
+    Setting(SettingKey),
 }
 
 #[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]

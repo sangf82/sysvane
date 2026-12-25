@@ -308,7 +308,12 @@ impl Transport for WinUsb {
         }
     }
 
-    fn send(&mut self, transfer: &[u8], timeout: Duration) -> Result<(), String> {
+    fn send(
+        &mut self,
+        token: super::frame::SendToken<'_>,
+        timeout: Duration,
+    ) -> Result<(), String> {
+        let transfer = token.bytes();
         let iface = self.iface.ok_or("not connected")?;
         let ms = timeout.as_millis() as u32;
         let mut done = 0u32;

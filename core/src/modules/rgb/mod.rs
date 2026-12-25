@@ -16,7 +16,8 @@ pub mod backend;
 pub mod config;
 pub mod conflicts;
 
-use crate::modules::Module;
+use crate::modules::DeviceDriver;
+use crate::modules::device::{CapabilityKind, CapabilitySnapshot, StableId};
 use crate::system::trust;
 use backend::{Backend, DetectedDevice, DeviceApply, NOT_INSTALLED, RgbAction, Run};
 use config::{Config, SavedDevice, Scope};
@@ -213,8 +214,10 @@ impl<B: Backend, C: Conflicts> Rgb<B, C> {
         }
     }
 
-    /// Stops the competing services and turns Dynamic Lighting off, saving each step as it lands so a stopped
-    /// service is never forgotten. Every step is tried; the first failure is returned.
+    /// Stops the competing services and turns Dynamic Lighting off.
+    /// Persists each service name to `rgb.toml` **before** sending the stop request so a slow or
+    /// interrupted stop is never forgotten (Opus N4). If saving fails, the service is not stopped.
+    /// The entry is removed only when Windows definitely refused the stop request (`StopError::NotAccepted`).
     fn take_control(&mut self) -> Result<(), String> {
         if let Some(why) = trust::refusal() {
             return Err(format!("the data folder is not trusted: {why}"));
@@ -222,27 +225,48 @@ impl<B: Backend, C: Conflicts> Rgb<B, C> {
         let report = self.conflicts.scan()?;
         let mut first = None;
         for svc in &report.services {
-            match self.conflicts.stop_service(svc) {
-                Ok(()) => {
-                    if !self.cfg.stopped_services.contains(svc) {
-                        self.cfg.stopped_services.push(svc.clone());
-                    }
-                    first_err(&mut first, self.save());
+            let added = !self.cfg.stopped_services.contains(svc);
+            if added {
+                self.cfg.stopped_services.push(svc.clone());
+                if let Err(e) = self.save() {
+                    self.cfg.stopped_services.retain(|n| n != svc);
+                    first.get_or_insert(e);
+                    continue;
                 }
-                Err(e) => {
+            }
+            match self.conflicts.stop_service(svc) {
+                Ok(()) => {}
+                Err(conflicts::StopError::NotAccepted(e)) => {
+                    if added {
+                        self.cfg.stopped_services.retain(|n| n != svc);
+                        first_err(&mut first, self.save());
+                    }
+                    first.get_or_insert(e);
+                }
+                Err(conflicts::StopError::Uncertain(e)) => {
+                    // Keep `svc` saved so Revert restarts it if it finishes stopping later.
                     first.get_or_insert(e);
                 }
             }
         }
         if report.dynamic_lighting == DynamicLightingState::On {
-            match self.conflicts.set_dynamic_lighting(false) {
-                Ok(()) => {
-                    self.cfg.disabled_dynamic_lighting = true;
+            // Persist flag BEFORE turning Dynamic Lighting off so a crash/kill never forgets it (Opus 2).
+            let added_dl = !self.cfg.disabled_dynamic_lighting;
+            if added_dl {
+                self.cfg.disabled_dynamic_lighting = true;
+                if let Err(e) = self.save() {
+                    self.cfg.disabled_dynamic_lighting = false;
+                    first.get_or_insert(e);
+                    first_err(&mut first, self.refresh_blockers().map(|_| ()));
+                    return first.map_or(Ok(()), Err);
+                }
+            }
+            if let Err(e) = self.conflicts.set_dynamic_lighting(false) {
+                if added_dl {
+                    self.cfg.disabled_dynamic_lighting = false;
                     first_err(&mut first, self.save());
                 }
-                Err(e) => {
-                    first.get_or_insert(e);
-                }
+                first.get_or_insert(e);
             }
         }
         first_err(&mut first, self.refresh_blockers().map(|_| ()));
@@ -456,9 +480,21 @@ fn merge_devices(
         .collect()
 }
 
-impl<B: Backend, C: Conflicts> Module for Rgb<B, C> {
+impl<B: Backend, C: Conflicts> DeviceDriver for Rgb<B, C> {
     fn id(&self) -> DeviceId {
-        self.id
+        self.id.clone()
+    }
+
+    fn stable_id(&self) -> StableId {
+        StableId::new("openrgb:service")
+    }
+
+    fn is_stable(&self) -> bool {
+        true
+    }
+
+    fn declared_capabilities(&self) -> &'static [CapabilityKind] {
+        &[CapabilityKind::Lighting]
     }
 
     fn start(&mut self) -> Result<(), String> {
@@ -498,16 +534,9 @@ impl<B: Backend, C: Conflicts> Module for Rgb<B, C> {
         ]
     }
 
-    fn profiles(&self) -> Vec<String> {
-        self.stems.clone()
-    }
-
-    fn modes(&self) -> Vec<String> {
-        self.blockers.clone()
-    }
-
-    fn rgb_devices(&self) -> Vec<RgbDevice> {
-        self.cfg
+    fn snapshot_caps(&self) -> CapabilitySnapshot {
+        let devices = self
+            .cfg
             .devices
             .iter()
             .map(|d| RgbDevice {
@@ -522,7 +551,13 @@ impl<B: Backend, C: Conflicts> Module for Rgb<B, C> {
                 mode_caps: d.mode_caps.clone(),
                 zones: d.zones.iter().map(config::SavedZone::to_wire).collect(),
             })
-            .collect()
+            .collect();
+        CapabilitySnapshot {
+            profiles: self.stems.clone(),
+            modes: self.blockers.clone(),
+            lighting: devices,
+            ..Default::default()
+        }
     }
 
     fn wake(&self) -> Option<Duration> {
@@ -830,11 +865,15 @@ mod tests {
     #[test]
     fn scan_lists_a_profile_copied_in_later() {
         let (mut m, _b, _c, dir) = rig("scan", &[]);
-        assert_eq!(m.profiles(), ["a", "b"]);
+        assert_eq!(m.snapshot_caps().profiles, ["a", "b"]);
         std::fs::write(dir.join("profiles").join("c.orp"), b"x").unwrap();
-        assert_eq!(m.profiles(), ["a", "b"], "no disk read between scans");
+        assert_eq!(
+            m.snapshot_caps().profiles,
+            ["a", "b"],
+            "no disk read between scans"
+        );
         m.set(ControlId::Scan, ControlValue::Bool(true)).unwrap();
-        assert_eq!(m.profiles(), ["a", "b", "c"]);
+        assert_eq!(m.snapshot_caps().profiles, ["a", "b", "c"]);
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -857,7 +896,7 @@ mod tests {
     #[test]
     fn start_while_off_lists_the_blockers_without_failing_or_running() {
         let (m, b, _c, dir) = rig("off-blockers", &["LightingService", "AsusAuraSvc"]);
-        assert_eq!(m.modes(), ["AsusAuraSvc", "LightingService"]);
+        assert_eq!(m.snapshot_caps().modes, ["AsusAuraSvc", "LightingService"]);
         assert_eq!(starts(&b), 0);
         assert_eq!(m.controls()[0].value, ControlValue::Bool(false));
         let _ = std::fs::remove_dir_all(dir);
@@ -871,10 +910,10 @@ mod tests {
             .state()
             .running_services
             .push("CorsairHelper".into());
-        assert!(m.modes().is_empty(), "no read between scans");
+        assert!(m.snapshot_caps().modes.is_empty(), "no read between scans");
         m.set(ControlId::Scan, ControlValue::Bool(true)).unwrap();
-        assert_eq!(m.profiles(), ["a", "b", "c"]);
-        assert_eq!(m.modes(), ["CorsairHelper"]);
+        assert_eq!(m.snapshot_caps().profiles, ["a", "b", "c"]);
+        assert_eq!(m.snapshot_caps().modes, ["CorsairHelper"]);
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -891,7 +930,7 @@ mod tests {
             assert_eq!(s.stopped_calls, ["AsusAuraSvc", "LightingService"]);
             assert_eq!(s.dl_writes, [false]);
         }
-        assert!(m.modes().is_empty());
+        assert!(m.snapshot_caps().modes.is_empty());
         let on_disk = saved(&dir);
         assert_eq!(on_disk.stopped_services, ["AsusAuraSvc", "LightingService"]);
         assert!(on_disk.disabled_dynamic_lighting);
@@ -936,7 +975,7 @@ mod tests {
         assert!(!on_disk.disabled_dynamic_lighting);
         assert_eq!(held(&m), ControlValue::Text(String::new()));
         assert_eq!(
-            m.modes(),
+            m.snapshot_caps().modes,
             ["AsusAuraSvc", "LightingService", "Windows Dynamic Lighting"],
             "back where they were"
         );
@@ -952,12 +991,90 @@ mod tests {
             .unwrap_err();
         assert!(err.contains("LightingService"), "{err}");
         assert_eq!(saved(&dir).stopped_services, ["AsusAuraSvc"]);
-        assert_eq!(m.modes(), ["LightingService"]);
+        assert_eq!(m.snapshot_caps().modes, ["LightingService"]);
         conflicts.state().fail_stop.clear();
         m.set(ControlId::TakeControl, ControlValue::Bool(false))
             .unwrap();
         assert_eq!(conflicts.state().started_calls, ["AsusAuraSvc"]);
         assert!(saved(&dir).stopped_services.is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn uncertain_stop_keeps_service_saved_so_revert_restarts_it() {
+        let (mut m, _b, conflicts, dir) = rig("uncertain-stop", &["LightingService"]);
+        conflicts.state().fail_stop_uncertain = vec!["LightingService".into()];
+        let err = m
+            .set(ControlId::TakeControl, ControlValue::Bool(true))
+            .unwrap_err();
+        assert!(err.contains("did not stop"), "{err}");
+        assert_eq!(
+            saved(&dir).stopped_services,
+            ["LightingService"],
+            "service persisted before stop must stay saved when outcome is uncertain (Opus N4)"
+        );
+        // Reverting while STOP_PENDING must FAIL and KEEP the service saved (Opus 2).
+        let err = m
+            .set(ControlId::TakeControl, ControlValue::Bool(false))
+            .unwrap_err();
+        assert!(err.contains("still stopping"), "{err}");
+        assert_eq!(saved(&dir).stopped_services, ["LightingService"]);
+        // Once the service finishes stopping, Revert restarts it and clears `rgb.toml`.
+        {
+            let mut s = conflicts.state();
+            s.stop_pending.clear();
+            s.running_services.clear();
+        }
+        m.set(ControlId::TakeControl, ControlValue::Bool(false))
+            .unwrap();
+        assert_eq!(
+            conflicts.state().started_calls.last().map(String::as_str),
+            Some("LightingService")
+        );
+        assert!(
+            conflicts
+                .state()
+                .running_services
+                .contains(&"LightingService".into())
+        );
+        assert!(saved(&dir).stopped_services.is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn dynamic_lighting_is_persisted_before_disabling_and_reverted_on_failure() {
+        let (mut m, _b, conflicts, dir) = rig("dl-order", &[]);
+        conflicts.state().dynamic_lighting = DynamicLightingState::On;
+        conflicts.state().fail_dl = true;
+        let err = m
+            .set(ControlId::TakeControl, ControlValue::Bool(true))
+            .unwrap_err();
+        assert!(err.contains("Dynamic Lighting"), "{err}");
+        assert!(!saved(&dir).disabled_dynamic_lighting);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn failed_save_before_stop_never_stops_the_service() {
+        let (mut m, _b, conflicts, dir) = rig("save-fail", &["LightingService"]);
+        // Replace rgb.toml with a directory so `config::save` fails before `stop_service` is called.
+        let cfg_path = dir.join("rgb.toml");
+        let _ = std::fs::remove_file(&cfg_path);
+        std::fs::create_dir_all(&cfg_path).unwrap();
+        let err = m
+            .set(ControlId::TakeControl, ControlValue::Bool(true))
+            .unwrap_err();
+        assert!(!err.is_empty());
+        assert!(
+            conflicts.state().stopped_calls.is_empty(),
+            "must never stop a service if rgb.toml could not be saved first (Opus N4)"
+        );
+        assert!(
+            conflicts
+                .state()
+                .running_services
+                .contains(&"LightingService".into())
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -1057,7 +1174,8 @@ mod tests {
         ];
         m.set(ControlId::Scan, ControlValue::Bool(true)).unwrap();
         assert_eq!(list_calls(&b), 1);
-        let first = &m.rgb_devices()[0];
+        let caps = m.snapshot_caps();
+        let first = &caps.lighting[0];
         assert_eq!(
             (first.mode.as_str(), first.color.as_str(), first.brightness),
             ("Static", "3ECF8E", 100)
@@ -1093,7 +1211,7 @@ mod tests {
             ),
             (2, "Custom", "3ECF8E")
         );
-        assert_eq!(m.rgb_devices().len(), 2);
+        assert_eq!(m.snapshot_caps().lighting.len(), 2);
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -1248,8 +1366,8 @@ mod tests {
             ]))
         );
         // Saved per-device modes were upgraded off stale "static" too.
-        assert_eq!(m.rgb_devices()[0].mode, "Direct");
-        assert_eq!(m.rgb_devices()[1].mode, "Direct");
+        assert_eq!(m.snapshot_caps().lighting[0].mode, "Direct");
+        assert_eq!(m.snapshot_caps().lighting[1].mode, "Direct");
         // Next Apply uses the cached modes without scanning again.
         set_end(&b, Ok(()));
         m.tick().unwrap();
@@ -1354,8 +1472,8 @@ mod tests {
             ControlValue::Text("1,static,00FF00,40,,".into()),
         )
         .unwrap();
-        assert_eq!(m.rgb_devices()[1].speed, None);
-        assert_eq!(m.rgb_devices()[1].direction, None);
+        assert_eq!(m.snapshot_caps().lighting[1].speed, None);
+        assert_eq!(m.snapshot_caps().lighting[1].direction, None);
 
         set_end(&b, Ok(()));
         m.tick().unwrap();
@@ -1366,8 +1484,8 @@ mod tests {
             ControlValue::Text("1,static,00FF00,40".into()),
         )
         .unwrap();
-        assert_eq!(m.rgb_devices()[1].speed, None);
-        assert_eq!(m.rgb_devices()[1].direction, None);
+        assert_eq!(m.snapshot_caps().lighting[1].speed, None);
+        assert_eq!(m.snapshot_caps().lighting[1].direction, None);
         assert_eq!(
             b.starts.lock().unwrap().last().cloned(),
             Some(RgbAction::PerDevice(vec![
@@ -1470,7 +1588,7 @@ mod tests {
             "{err}"
         );
         assert_eq!(m.cfg.scope, Scope::All);
-        assert_eq!(m.rgb_devices()[0].zones[0].mode, "Static");
+        assert_eq!(m.snapshot_caps().lighting[0].zones[0].mode, "Static");
         assert_eq!(starts(&b), 0, "backend must not be called");
         let _ = std::fs::remove_dir_all(dir);
     }

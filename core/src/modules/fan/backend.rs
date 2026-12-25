@@ -6,13 +6,36 @@ use super::safety::SafeDuty;
 use std::collections::BTreeMap;
 pub use sysvane_wire::FanMode;
 
-pub trait FanBackend {
+/// Zero-sized capability token required for any fan write.
+/// No public constructor exists in this read-only build (D-8), making fan writes a compile error
+/// outside unit tests.
+pub struct FanWriteToken(());
+
+impl FanWriteToken {
+    #[cfg(test)]
+    pub(crate) fn for_test() -> Self {
+        Self(())
+    }
+}
+
+/// Read-only fan telemetry seam (safe under D-8).
+pub trait FanReadBackend {
     fn read_mode(&mut self, header: u8) -> Result<FanMode, String>;
     fn read_rpm(&mut self, header: u8) -> Result<u32, String>;
-    /// Writes a duty already clamped to the header's floor. The type makes an unclamped value impossible.
-    fn set_duty_pct(&mut self, header: u8, duty: SafeDuty) -> Result<(), String>;
+}
+
+/// Write-capable fan seam. Every mutating method requires a `FanWriteToken`, which cannot be
+/// constructed in production builds while D-8 is active.
+pub trait FanWriteBackend: FanReadBackend {
+    /// Writes a duty already clamped to the header's floor.
+    fn set_duty_pct(
+        &mut self,
+        _token: &FanWriteToken,
+        header: u8,
+        duty: SafeDuty,
+    ) -> Result<(), String>;
     /// Hands the header back to BIOS auto.
-    fn restore_bios_auto(&mut self, header: u8) -> Result<(), String>;
+    fn restore_bios_auto(&mut self, _token: &FanWriteToken, header: u8) -> Result<(), String>;
 }
 
 #[cfg(test)]
@@ -31,7 +54,7 @@ pub struct FakeState {
 pub struct FakeFanBackend(pub std::sync::Arc<std::sync::Mutex<FakeState>>);
 
 #[cfg(test)]
-impl FanBackend for FakeFanBackend {
+impl FanReadBackend for FakeFanBackend {
     fn read_mode(&mut self, header: u8) -> Result<FanMode, String> {
         let s = self.0.lock().unwrap();
         if s.fail_read {
@@ -43,8 +66,16 @@ impl FanBackend for FakeFanBackend {
     fn read_rpm(&mut self, _header: u8) -> Result<u32, String> {
         Ok(0)
     }
+}
 
-    fn set_duty_pct(&mut self, header: u8, duty: SafeDuty) -> Result<(), String> {
+#[cfg(test)]
+impl FanWriteBackend for FakeFanBackend {
+    fn set_duty_pct(
+        &mut self,
+        _token: &FanWriteToken,
+        header: u8,
+        duty: SafeDuty,
+    ) -> Result<(), String> {
         let mut s = self.0.lock().unwrap();
         if s.fail_write {
             return Err("fake write failed".to_owned());
@@ -53,7 +84,7 @@ impl FanBackend for FakeFanBackend {
         Ok(())
     }
 
-    fn restore_bios_auto(&mut self, header: u8) -> Result<(), String> {
+    fn restore_bios_auto(&mut self, _token: &FanWriteToken, header: u8) -> Result<(), String> {
         self.0.lock().unwrap().restores.push(header);
         Ok(())
     }

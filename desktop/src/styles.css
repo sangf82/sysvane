@@ -74,8 +74,13 @@ p { margin: 0; }
 .theme { display: flex; justify-content: space-between; background: none; border: 1px solid var(--hairline); border-radius: var(--r-sm); padding: var(--xs) var(--sm); color: var(--mute); cursor: pointer; font-size: 12px; text-align: left; }
 .theme:hover { color: var(--ink); border-color: var(--hairline-strong); }
 .short { display: none; }
-.content { min-width: 0; min-height: 0; overflow: auto; position: relative; }
-.banner { position: sticky; top: 0; z-index: 3; padding: var(--sm) var(--xl); background: var(--surface); border-bottom: 1px solid var(--hairline-strong); color: var(--ink); }
+.content { min-width: 0; min-height: 0; display: flex; flex-direction: column; overflow: hidden; }
+.content-body { flex: 1; min-width: 0; min-height: 0; overflow: auto; position: relative; }
+.banner { flex: none; z-index: 3; padding: var(--sm) var(--xl); background: var(--surface); border-bottom: 1px solid var(--hairline-strong); color: var(--ink); }
+.admin-banner { display: flex; align-items: center; justify-content: space-between; gap: var(--md); font-size: 12px; }
+.admin-banner-text { min-width: 0; flex: 1; overflow-wrap: anywhere; }
+.admin-banner-actions { display: inline-flex; align-items: center; gap: var(--xs); flex: none; }
+.admin-banner-actions .primary { padding: var(--xs) var(--md); font-size: 12px; }
 .stale { opacity: 0.6; }
 .empty { max-width: 56ch; margin: 12vh auto 0; padding: 0 var(--xl); display: flex; flex-direction: column; gap: var(--md); align-items: flex-start; color: var(--mute); }
 .empty h1 { color: var(--ink); }
