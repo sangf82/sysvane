@@ -474,5 +474,7 @@
   "Auto off": "Tự động tắt",
   "EQ preset": "Chế độ EQ",
   "Setting": "Thiết lập",
-  "Unknown device": "Thiết bị chưa rõ tên"
+  "Unknown device": "Thiết bị chưa rõ tên",
+  "Automatic updates are not available in this preview window yet.": "Tự động cập nhật chưa khả dụng trong cửa sổ xem trước này.",
+  "Low battery threshold percentage (1–50%).": "Ngưỡng phần trăm cảnh báo pin yếu (1–50%)."
 }
