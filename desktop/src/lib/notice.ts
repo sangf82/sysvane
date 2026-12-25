@@ -12,6 +12,7 @@ export type NoticeInput = {
   elevateError: ElevateError | null;
   dataDirError: string | null;
   quarantinedDir: string | null;
+  dismissedQuarantined: string | null;
   missingPawnio: boolean;
   noTempBanner: boolean;
   dismissed: ReadonlySet<NoticeKind>;
@@ -38,7 +39,7 @@ export function selectNotice(input: NoticeInput): NoticeChoice | null {
   if (input.dataDirError && !input.dismissed.has("trust")) {
     return { kind: "trust", showAction: false, detail: input.dataDirError };
   }
-  if (input.quarantinedDir && !input.dismissed.has("quarantined")) {
+  if (input.quarantinedDir && input.quarantinedDir !== input.dismissedQuarantined) {
     return { kind: "quarantined", showAction: false, name: input.quarantinedDir };
   }
   if (input.missingPawnio && !input.dismissed.has("pawnio")) {

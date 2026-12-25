@@ -8,6 +8,7 @@ const base = {
   elevateError: null,
   dataDirError: null,
   quarantinedDir: null,
+  dismissedQuarantined: null,
   missingPawnio: false,
   noTempBanner: false,
   dismissed: new Set(),
@@ -99,11 +100,21 @@ test("priority order is admin > trust > quarantined > pawnio > notemp", () => {
     selectNotice({
       ...base,
       quarantinedDir: "SysVane.untrusted-20261226-003500",
+      dismissedQuarantined: "SysVane.untrusted-20261226-003500",
       missingPawnio: true,
       noTempBanner: true,
-      dismissed: new Set(["quarantined"]),
     })?.kind,
     "pawnio",
+  );
+  assert.deepEqual(
+    selectNotice({
+      ...base,
+      quarantinedDir: "SysVane.untrusted-20261226-009999",
+      dismissedQuarantined: "SysVane.untrusted-20261226-003500",
+      missingPawnio: true,
+      noTempBanner: true,
+    }),
+    { kind: "quarantined", showAction: false, name: "SysVane.untrusted-20261226-009999" },
   );
   assert.equal(
     selectNotice({

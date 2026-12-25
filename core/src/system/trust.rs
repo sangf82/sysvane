@@ -448,8 +448,19 @@ fn check_for_with(
         )));
     }
     // Unelevated (a dev run) there is no privilege boundary to defend, so only links are refused.
-    if elevated && !owner(path).as_deref().is_some_and(owner_ok) {
-        return Err(TrustError::Untrusted(ownership_error(path)));
+    if elevated {
+        match owner(path) {
+            None => {
+                return Err(TrustError::Other(format!(
+                    "{}: cannot read its owner",
+                    path.display()
+                )));
+            }
+            Some(sid) if !owner_ok(&sid) => {
+                return Err(TrustError::Untrusted(ownership_error(path)));
+            }
+            Some(_) => {}
+        }
     }
     Ok(())
 }

@@ -25,7 +25,20 @@ import "./styles.css";
 type Page = "overview" | "performance" | "processes" | "devices" | "settings";
 
 const BANNER_DISMISS_KEY = "sysvane.banner.dismissed";
-const NOTICE_KINDS: NoticeKind[] = ["admin", "trust", "quarantined", "pawnio", "notemp"];
+const QUARANTINED_DISMISS_KEY = "sysvane.quarantined.dismissed";
+const NOTICE_KINDS: NoticeKind[] = ["admin", "trust", "pawnio", "notemp"];
+const readDismissedQuarantined = (): string | null => {
+  try {
+    return localStorage.getItem(QUARANTINED_DISMISS_KEY);
+  } catch {
+    return null;
+  }
+};
+const writeDismissedQuarantined = (name: string) => {
+  try {
+    localStorage.setItem(QUARANTINED_DISMISS_KEY, name);
+  } catch {}
+};
 const readDismissedKinds = (): Set<NoticeKind> => {
   try {
     const raw = sessionStorage.getItem(BANNER_DISMISS_KEY);
@@ -103,9 +116,15 @@ export default function App() {
   const [update, recheck] = useUpdate();
   const [coreProblem, setCoreProblem] = useState<CoreStart>("ok");
   const [dismissedKinds, setDismissedKinds] = useState<Set<NoticeKind>>(readDismissedKinds);
+  const [dismissedQuarantined, setDismissedQuarantined] = useState<string | null>(readDismissedQuarantined);
   const [elevating, setElevating] = useState(false);
   const [elevateError, setElevateError] = useState<ElevateError | null>(null);
-  const dismissKind = (kind: NoticeKind) => {
+  const dismissKind = (kind: NoticeKind, quarantinedName?: string) => {
+    if (kind === "quarantined" && quarantinedName) {
+      setDismissedQuarantined(quarantinedName);
+      writeDismissedQuarantined(quarantinedName);
+      return;
+    }
     setDismissedKinds((prev) => {
       const next = new Set(prev);
       next.add(kind);
@@ -211,6 +230,7 @@ export default function App() {
         elevateError,
         dataDirError,
         quarantinedDir,
+        dismissedQuarantined,
         missingPawnio,
         noTempBanner,
         dismissed: dismissedKinds,
@@ -250,7 +270,13 @@ export default function App() {
             {elevating ? t("Restarting…") : notice.error ? t("Try again") : t("Restart as administrator")}
           </button>
         )}
-        <button className="iconbtn" aria-label={t("Dismiss")} title={t("Dismiss")} disabled={elevating} onClick={() => dismissKind(notice.kind)}>
+        <button
+          className="iconbtn"
+          aria-label={t("Dismiss")}
+          title={t("Dismiss")}
+          disabled={elevating}
+          onClick={() => dismissKind(notice.kind, notice.kind === "quarantined" ? notice.name : undefined)}
+        >
           <Glyph name="x" size={14} />
         </button>
       </div>
