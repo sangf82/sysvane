@@ -15,7 +15,7 @@ pub const FLYOUT_ARG: &str = "--flyout";
 
 /// Version of the pipe protocol: the snapshot and, later, the commands. Raise it when either changes
 /// shape. The UI refuses to talk to a core that reports another number.
-pub const PROTOCOL: u32 = 12;
+pub const PROTOCOL: u32 = 13;
 
 /// Exit codes for `sysvane-core.exe --register-task`, shared between core and UI.
 pub const REGISTER_EXIT_ERROR: i32 = 1;
