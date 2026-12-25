@@ -2,6 +2,7 @@
 //! costs only its own device: the core, the pipe and the other modules keep going. The watchdog is the
 //! clock on the call in progress; a module is reported failed while a call outlasts `DEADLINE`.
 
+pub mod battery;
 pub mod config;
 pub mod devices;
 #[cfg(debug_assertions)]
@@ -59,6 +60,14 @@ pub trait Module: Send + 'static {
     fn rgb_devices(&self) -> Vec<sysvane_wire::RgbDevice> {
         Vec::new()
     }
+    /// Fan only: monitored fan headers (read-only in this protocol version).
+    fn fans(&self) -> Vec<sysvane_wire::FanHeader> {
+        Vec::new()
+    }
+    /// Wireless peripheral batteries reported by this module.
+    fn batteries(&self) -> Vec<sysvane_wire::BatteryDevice> {
+        Vec::new()
+    }
     /// True while asynchronous hardware work (such as a child process) is still in flight.
     fn busy(&self) -> bool {
         false
@@ -99,6 +108,8 @@ struct Shared {
     extras: Vec<sysvane_wire::Extra>,
     cards: Vec<sysvane_wire::LcdCard>,
     rgb_devices: Vec<sysvane_wire::RgbDevice>,
+    fans: Vec<sysvane_wire::FanHeader>,
+    batteries: Vec<sysvane_wire::BatteryDevice>,
     error: Option<String>,
     /// Start of the call in progress, if any.
     busy_since: Option<Instant>,
@@ -145,6 +156,7 @@ impl Host {
             .expect("an empty queue takes the first job");
         let state = shared.clone();
         let thread = std::thread::spawn(move || {
+            let mut last_battery_err: Option<String> = None;
             loop {
                 let job = match module.wake() {
                     None => rx.recv().map_err(|_| RecvTimeoutError::Disconnected),
@@ -180,6 +192,8 @@ impl Host {
                     extras,
                     cards,
                     rgb,
+                    fans,
+                    batteries,
                     m_busy,
                     m_clear,
                 ) = (
@@ -192,9 +206,28 @@ impl Host {
                     module.extras(),
                     module.cards(),
                     module.rgb_devices(),
+                    module.fans(),
+                    module.batteries(),
                     module.busy(),
                     module.clear_error(),
                 );
+                let mut battery_err: Option<String> = None;
+                let batteries: Vec<sysvane_wire::BatteryDevice> = batteries
+                    .into_iter()
+                    .filter(|b| match battery::valid_reading(b) {
+                        Ok(()) => true,
+                        Err(e) => {
+                            battery_err.get_or_insert_with(|| format!("{id:?}: {e}"));
+                            false
+                        }
+                    })
+                    .collect();
+                if battery_err != last_battery_err {
+                    if let Some(err) = &battery_err {
+                        crate::system::log::error(&format!("battery reading dropped: {err}"));
+                    }
+                    last_battery_err = battery_err;
+                }
                 let mut s = state.lock().unwrap();
                 s.name = name;
                 s.model = model;
@@ -205,6 +238,8 @@ impl Host {
                 s.extras = extras;
                 s.cards = cards;
                 s.rgb_devices = rgb;
+                s.fans = fans;
+                s.batteries = batteries;
                 s.module_busy = m_busy;
                 // A quiet tick keeps the last error on show unless the module recovered cleanly.
                 if !(tick && result.is_ok()) || m_clear {
@@ -235,6 +270,10 @@ impl Host {
         self.tx.try_send(Job::Reapply).is_ok()
     }
 
+    pub fn batteries(&self) -> Vec<sysvane_wire::BatteryDevice> {
+        self.shared.lock().unwrap().batteries.clone()
+    }
+
     pub fn device(&self) -> Device {
         let s = self.shared.lock().unwrap();
         let hung = s.busy_since.is_some_and(|t| t.elapsed() > self.deadline);
@@ -260,6 +299,7 @@ impl Host {
             extras: s.extras.clone(),
             cards: s.cards.clone(),
             rgb_devices: s.rgb_devices.clone(),
+            fans: s.fans.clone(),
             busy: s.module_busy || (s.busy_since.is_some() && !s.quiet),
         }
     }
@@ -377,5 +417,58 @@ pub mod tests {
         let h = Host::spawn(probe);
         assert!(h.reapply());
         wait("reapplied", || count.load(Ordering::SeqCst) == 1);
+    }
+
+    #[test]
+    fn host_keeps_battery_with_zero_threshold_and_drops_invalid_percent() {
+        use sysvane_wire::{BatteryDevice, BatteryKind, BatteryStatus, ConnectionKind};
+        struct BatteryProbe;
+        impl Module for BatteryProbe {
+            fn id(&self) -> DeviceId {
+                DeviceId::Fake
+            }
+            fn controls(&self) -> Vec<Control> {
+                Vec::new()
+            }
+            fn batteries(&self) -> Vec<BatteryDevice> {
+                vec![
+                    BatteryDevice {
+                        id: "ok".into(),
+                        name: "Mouse".into(),
+                        kind: BatteryKind::Mouse,
+                        connection: ConnectionKind::Wireless24,
+                        status: BatteryStatus::Ok,
+                        percent: Some(80),
+                        charging: Some(false),
+                        read_at_s: Some(1_766_660_000),
+                        low_threshold_pct: 0,
+                    },
+                    BatteryDevice {
+                        id: "bad".into(),
+                        name: "Bad".into(),
+                        kind: BatteryKind::Keyboard,
+                        connection: ConnectionKind::Wireless24,
+                        status: BatteryStatus::Ok,
+                        percent: Some(101),
+                        charging: Some(false),
+                        read_at_s: Some(1_766_660_000),
+                        low_threshold_pct: 20,
+                    },
+                ]
+            }
+            fn set(&mut self, _: ControlId, _: ControlValue) -> Result<(), String> {
+                Ok(())
+            }
+            fn reapply(&mut self) -> Result<(), String> {
+                Ok(())
+            }
+        }
+        let h = Host::spawn(BatteryProbe);
+        wait("host started", || {
+            h.device().id == DeviceId::Fake && !h.batteries().is_empty()
+        });
+        let bats = h.batteries();
+        assert_eq!(bats.len(), 1);
+        assert_eq!(bats[0].id, "ok");
     }
 }

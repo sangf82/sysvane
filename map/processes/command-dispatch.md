@@ -25,7 +25,7 @@ Fire-and-forget commands plus snapshot truth avoid deadlocks when hardware hangs
 
 1. React calls `sendCommand` (`desktop/src/lib/host.ts`).
 2. `desktop/src-tauri/src/relay.rs` writes one JSON line to `COMMAND_PIPE_NAME`.
-3. `core/src/ipc/commands.rs` enforces ACL, size, `PROTOCOL = 9`, and strict serde schema.
+3. `core/src/ipc/commands.rs` enforces ACL, size, `PROTOCOL = 10`, and strict serde schema.
 4. `core/src/modules/devices.rs` queues `Job::Set` on the target `Host` (`core/src/modules/mod.rs`).
 5. `Host` executes `module.set(...)`, logs errors, and snapshots state (`core/src/modules/mod.rs:208`).
 

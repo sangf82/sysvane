@@ -4,7 +4,7 @@ cluster: wire
 universe: live
 status: verified
 entity: wire/src/lib.rs
-description: Shared IPC contract (PROTOCOL 9, DeviceId, ControlId, Snapshot, Command) and TS mirror
+description: Shared IPC contract (PROTOCOL 10, DeviceId, ControlId, Snapshot, Command) and TS mirror
 ---
 
 # wire-contract
@@ -17,10 +17,10 @@ Single shared IPC schema between `sysvane-core` (`wire/`) and `sysvane-ui` (`des
 
 ## Shape
 
-- `wire/src/consts.rs:17` — `PROTOCOL: u32 = 9` (mirrored at `desktop/src/wire.ts:51`).
-- `wire/src/command.rs:6` — `DeviceId` (`Core`, `Fake`, `Monitor(u8)`, `Lcd`, `Rgb`).
-- `wire/src/command.rs:21` — `ControlId` (`Enable`, `Profile`, `TakeControl`, `RgbScope`, `RgbAll`, `RgbDevice`, `Vcp(u8)`, etc.).
-- `wire/src/snapshot.rs:32` — `Device` (includes `model`, `cards`, `busy`, `rgb_devices`).
+- `wire/src/consts.rs:17` — `PROTOCOL: u32 = 10` (mirrored at `desktop/src/wire.ts`).
+- `wire/src/command.rs:6` — `DeviceId` (`Core`, `Fake`, `Monitor(u8)`, `Lcd`, `Rgb`, `Fan(u8)`).
+- `wire/src/command.rs:21` — `ControlId` (`Enable`, `Profile`, `TakeControl`, `RgbScope`, `RgbAll`, `RgbDevice`, `RgbZone`, `BatteryLowThreshold`, `FanMode`, `FanCurve`, `FanSpeed(u8)`, `Vcp(u8)`, etc.).
+- `wire/src/snapshot.rs` — `Snapshot` (includes `batteries: Vec<BatteryDevice>`), `Device` (includes `model`, `cards`, `busy`, `rgb_devices`, `fans: Vec<FanHeader>`), extended `RgbDevice` (`speed`, `direction`, `mode_caps`, `zones`).
 - `wire/src/lib.rs` — sample snapshot and mirror test comparing Rust JSON output with `desktop/src/wire.ts`.
 
 ## Connected to

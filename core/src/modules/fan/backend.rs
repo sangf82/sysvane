@@ -4,14 +4,7 @@
 use super::safety::SafeDuty;
 #[cfg(test)]
 use std::collections::BTreeMap;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum FanMode {
-    /// BIOS Q-Fan (or any firmware curve) owns the header.
-    Bios,
-    /// Software owns the header.
-    Manual,
-}
+pub use sysvane_wire::FanMode;
 
 pub trait FanBackend {
     fn read_mode(&mut self, header: u8) -> Result<FanMode, String>;

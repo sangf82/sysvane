@@ -80,6 +80,21 @@ impl Curve {
     }
 }
 
+/// Validates wire `FanCurvePoint` entries using the exact same rules as `Curve::new`.
+pub fn validate_wire_curve(
+    kind: FanKind,
+    points: &[sysvane_wire::FanCurvePoint],
+) -> Result<Curve, String> {
+    let raw: Vec<CurvePoint> = points
+        .iter()
+        .map(|p| CurvePoint {
+            temp_c: p.temp_c,
+            duty: i64::from(p.duty_pct),
+        })
+        .collect();
+    Curve::new(kind, &raw)
+}
+
 /// Follows a curve for one header: holds its target until the temperature moves by `HYSTERESIS_C`, then
 /// ramps toward that target at `RATE_PCT_PER_S`, in both directions.
 #[derive(Clone, Copy, Debug)]
@@ -254,5 +269,45 @@ mod tests {
         let up = ok(FanKind::ChassisFan, &[(20.0, 80), (100.0, 80)]);
         // 20 C of movement retargets to 80%; the ramp goes up by 10 in 1 s.
         assert_eq!(f.step(&up, 60.0, SEC), 40, "up by 10 in 1 s");
+    }
+
+    #[test]
+    fn wire_curve_uses_same_validation_rules() {
+        use sysvane_wire::FanCurvePoint;
+        let ok_pts = [
+            FanCurvePoint {
+                temp_c: 30.0,
+                duty_pct: 60,
+            },
+            FanCurvePoint {
+                temp_c: 80.0,
+                duty_pct: 100,
+            },
+        ];
+        assert!(validate_wire_curve(FanKind::Pump, &ok_pts).is_ok());
+
+        let below_pump_floor = [
+            FanCurvePoint {
+                temp_c: 30.0,
+                duty_pct: 59,
+            },
+            FanCurvePoint {
+                temp_c: 80.0,
+                duty_pct: 100,
+            },
+        ];
+        assert!(validate_wire_curve(FanKind::Pump, &below_pump_floor).is_err());
+
+        let over_100 = [
+            FanCurvePoint {
+                temp_c: 30.0,
+                duty_pct: 30,
+            },
+            FanCurvePoint {
+                temp_c: 80.0,
+                duty_pct: 101,
+            },
+        ];
+        assert!(validate_wire_curve(FanKind::ChassisFan, &over_100).is_err());
     }
 }

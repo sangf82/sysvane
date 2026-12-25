@@ -2,7 +2,7 @@ use crate::command::{ControlId, ControlValue, DeviceId};
 use serde::{Deserialize, Serialize};
 
 /// Everything one tick sends to the UI. A reading that cannot be taken is `None`, never a guessed value.
-#[derive(Serialize, Clone, Debug)]
+#[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct Snapshot {
     pub protocol: u32,
     pub host: Host,
@@ -18,6 +18,8 @@ pub struct Snapshot {
     pub processes: Vec<Proc>,
     /// What the core controls: itself and, later, device modules.
     pub devices: Vec<Device>,
+    /// Wireless peripheral batteries reported by device modules. Empty when none are available.
+    pub batteries: Vec<BatteryDevice>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Debug)]
@@ -28,7 +30,7 @@ pub enum DeviceStatus {
     Failed,
 }
 
-#[derive(Serialize, Clone, PartialEq, Debug)]
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
 pub struct Device {
     pub id: DeviceId,
     /// What the user sees, such as "AL258Q · Display 2". Empty for the core and the fake device.
@@ -52,10 +54,12 @@ pub struct Device {
     pub busy: bool,
     /// RGB only: the controllers OpenRGB listed at the last scan. Empty for other devices.
     pub rgb_devices: Vec<RgbDevice>,
+    /// Fan only: monitored fan headers and their read-only state. Empty for other devices.
+    pub fans: Vec<FanHeader>,
 }
 
-/// RGB only: one controller listed by OpenRGB, with its saved per-device setting.
-#[derive(Serialize, Clone, PartialEq, Debug)]
+/// RGB only: one controller listed by OpenRGB, with its saved per-device setting and optional zone detail.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
 pub struct RgbDevice {
     pub index: u8,
     pub name: String,
@@ -66,10 +70,184 @@ pub struct RgbDevice {
     pub color: String,
     /// 0 to 100.
     pub brightness: u8,
+    /// Effect speed 0 to 100 when supported by the active mode.
+    pub speed: Option<u8>,
+    /// Effect direction when supported by the active mode.
+    pub direction: Option<RgbDirection>,
+    /// Capabilities declared for each mode in `modes`. Empty when not reported by the backend.
+    pub mode_caps: Vec<RgbModeCaps>,
+    /// Per-zone lighting configurations. Empty for single-zone or legacy scans.
+    pub zones: Vec<RgbZone>,
+}
+
+/// Direction of an animated RGB effect.
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
+#[serde(rename_all = "snake_case")]
+pub enum RgbDirection {
+    Forward,
+    Backward,
+    Left,
+    Right,
+    Up,
+    Down,
+    Clockwise,
+    CounterClockwise,
+}
+
+/// Which controls a given RGB mode accepts on a device.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
+pub struct RgbModeCaps {
+    /// Mode name matching an entry in `RgbDevice::modes`.
+    pub mode: String,
+    pub color: bool,
+    pub speed: bool,
+    pub direction: bool,
+    pub brightness: bool,
+    /// True when this mode can be configured independently per zone.
+    pub per_zone: bool,
+}
+
+/// Per-zone RGB setting inside an `RgbDevice`.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
+pub struct RgbZone {
+    pub index: u8,
+    pub name: String,
+    pub led_count: u16,
+    pub mode: String,
+    /// 6-digit uppercase hex RGB (`RRGGBB`), e.g. `"3ECF8E"`.
+    pub color: String,
+    /// Effect speed 0 to 100 when supported by the zone's active mode.
+    pub speed: Option<u8>,
+    /// Effect direction when supported by the zone's active mode.
+    pub direction: Option<RgbDirection>,
+    /// 0 to 100.
+    pub brightness: u8,
+}
+
+/// Type of wireless peripheral reporting battery state.
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
+#[serde(rename_all = "snake_case")]
+pub enum BatteryKind {
+    Keyboard,
+    Mouse,
+    Headset,
+    Controller,
+    Other,
+}
+
+/// How the battery-reporting peripheral connects to the PC.
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
+#[serde(rename_all = "snake_case")]
+pub enum ConnectionKind {
+    /// Dedicated 2.4 GHz dongle or receiver (e.g. ROG Omni Receiver).
+    Wireless24,
+    Bluetooth,
+    Wired,
+    Unknown,
+}
+
+/// Battery link/read state. Distinguishes `Unreadable` from a genuine `Ok` with `percent: Some(0)`.
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
+#[serde(rename_all = "snake_case")]
+pub enum BatteryStatus {
+    Ok,
+    Sleeping,
+    Disconnected,
+    Unreadable,
+}
+
+/// Battery reading for one wireless device. `percent: None` means unavailable/unreadable; `Some(0)` is 0%.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
+pub struct BatteryDevice {
+    pub id: String,
+    pub name: String,
+    pub kind: BatteryKind,
+    pub connection: ConnectionKind,
+    pub status: BatteryStatus,
+    /// 0 to 100 when readable or last known (e.g. while sleeping). `None` when unreadable/never read.
+    pub percent: Option<u8>,
+    /// `None` when charging state cannot be determined.
+    pub charging: Option<bool>,
+    /// Unix timestamp in seconds when `percent`/`charging` was last read. `None` if never read.
+    pub read_at_s: Option<u64>,
+    /// Low-battery warning threshold (1 to 50).
+    pub low_threshold_pct: u8,
+}
+
+/// What a fan header is for. Closed: unknown kinds are rejected.
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
+#[serde(rename_all = "snake_case")]
+pub enum FanKind {
+    Pump,
+    CpuFan,
+    ChassisFan,
+}
+
+/// Who owns a fan header now.
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
+#[serde(rename_all = "snake_case")]
+pub enum FanMode {
+    /// BIOS Q-Fan (or any firmware curve) owns the header.
+    Bios,
+    /// Software owns the header.
+    Manual,
+}
+
+/// Temperature sensor driving a fan curve.
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
+#[serde(rename_all = "snake_case")]
+pub enum FanTempSource {
+    Cpu,
+    Gpu,
+    Motherboard,
+    Coolant,
+    Unknown,
+}
+
+/// Fan profile preset name. Ownership (`bios` vs `manual`) lives on `FanMode`.
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
+#[serde(rename_all = "snake_case")]
+pub enum FanProfile {
+    Silent,
+    Standard,
+    Turbo,
+    FullSpeed,
+}
+
+/// One validated `(temp_c, duty_pct)` point on a fan curve.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
+pub struct FanCurvePoint {
+    /// 20.0 to 100.0 °C, strictly increasing across a curve.
+    pub temp_c: f32,
+    /// `min_duty_pct..=100`, non-decreasing across a curve.
+    pub duty_pct: u8,
+}
+
+/// One fan header on a board or controller. Read-only in this protocol version.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
+pub struct FanHeader {
+    pub id: u8,
+    pub name: String,
+    pub kind: FanKind,
+    /// Measured fan speed in RPM; `None` when unreadable.
+    pub rpm: Option<u32>,
+    /// Current duty percentage (`0..=100`); `None` when unreadable.
+    pub duty_pct: Option<u8>,
+    /// `None` when ownership cannot be read from hardware.
+    pub mode: Option<FanMode>,
+    pub temp_source: FanTempSource,
+    /// Hard minimum duty percentage enforced by the core for `kind`.
+    pub min_duty_pct: u8,
+    /// `None` when no preset is known or readable from hardware.
+    pub profile: Option<FanProfile>,
+    /// Multi-point curve (empty when BIOS-owned with no software curve, else 2..=8 points).
+    pub curve: Vec<FanCurvePoint>,
+    /// Reason writes are refused (e.g. read-only build). `None` only when writable.
+    pub write_denied_reason: Option<String>,
 }
 
 /// A generic monitor setting: its value is the `Control` with id `Vcp(code)`.
-#[derive(Serialize, Clone, PartialEq, Debug)]
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
 pub struct Extra {
     pub code: u8,
     /// English key such as `sharpness`; the UI translates it.
@@ -88,13 +266,13 @@ pub enum ExtraKind {
     List,
 }
 
-#[derive(Serialize, Clone, PartialEq, Debug)]
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
 pub struct Control {
     pub id: ControlId,
     pub value: ControlValue,
 }
 
-#[derive(Serialize, Clone, Debug)]
+#[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct Host {
     pub name: String,
     pub os_version: String,
@@ -110,7 +288,7 @@ pub struct Host {
     pub log_dir: String,
 }
 
-#[derive(Serialize, Clone, Debug)]
+#[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct Cpu {
     pub name: String,
     pub vendor: String,
@@ -123,7 +301,7 @@ pub struct Cpu {
     pub base_mhz: Option<u32>,
 }
 
-#[derive(Serialize, Clone, Debug)]
+#[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct Mem {
     pub total: u64,
     pub used: u64,
@@ -137,7 +315,7 @@ pub struct Mem {
     pub nonpaged_pool: u64,
 }
 
-#[derive(Serialize, Clone, Debug)]
+#[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct Disk {
     pub mount: String,
     pub name: String,
@@ -152,7 +330,7 @@ pub struct Disk {
     pub resp_ms: Option<f32>,
 }
 
-#[derive(Serialize, Clone, Debug)]
+#[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct Net {
     pub name: String,
     pub mac: String,
@@ -182,7 +360,7 @@ pub struct Temp {
     pub kind: TempKind,
 }
 
-#[derive(Serialize, Clone, Debug)]
+#[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct Proc {
     pub pid: u32,
     pub ppid: Option<u32>,
@@ -224,7 +402,7 @@ pub struct Gpu {
 }
 
 /// One overlay card of the LCD theme on screen, so the UI can place a drag handle at its true position.
-#[derive(Serialize, Clone, PartialEq, Debug)]
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
 pub struct LcdCard {
     /// `value`, `text`, `clock`, `date` or `weekday`.
     pub kind: String,

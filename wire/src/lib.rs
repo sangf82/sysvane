@@ -150,7 +150,54 @@ pub fn sample() -> Snapshot {
                 mode: String::new(),
                 color: String::new(),
                 brightness: 0,
+                speed: None,
+                direction: None,
+                mode_caps: vec![RgbModeCaps {
+                    mode: String::new(),
+                    color: false,
+                    speed: false,
+                    direction: false,
+                    brightness: false,
+                    per_zone: false,
+                }],
+                zones: vec![RgbZone {
+                    index: 0,
+                    name: String::new(),
+                    led_count: 0,
+                    mode: String::new(),
+                    color: String::new(),
+                    speed: None,
+                    direction: None,
+                    brightness: 0,
+                }],
             }],
+            fans: vec![FanHeader {
+                id: 0,
+                name: String::new(),
+                kind: FanKind::ChassisFan,
+                rpm: None,
+                duty_pct: None,
+                mode: None,
+                temp_source: FanTempSource::Cpu,
+                min_duty_pct: 0,
+                profile: None,
+                curve: vec![FanCurvePoint {
+                    temp_c: 20.0,
+                    duty_pct: 0,
+                }],
+                write_denied_reason: None,
+            }],
+        }],
+        batteries: vec![BatteryDevice {
+            id: String::new(),
+            name: String::new(),
+            kind: BatteryKind::Keyboard,
+            connection: ConnectionKind::Wireless24,
+            status: BatteryStatus::Unreadable,
+            percent: None,
+            charging: None,
+            read_at_s: None,
+            low_threshold_pct: 20,
         }],
     }
 }
@@ -201,7 +248,19 @@ mod tests {
                     ty.starts_with("string")
                         || matches!(
                             ty.as_str(),
-                            "TempKind" | "DeviceId" | "ControlId" | "DeviceStatus" | "ExtraKind"
+                            "TempKind"
+                                | "DeviceId"
+                                | "ControlId"
+                                | "DeviceStatus"
+                                | "ExtraKind"
+                                | "BatteryKind"
+                                | "ConnectionKind"
+                                | "BatteryStatus"
+                                | "RgbDirection"
+                                | "FanKind"
+                                | "FanMode"
+                                | "FanTempSource"
+                                | "FanProfile"
                         )
                 }
                 Value::Bool(_) => ty.starts_with("boolean") || ty == "ControlValue",
@@ -241,6 +300,14 @@ mod tests {
             ("Extra", &v["devices"][0]["extras"][0]),
             ("LcdCard", &v["devices"][0]["cards"][0]),
             ("RgbDevice", &v["devices"][0]["rgb_devices"][0]),
+            (
+                "RgbModeCaps",
+                &v["devices"][0]["rgb_devices"][0]["mode_caps"][0],
+            ),
+            ("RgbZone", &v["devices"][0]["rgb_devices"][0]["zones"][0]),
+            ("FanHeader", &v["devices"][0]["fans"][0]),
+            ("FanCurvePoint", &v["devices"][0]["fans"][0]["curve"][0]),
+            ("BatteryDevice", &v["batteries"][0]),
         ] {
             check(&ts, name, value);
         }
@@ -268,6 +335,39 @@ mod tests {
             r#"{"protocol":9,"device":"rgb","control":"rgb_device","value":"0,static,3ECF8E,80"}"#;
         let c: Command = serde_json::from_str(ok).unwrap();
         assert_eq!((c.device, c.control), (DeviceId::Rgb, ControlId::RgbDevice));
+        let ok = r#"{"protocol":10,"device":"rgb","control":"rgb_zone","value":"0,1,rainbow,3ECF8E,80,50,right"}"#;
+        let c: Command = serde_json::from_str(ok).unwrap();
+        assert_eq!((c.device, c.control), (DeviceId::Rgb, ControlId::RgbZone));
+        let ok = r#"{"protocol":10,"device":"core","control":"battery_low_threshold","value":20}"#;
+        let c: Command = serde_json::from_str(ok).unwrap();
+        assert_eq!(
+            (c.device, c.control, c.value),
+            (
+                DeviceId::Core,
+                ControlId::BatteryLowThreshold,
+                ControlValue::Int(20)
+            )
+        );
+        let ok = r#"{"protocol":10,"device":{"fan":0},"control":{"fan_speed":4},"value":60}"#;
+        let c: Command = serde_json::from_str(ok).unwrap();
+        assert_eq!(
+            (c.device, c.control, c.value),
+            (
+                DeviceId::Fan(0),
+                ControlId::FanSpeed(4),
+                ControlValue::Int(60)
+            )
+        );
+        let ok = r#"{"protocol":10,"device":{"fan":0},"control":"fan_mode","value":"manual"}"#;
+        assert_eq!(
+            serde_json::from_str::<Command>(ok).unwrap().control,
+            ControlId::FanMode
+        );
+        let ok = r#"{"protocol":10,"device":{"fan":0},"control":"fan_curve","value":"[]"}"#;
+        assert_eq!(
+            serde_json::from_str::<Command>(ok).unwrap().control,
+            ControlId::FanCurve
+        );
         let ok = r#"{"protocol":5,"device":{"monitor":0},"control":{"vcp":98},"value":40}"#;
         assert_eq!(
             serde_json::from_str::<Command>(ok).unwrap().control,
@@ -317,6 +417,95 @@ mod tests {
             })
             .collect();
         assert_eq!(in_ts, in_rust, "TempKind in wire.ts");
+        let check_enum = |ts_name: &str, values: Vec<Value>| {
+            let prefix = format!("export type {ts_name} =");
+            let in_ts: BTreeSet<String> = line(&prefix)
+                .split('"')
+                .skip(1)
+                .step_by(2)
+                .map(str::to_owned)
+                .collect();
+            let in_rust: BTreeSet<String> = values
+                .into_iter()
+                .map(|v| v.as_str().unwrap().to_owned())
+                .collect();
+            assert_eq!(in_ts, in_rust, "{ts_name} in wire.ts");
+        };
+        check_enum(
+            "BatteryKind",
+            vec![
+                serde_json::to_value(BatteryKind::Keyboard).unwrap(),
+                serde_json::to_value(BatteryKind::Mouse).unwrap(),
+                serde_json::to_value(BatteryKind::Headset).unwrap(),
+                serde_json::to_value(BatteryKind::Controller).unwrap(),
+                serde_json::to_value(BatteryKind::Other).unwrap(),
+            ],
+        );
+        check_enum(
+            "ConnectionKind",
+            vec![
+                serde_json::to_value(ConnectionKind::Wireless24).unwrap(),
+                serde_json::to_value(ConnectionKind::Bluetooth).unwrap(),
+                serde_json::to_value(ConnectionKind::Wired).unwrap(),
+                serde_json::to_value(ConnectionKind::Unknown).unwrap(),
+            ],
+        );
+        check_enum(
+            "BatteryStatus",
+            vec![
+                serde_json::to_value(BatteryStatus::Ok).unwrap(),
+                serde_json::to_value(BatteryStatus::Sleeping).unwrap(),
+                serde_json::to_value(BatteryStatus::Disconnected).unwrap(),
+                serde_json::to_value(BatteryStatus::Unreadable).unwrap(),
+            ],
+        );
+        check_enum(
+            "RgbDirection",
+            vec![
+                serde_json::to_value(RgbDirection::Forward).unwrap(),
+                serde_json::to_value(RgbDirection::Backward).unwrap(),
+                serde_json::to_value(RgbDirection::Left).unwrap(),
+                serde_json::to_value(RgbDirection::Right).unwrap(),
+                serde_json::to_value(RgbDirection::Up).unwrap(),
+                serde_json::to_value(RgbDirection::Down).unwrap(),
+                serde_json::to_value(RgbDirection::Clockwise).unwrap(),
+                serde_json::to_value(RgbDirection::CounterClockwise).unwrap(),
+            ],
+        );
+        check_enum(
+            "FanKind",
+            vec![
+                serde_json::to_value(FanKind::Pump).unwrap(),
+                serde_json::to_value(FanKind::CpuFan).unwrap(),
+                serde_json::to_value(FanKind::ChassisFan).unwrap(),
+            ],
+        );
+        check_enum(
+            "FanMode",
+            vec![
+                serde_json::to_value(FanMode::Bios).unwrap(),
+                serde_json::to_value(FanMode::Manual).unwrap(),
+            ],
+        );
+        check_enum(
+            "FanTempSource",
+            vec![
+                serde_json::to_value(FanTempSource::Cpu).unwrap(),
+                serde_json::to_value(FanTempSource::Gpu).unwrap(),
+                serde_json::to_value(FanTempSource::Motherboard).unwrap(),
+                serde_json::to_value(FanTempSource::Coolant).unwrap(),
+                serde_json::to_value(FanTempSource::Unknown).unwrap(),
+            ],
+        );
+        check_enum(
+            "FanProfile",
+            vec![
+                serde_json::to_value(FanProfile::Silent).unwrap(),
+                serde_json::to_value(FanProfile::Standard).unwrap(),
+                serde_json::to_value(FanProfile::Turbo).unwrap(),
+                serde_json::to_value(FanProfile::FullSpeed).unwrap(),
+            ],
+        );
         let protocol = line("export const PROTOCOL =");
         assert_eq!(
             protocol.trim_end_matches(';').rsplit(' ').next().unwrap(),
@@ -328,6 +517,119 @@ mod tests {
             tick.trim_end_matches(';').rsplit(' ').next().unwrap(),
             TICK.as_secs().to_string(),
             "TICK_S in wire.ts"
+        );
+    }
+
+    #[test]
+    fn new_types_round_trip_serde() {
+        let zero = BatteryDevice {
+            id: "fake:mouse".into(),
+            name: "ROG Keris II Ace".into(),
+            kind: BatteryKind::Mouse,
+            connection: ConnectionKind::Wireless24,
+            status: BatteryStatus::Ok,
+            percent: Some(0),
+            charging: Some(false),
+            read_at_s: Some(1_766_660_000),
+            low_threshold_pct: 20,
+        };
+        let unreadable = BatteryDevice {
+            status: BatteryStatus::Unreadable,
+            percent: None,
+            charging: None,
+            read_at_s: None,
+            ..zero.clone()
+        };
+        let zero_json = serde_json::to_string(&zero).unwrap();
+        let unread_json = serde_json::to_string(&unreadable).unwrap();
+        assert!(zero_json.contains(r#""percent":0"#), "{zero_json}");
+        assert!(unread_json.contains(r#""percent":null"#), "{unread_json}");
+        assert_eq!(
+            serde_json::from_str::<BatteryDevice>(&zero_json).unwrap(),
+            zero
+        );
+        assert_eq!(
+            serde_json::from_str::<BatteryDevice>(&unread_json).unwrap(),
+            unreadable
+        );
+
+        let rgb = RgbDevice {
+            index: 0,
+            name: "ASUS B850M".into(),
+            modes: vec!["Static".into(), "Rainbow".into()],
+            mode: "Rainbow".into(),
+            color: "3ECF8E".into(),
+            brightness: 80,
+            speed: Some(50),
+            direction: Some(RgbDirection::Clockwise),
+            mode_caps: vec![RgbModeCaps {
+                mode: "Rainbow".into(),
+                color: false,
+                speed: true,
+                direction: true,
+                brightness: true,
+                per_zone: true,
+            }],
+            zones: vec![RgbZone {
+                index: 1,
+                name: "Gen2 ARGB 1".into(),
+                led_count: 32,
+                mode: "Static".into(),
+                color: "FFFFFF".into(),
+                speed: None,
+                direction: None,
+                brightness: 100,
+            }],
+        };
+        let rgb_json = serde_json::to_string(&rgb).unwrap();
+        assert_eq!(serde_json::from_str::<RgbDevice>(&rgb_json).unwrap(), rgb);
+
+        let fan = FanHeader {
+            id: 4,
+            name: "AIO_PUMP".into(),
+            kind: FanKind::Pump,
+            rpm: Some(2450),
+            duty_pct: Some(75),
+            mode: Some(FanMode::Bios),
+            temp_source: FanTempSource::Cpu,
+            min_duty_pct: 60,
+            profile: Some(FanProfile::Standard),
+            curve: vec![
+                FanCurvePoint {
+                    temp_c: 30.0,
+                    duty_pct: 60,
+                },
+                FanCurvePoint {
+                    temp_c: 80.0,
+                    duty_pct: 100,
+                },
+            ],
+            write_denied_reason: Some("read-only: fan writes are disabled".into()),
+        };
+        let fan_json = serde_json::to_string(&fan).unwrap();
+        assert_eq!(serde_json::from_str::<FanHeader>(&fan_json).unwrap(), fan);
+        let unknown_fan = FanHeader {
+            mode: None,
+            profile: None,
+            ..fan
+        };
+        let unknown_json = serde_json::to_string(&unknown_fan).unwrap();
+        assert!(unknown_json.contains(r#""mode":null"#), "{unknown_json}");
+        assert!(unknown_json.contains(r#""profile":null"#), "{unknown_json}");
+        assert_eq!(
+            serde_json::from_str::<FanHeader>(&unknown_json).unwrap(),
+            unknown_fan
+        );
+    }
+
+    #[test]
+    fn snapshot_round_trips_serde() {
+        let s = sample();
+        let json = serde_json::to_string(&s).unwrap();
+        let back: Snapshot = serde_json::from_str(&json).unwrap();
+        assert_eq!(
+            serde_json::to_value(back).unwrap(),
+            serde_json::to_value(s).unwrap()
         );
     }
 }

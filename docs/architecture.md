@@ -6,7 +6,7 @@ Updated 2026-12-21. Reflects the repository as built (`M0`–`M6` live, `M7` Fan
 
 - `sysvane-core.exe` (`core/`) — the only background process. Sensors, tray, pipes, trust checks, and every device module run here, elevated from the `SysVane Core` scheduled task.
 - `sysvane-ui.exe` (`desktop/`) — started on demand, exits when closed, never touches hardware. Talks to the core over named pipes only.
-- `wire/` — shared IPC contract (`PROTOCOL = 9`): pipe/process names, commands, snapshot types. `desktop/src/wire.ts` mirrors it and a Rust test fails on drift.
+- `wire/` — shared IPC contract (`PROTOCOL = 10`): pipe/process names, commands, snapshot types. `desktop/src/wire.ts` mirrors it and a Rust test fails on drift.
 
 ## Tree
 
