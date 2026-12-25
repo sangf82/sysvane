@@ -19,6 +19,7 @@ pub mod registry;
 pub mod rgb;
 pub mod rog_omni;
 pub mod safety;
+pub mod steelseries;
 
 use device::{CapabilityKind, CapabilitySnapshot, ConnectionState, LogicalDevice, StableId};
 use std::collections::BTreeMap;

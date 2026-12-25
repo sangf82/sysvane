@@ -111,6 +111,7 @@ fn builtin_registry() -> modules::registry::Registry {
     let mut reg = modules::registry::Registry::new();
     #[cfg(windows)]
     reg.register(modules::rog_omni::driver_entry(modules::hid::WinHid));
+    reg.register(modules::steelseries::driver_entry(modules::hid::WinHid));
     reg
 }
 
