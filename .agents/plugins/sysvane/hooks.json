@@ -2,7 +2,7 @@
   "sysvane-safety": {
     "PreToolUse": [
       {
-        "matcher": "run_command|call_mcp_tool|mcp__fastsh__.*",
+        "matcher": "^(run_command|call_mcp_tool|mcp__fastsh__.*)$",
         "hooks": [
           {
             "type": "command",

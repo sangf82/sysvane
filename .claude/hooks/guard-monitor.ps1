@@ -9,9 +9,7 @@ param(
 $ErrorActionPreference = 'Stop'
 
 function Emit-Allow {
-    if ($Format -eq 'agy') {
-        [Console]::Out.WriteLine('{"decision":"allow"}')
-    }
+    if ($Format -eq 'agy') { [Console]::Out.WriteLine('{"decision":"allow"}') }
     exit 0
 }
 
@@ -27,196 +25,147 @@ function Emit-Deny([string]$reason, [string]$hint = '') {
     exit 2
 }
 
-function Stop-Unsafe([string]$reason) {
-    Emit-Deny $reason 'No write was sent. Set SYSVANE_ALLOW_UNSAFE=1 only if the user accepts losing the display.'
+function Stop-Unsafe([string]$reason) { Emit-Deny $reason 'No write was sent. Set SYSVANE_ALLOW_UNSAFE=1 only if the user accepts losing the display.' }
+function Stop-Desktop([string]$reason) { Emit-Deny $reason 'agent-desktop may only operate SysVane, without physical input. See AGENTS.md.' }
+function Stop-Unreadable([string]$reason) { Emit-Deny "unreadable tool payload ($reason); refusing to fail open." 'No command was executed.' }
+
+function Test-Dict($obj) {
+    return ($null -ne $obj -and $obj -is [System.Collections.IDictionary])
 }
 
-function Stop-Desktop([string]$reason) {
-    Emit-Deny $reason 'agent-desktop may only operate SysVane, without physical input. See AGENTS.md.'
-}
-
-function Stop-Unreadable([string]$reason) {
-    Emit-Deny "unreadable tool payload ($reason); refusing to fail open." 'No command was executed.'
-}
-
-function Test-Prop($obj, [string]$name) {
-    if ($null -eq $obj) { return $false }
-    return ($null -ne $obj.PSObject.Properties[$name])
-}
-
-function Get-Prop($obj, [string]$name) {
-    if (-not (Test-Prop $obj $name)) { return $null }
-    $v = $obj.PSObject.Properties[$name].Value
-    # Preserve single-element arrays instead of letting PowerShell unroll them to scalars.
-    if ($v -is [System.Array]) { return ,$v }
-    return $v
-}
-
-function Test-Object($obj) {
-    return ($null -ne $obj -and $obj -is [System.Management.Automation.PSCustomObject])
-}
-
-function Extract-FastshCommands([string]$subTool, $inputObj) {
-    if (-not (Test-Object $inputObj)) {
-        Stop-Unreadable "fastsh '$subTool' arguments must be an object"
-    }
-    $cmds = New-Object System.Collections.Generic.List[string]
-    switch ($subTool.ToLowerInvariant()) {
-        'run' {
-            if (-not (Test-Prop $inputObj 'cmd')) {
-                Stop-Unreadable "fastsh 'run' missing 'cmd'"
-            }
-            $val = Get-Prop $inputObj 'cmd'
-            if ($val -isnot [string] -or [string]::IsNullOrWhiteSpace($val)) {
-                Stop-Unreadable "fastsh 'run' field 'cmd' must be a non-empty string"
-            }
-            $cmds.Add($val)
-        }
-        'run_batch' {
-            $hasCmds = Test-Prop $inputObj 'cmds' -and ($null -ne (Get-Prop $inputObj 'cmds'))
-            $hasJobs = Test-Prop $inputObj 'jobs' -and ($null -ne (Get-Prop $inputObj 'jobs'))
-            if (-not $hasCmds -and -not $hasJobs) {
-                Stop-Unreadable "fastsh 'run_batch' requires 'cmds' or 'jobs'"
-            }
-            if ($hasCmds) {
-                $arr = Get-Prop $inputObj 'cmds'
-                if ($arr -isnot [System.Array]) {
-                    Stop-Unreadable "fastsh 'run_batch' field 'cmds' must be an array of strings"
-                }
-                foreach ($item in $arr) {
-                    if ($item -isnot [string]) {
-                        Stop-Unreadable "fastsh 'run_batch' element in 'cmds' must be a string"
-                    }
-                    $cmds.Add($item)
-                }
-            }
-            if ($hasJobs) {
-                $arr = Get-Prop $inputObj 'jobs'
-                if ($arr -isnot [System.Array]) {
-                    Stop-Unreadable "fastsh 'run_batch' field 'jobs' must be an array of objects"
-                }
-                foreach ($job in $arr) {
-                    if (-not (Test-Object $job) -or -not (Test-Prop $job 'cmd')) {
-                        Stop-Unreadable "fastsh 'run_batch' job must be an object with 'cmd'"
-                    }
-                    $jc = Get-Prop $job 'cmd'
-                    if ($jc -isnot [string]) {
-                        Stop-Unreadable "fastsh 'run_batch' job field 'cmd' must be a string"
-                    }
-                    $cmds.Add($jc)
-                }
-            }
-            if ($cmds.Count -eq 0) {
-                Stop-Unreadable "fastsh 'run_batch' contains no commands"
-            }
-        }
-        'session' {
-            if (-not (Test-Prop $inputObj 'action')) {
-                Stop-Unreadable "fastsh 'session' missing 'action'"
-            }
-            $action = Get-Prop $inputObj 'action'
-            if ($action -isnot [string]) {
-                Stop-Unreadable "fastsh 'session' field 'action' must be a string"
-            }
-            $act = $action.ToLowerInvariant()
-            if ($act -eq 'start') {
-                if (-not (Test-Prop $inputObj 'cmd')) {
-                    Stop-Unreadable "fastsh 'session' start missing 'cmd'"
-                }
-                $sc = Get-Prop $inputObj 'cmd'
-                if ($sc -isnot [string] -or [string]::IsNullOrWhiteSpace($sc)) {
-                    Stop-Unreadable "fastsh 'session' start field 'cmd' must be a non-empty string"
-                }
-                $cmds.Add($sc)
-            } elseif ($act -eq 'write') {
-                if (-not (Test-Prop $inputObj 'input')) {
-                    Stop-Unreadable "fastsh 'session' write missing 'input'"
-                }
-                $si = Get-Prop $inputObj 'input'
-                if ($si -isnot [string]) {
-                    Stop-Unreadable "fastsh 'session' write field 'input' must be a string"
-                }
-                $cmds.Add($si)
-            } elseif ($act -in @('read', 'kill', 'list')) {
-                # Non-executing actions; still inspect cmd/input if unexpectedly populated.
-            } else {
-                Stop-Unreadable "fastsh 'session' unknown action '$action'"
-            }
-            foreach ($extra in @('cmd', 'input')) {
-                if (Test-Prop $inputObj $extra) {
-                    $ev = Get-Prop $inputObj $extra
-                    if ($null -ne $ev) {
-                        if ($ev -isnot [string]) {
-                            Stop-Unreadable "fastsh 'session' field '$extra' must be a string or null"
-                        }
-                        if (-not $cmds.Contains($ev)) { $cmds.Add($ev) }
-                    }
-                }
-            }
-        }
-        default {
-            Stop-Unreadable "unknown fastsh tool '$subTool'"
+# Case-insensitive lookup on a case-sensitive Dictionary; fails closed if two keys collide in case.
+function Find-Entry($dict, [string]$name) {
+    $found = $false
+    $val = $null
+    foreach ($k in $dict.Keys) {
+        if ([string]::Equals([string]$k, $name, [System.StringComparison]::OrdinalIgnoreCase)) {
+            if ($found) { Stop-Unreadable "ambiguous duplicate key '$name'" }
+            $found = $true
+            $val = $dict[$k]
         }
     }
-    return ,$cmds.ToArray()
+    if (-not $found) { return @{ Found = $false; Value = $null } }
+    return @{ Found = $true; Value = $val }
 }
 
-function Extract-GenericCommands($inputObj) {
-    $cmds = New-Object System.Collections.Generic.List[string]
-    $foundAny = $false
-    foreach ($field in @('CommandLine', 'command', 'cmd', 'input')) {
-        if (Test-Prop $inputObj $field) {
-            $v = Get-Prop $inputObj $field
-            if ($null -ne $v) {
-                $foundAny = $true
-                if ($v -isnot [string]) {
-                    Stop-Unreadable "field '$field' must be a string"
-                }
-                $cmds.Add($v)
-            }
-        }
+function Get-Field($dict, [string]$name) {
+    $e = Find-Entry $dict $name
+    if ($e.Value -is [System.Array]) { return ,$e.Value }
+    return $e.Value
+}
+
+function Add-ArrayCommands([System.Collections.Generic.List[string]]$cmds, $dict, [string]$field) {
+    $arr = Get-Field $dict $field
+    if ($null -eq $arr) { return }
+    if ($arr -isnot [System.Array]) {
+        Stop-Unreadable "field '$field' must be an array"
     }
-    if (Test-Prop $inputObj 'cmds' -and ($null -ne (Get-Prop $inputObj 'cmds'))) {
-        $foundAny = $true
-        $arr = Get-Prop $inputObj 'cmds'
-        if ($arr -isnot [System.Array]) {
-            Stop-Unreadable "field 'cmds' must be an array of strings"
-        }
-        foreach ($item in $arr) {
+    foreach ($item in $arr) {
+        if ($field -eq 'cmds') {
             if ($item -isnot [string]) { Stop-Unreadable "element in 'cmds' must be a string" }
             $cmds.Add($item)
+        } else {
+            if (-not (Test-Dict $item)) { Stop-Unreadable "job in 'jobs' must be an object with 'cmd'" }
+            $e = Find-Entry $item 'cmd'
+            if (-not $e.Found -or $e.Value -isnot [string]) { Stop-Unreadable "job field 'cmd' must be a string" }
+            $cmds.Add($e.Value)
         }
     }
-    if (Test-Prop $inputObj 'jobs' -and ($null -ne (Get-Prop $inputObj 'jobs'))) {
-        $foundAny = $true
-        $arr = Get-Prop $inputObj 'jobs'
-        if ($arr -isnot [System.Array]) {
-            Stop-Unreadable "field 'jobs' must be an array of objects"
-        }
-        foreach ($job in $arr) {
-            if (-not (Test-Object $job) -or -not (Test-Prop $job 'cmd')) {
-                Stop-Unreadable "element in 'jobs' must be an object with 'cmd'"
-            }
-            $jc = Get-Prop $job 'cmd'
-            if ($jc -isnot [string]) { Stop-Unreadable "job field 'cmd' must be a string" }
-            $cmds.Add($jc)
-        }
-    }
-    if (-not $foundAny) {
-        $action = Get-Prop $inputObj 'action'
-        if ($action -is [string] -and $action.ToLowerInvariant() -in @('read', 'kill', 'list')) {
-            return ,@()
-        }
-        Stop-Unreadable 'no recognized command field found'
-    }
+}
+
+function Test-BatchCommands($dict) {
+    $cmds = New-Object System.Collections.Generic.List[string]
+    Add-ArrayCommands $cmds $dict 'cmds'
+    Add-ArrayCommands $cmds $dict 'jobs'
+    if ($cmds.Count -eq 0) { Stop-Unreadable "fastsh 'run_batch' contains no commands" }
     return ,$cmds.ToArray()
+}
+
+function Test-RequiredString($dict, [string]$field, [bool]$allowEmpty = $false) {
+    $e = Find-Entry $dict $field
+    if (-not $e.Found -or $e.Value -isnot [string]) { Stop-Unreadable "missing string '$field'" }
+    if (-not $allowEmpty -and [string]::IsNullOrWhiteSpace($e.Value)) { Stop-Unreadable "field '$field' must be a non-empty string" }
+    return $e.Value
+}
+
+function Extract-Commands([string]$toolName, $argsDict) {
+    if (-not (Test-Dict $argsDict)) { Stop-Unreadable "arguments for '$toolName' must be an object" }
+    switch ($toolName.ToLowerInvariant()) {
+        { $_ -in @('bash', 'powershell') } { return ,@(Test-RequiredString $argsDict 'command') }
+        'run_command' {
+            $e = Find-Entry $argsDict 'CommandLine'
+            if (-not $e.Found) { $e = Find-Entry $argsDict 'command' }
+            if (-not $e.Found -or $e.Value -isnot [string] -or [string]::IsNullOrWhiteSpace($e.Value)) {
+                Stop-Unreadable 'run_command missing string CommandLine'
+            }
+            return ,@($e.Value)
+        }
+        'mcp__fastsh__run' { return ,@(Test-RequiredString $argsDict 'cmd') }
+        'mcp__fastsh__run_batch' { return ,(Test-BatchCommands $argsDict) }
+        'mcp__fastsh__session' {
+            $act = (Test-RequiredString $argsDict 'action').ToLowerInvariant()
+            $cmds = New-Object System.Collections.Generic.List[string]
+            if ($act -eq 'start') {
+                $cmds.Add((Test-RequiredString $argsDict 'cmd'))
+            } elseif ($act -eq 'write') {
+                $cmds.Add((Test-RequiredString $argsDict 'input' $true))
+            } elseif ($act -notin @('read', 'kill', 'list')) {
+                Stop-Unreadable "fastsh 'session' unknown action '$act'"
+            }
+            foreach ($extra in @('cmd', 'input')) {
+                $ev = Get-Field $argsDict $extra
+                if ($null -ne $ev) {
+                    if ($ev -isnot [string]) { Stop-Unreadable "fastsh 'session' field '$extra' must be a string or null" }
+                    if (-not $cmds.Contains($ev)) { $cmds.Add($ev) }
+                }
+            }
+            return ,$cmds.ToArray()
+        }
+        { $_ -like 'mcp__fastsh__*' } { Stop-Unreadable "unknown fastsh tool '$toolName'" }
+        '' {
+            # Synthetic payloads without tool_name / toolCall.name.
+            $cmds = New-Object System.Collections.Generic.List[string]
+            $foundAny = $false
+            foreach ($f in @('CommandLine', 'command', 'cmd', 'input')) {
+                $v = Get-Field $argsDict $f
+                if ($null -ne $v) {
+                    $foundAny = $true
+                    if ($v -isnot [string]) { Stop-Unreadable "field '$f' must be a string" }
+                    $cmds.Add($v)
+                }
+            }
+            foreach ($f in @('cmds', 'jobs')) {
+                if ($null -ne (Get-Field $argsDict $f)) {
+                    $foundAny = $true
+                    Add-ArrayCommands $cmds $argsDict $f
+                }
+            }
+            if (-not $foundAny) {
+                $act = Get-Field $argsDict 'action'
+                if ($act -is [string] -and $act.ToLowerInvariant() -in @('read', 'kill', 'list')) { return ,@() }
+                Stop-Unreadable 'no recognized command field found'
+            }
+            return ,$cmds.ToArray()
+        }
+        default { Stop-Unreadable "unrecognized tool '$toolName'" }
+    }
+}
+
+# Only used to suppress the NEW SetVCPFeature rule on standalone read/commit commands with no
+# shell chaining, subshells, redirects, or flags that execute external programs.
+function Test-PlainReadOrCommit([string]$c) {
+    if ($c -notmatch '^\s*(rg|grep|git\s+(?:diff|log|show|commit))\b') { return $false }
+    if ($c -match '[;|&`<>\r\n]' -or $c -match '\$\(') { return $false }
+    if ($c -match '--(pre|pre-glob|ext-diff|textconv|pager|exec|command|filter|output)\b') { return $false }
+    if ($c -match '^\s*git\b' -and $c -match '(?<![a-z0-9-])-c\b') { return $false }
+    return $true
 }
 
 function Test-CommandSafety([string]$cmd) {
     if ([string]::IsNullOrWhiteSpace($cmd)) { return }
     $c = $cmd.ToLowerInvariant()
 
-    # Command position only (start, after ; & | ( quote, CR/LF or -command), so prose in a heredoc does not trip it.
+    # Pre-existing rules kept strictly unchanged (only CR added to separator class).
     if ($c -match '(^|[;&|(''"`\r\n]|-command|-c)\s*(&\s*)?agent-desktop(\.exe)?\b' -and $c -notmatch '--help') {
         if ($c -match '\b(close-app|batch|mcp|open-system-surface|clipboard-(get|set|clear)|list-notifications|dismiss-notification|dismiss-all-notifications|notification-action)\b') {
             Stop-Desktop 'this command reaches outside the SysVane window.'
@@ -265,8 +214,8 @@ function Test-CommandSafety([string]$cmd) {
         }
     }
 
-    # Direct Win32 dxva2 SetVCPFeature(handle, code, value) calls (hex 0x04/05/06/08/60/C6/D6 or decimal 4/5/6/8/96/198/214).
-    if ($c -match '\bsetvcpfeature\s*\(\s*[^,]+,\s*(?:\([^)]+\)\s*|c_u?byte\s*\(\s*)?(0x0*(?:[4568]|60|[cd]6)|4|5|6|8|96|198|214)\b') {
+    # New rule: direct Win32 dxva2 SetVCPFeature(handle, code, value) calls.
+    if (-not (Test-PlainReadOrCommit $c) -and $c -match '\bsetvcpfeature\s*\(\s*[^,]+,\s*(?:\([^)]+\)\s*|c_u?byte\s*\(\s*)?(0x0*(?:[4568]|60|[cd]6)|4|5|6|8|96|198|214)(?:u8|u16|u32|i32)?(?=\s*[,)])') {
         Stop-Unsafe 'direct Win32 SetVCPFeature writes to unsafe VCP codes are disabled.'
     }
 
@@ -275,103 +224,66 @@ function Test-CommandSafety([string]$cmd) {
     }
 }
 
-try {
-    $raw = [Console]::In.ReadToEnd()
-    if ([string]::IsNullOrWhiteSpace($raw)) {
-        Stop-Unreadable 'empty stdin'
+function Parse-JsonDict([string]$json, [string]$label) {
+    try {
+        $obj = $script:jsonSer.DeserializeObject($json)
+    } catch {
+        Stop-Unreadable "invalid JSON ($label)"
     }
-    $payload = $raw | ConvertFrom-Json
-} catch {
-    Stop-Unreadable 'invalid JSON'
+    if (-not (Test-Dict $obj)) { Stop-Unreadable "$label must be a JSON object" }
+    return $obj
 }
 
-if (-not (Test-Object $payload)) {
-    Stop-Unreadable 'payload must be a JSON object'
-}
+Add-Type -AssemblyName System.Web.Extensions
+$script:jsonSer = New-Object System.Web.Script.Serialization.JavaScriptSerializer
+$script:jsonSer.MaxJsonLength = [int]::MaxValue
+
+$raw = [Console]::In.ReadToEnd()
+if ([string]::IsNullOrWhiteSpace($raw)) { Stop-Unreadable 'empty stdin' }
+$payload = Parse-JsonDict $raw 'payload'
 
 if ($env:SYSVANE_ALLOW_UNSAFE -eq '1') { Emit-Allow }
 
-$commands = @()
+# Normalize Antigravity toolCall and Claude Code tool_input into one ($toolName, $argsDict) pair.
+$tcEntry = Find-Entry $payload 'toolCall'
+$tiEntry = Find-Entry $payload 'tool_input'
 
-if (Test-Prop $payload 'toolCall') {
-    $tc = Get-Prop $payload 'toolCall'
-    if (-not (Test-Object $tc) -or -not (Test-Prop $tc 'args')) {
-        Stop-Unreadable 'toolCall must be an object with args'
-    }
-    $tcArgs = Get-Prop $tc 'args'
-    if (-not (Test-Object $tcArgs)) {
-        Stop-Unreadable 'toolCall.args must be an object'
-    }
-    $tcName = ''
-    if (Test-Prop $tc 'name' -and ($null -ne (Get-Prop $tc 'name'))) {
-        $tcName = [string](Get-Prop $tc 'name')
-    }
-    if ($tcName -eq 'call_mcp_tool') {
-        $server = Get-Prop $tcArgs 'ServerName'
+if ($tcEntry.Found) {
+    $tc = $tcEntry.Value
+    if (-not (Test-Dict $tc)) { Stop-Unreadable 'toolCall must be an object with args' }
+    $argsEntry = Find-Entry $tc 'args'
+    if (-not $argsEntry.Found -or -not (Test-Dict $argsEntry.Value)) { Stop-Unreadable 'toolCall.args must be an object' }
+    $tcArgs = $argsEntry.Value
+    $tcNameVal = Get-Field $tc 'name'
+    $toolName = if ($null -ne $tcNameVal) { [string]$tcNameVal } else { '' }
+    if ($toolName -eq 'call_mcp_tool') {
+        $server = Get-Field $tcArgs 'ServerName'
         if ($server -isnot [string] -or [string]::IsNullOrWhiteSpace($server)) {
             Stop-Unreadable 'call_mcp_tool missing ServerName'
         }
-        if ($server.ToLowerInvariant() -ne 'fastsh') {
-            Emit-Allow
-        }
-        $mcpTool = Get-Prop $tcArgs 'ToolName'
-        if ($mcpTool -isnot [string] -or [string]::IsNullOrWhiteSpace($mcpTool)) {
-            Stop-Unreadable 'call_mcp_tool for fastsh missing ToolName'
-        }
-        if (-not (Test-Prop $tcArgs 'Arguments')) {
-            Stop-Unreadable 'call_mcp_tool for fastsh missing Arguments'
-        }
-        $mcpArgs = Get-Prop $tcArgs 'Arguments'
+        if ($server.ToLowerInvariant() -ne 'fastsh') { Emit-Allow }
+        $mcpTool = Test-RequiredString $tcArgs 'ToolName'
+        $mcpArgsEntry = Find-Entry $tcArgs 'Arguments'
+        if (-not $mcpArgsEntry.Found) { Stop-Unreadable 'call_mcp_tool for fastsh missing Arguments' }
+        $mcpArgs = $mcpArgsEntry.Value
         if ($mcpArgs -is [string]) {
-            try {
-                if ([string]::IsNullOrWhiteSpace($mcpArgs)) {
-                    Stop-Unreadable 'call_mcp_tool Arguments string is empty'
-                }
-                $mcpArgs = $mcpArgs | ConvertFrom-Json
-            } catch {
-                Stop-Unreadable 'call_mcp_tool Arguments string is invalid JSON'
-            }
+            if ([string]::IsNullOrWhiteSpace($mcpArgs)) { Stop-Unreadable 'call_mcp_tool Arguments string is empty' }
+            $mcpArgs = Parse-JsonDict $mcpArgs 'call_mcp_tool Arguments'
         }
-        $commands = Extract-FastshCommands -subTool $mcpTool -inputObj $mcpArgs
-    } elseif ($tcName -match '^mcp__fastsh__(.+)$') {
-        $commands = Extract-FastshCommands -subTool $Matches[1] -inputObj $tcArgs
-    } elseif ($tcName -eq 'run_command') {
-        $cl = if (Test-Prop $tcArgs 'CommandLine') { Get-Prop $tcArgs 'CommandLine' } else { Get-Prop $tcArgs 'command' }
-        if ($cl -isnot [string] -or [string]::IsNullOrWhiteSpace($cl)) {
-            Stop-Unreadable 'run_command missing string CommandLine'
-        }
-        $commands = @($cl)
+        $toolName = "mcp__fastsh__$mcpTool"
+        $argsDict = $mcpArgs
     } else {
-        $commands = Extract-GenericCommands -inputObj $tcArgs
+        $argsDict = $tcArgs
     }
-} elseif (Test-Prop $payload 'tool_input') {
-    $ti = Get-Prop $payload 'tool_input'
-    if (-not (Test-Object $ti)) {
-        Stop-Unreadable 'tool_input must be an object'
-    }
-    $tName = ''
-    if (Test-Prop $payload 'tool_name' -and ($null -ne (Get-Prop $payload 'tool_name'))) {
-        $tName = [string](Get-Prop $payload 'tool_name')
-    }
-    if ($tName -match '^mcp__fastsh__(.+)$') {
-        $commands = Extract-FastshCommands -subTool $Matches[1] -inputObj $ti
-    } elseif ($tName -in @('Bash', 'PowerShell')) {
-        if (-not (Test-Prop $ti 'command')) {
-            Stop-Unreadable "$tName missing 'command'"
-        }
-        $bc = Get-Prop $ti 'command'
-        if ($bc -isnot [string] -or [string]::IsNullOrWhiteSpace($bc)) {
-            Stop-Unreadable "$tName field 'command' must be a non-empty string"
-        }
-        $commands = @($bc)
-    } else {
-        $commands = Extract-GenericCommands -inputObj $ti
-    }
+} elseif ($tiEntry.Found) {
+    $argsDict = $tiEntry.Value
+    $tnVal = Get-Field $payload 'tool_name'
+    $toolName = if ($null -ne $tnVal) { [string]$tnVal } else { '' }
 } else {
     Stop-Unreadable 'missing toolCall and tool_input'
 }
 
-foreach ($cItem in $commands) {
+foreach ($cItem in (Extract-Commands $toolName $argsDict)) {
     Test-CommandSafety $cItem
 }
 
