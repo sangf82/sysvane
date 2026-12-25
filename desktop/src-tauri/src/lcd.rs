@@ -7,9 +7,7 @@ const MAX: u64 = 512 * 1024;
 /// the webview names no path, so this reads nothing else.
 #[tauri::command]
 pub fn lcd_preview() -> Result<tauri::ipc::Response, String> {
-    let base = std::env::var_os("ProgramData")
-        .map_or_else(|| PathBuf::from(r"C:\ProgramData"), PathBuf::from);
-    let path = base.join("SysVane").join("lcd").join("preview.jpg");
+    let path = crate::relay::data_dir().join("lcd").join("preview.jpg");
     let len = std::fs::metadata(&path).map_err(|e| e.to_string())?.len();
     if len > MAX {
         return Err("preview is too large".into());

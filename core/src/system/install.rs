@@ -131,13 +131,20 @@ pub fn run_unregister() {
     report("remove the core task", &result);
 }
 
-/// The installer reads the exit code; the log keeps the reason.
+fn format_report_error(what: &str, err: &str) -> String {
+    format!("{what}: {err}")
+}
+
+/// The installer and elevated launcher read the exit code and stderr; the log also keeps the reason when trusted.
 fn report(what: &str, result: &Result<(), String>) {
     crate::system::log::init();
     match result {
         Ok(()) => crate::system::log::info(&format!("{what}: done")),
         Err(e) => {
-            crate::system::log::error(&format!("{what}: {e}"));
+            let line = format_report_error(what, e);
+            crate::system::log::error(&line);
+            // When the data folder is untrusted the log stays closed, so stderr is the only way out.
+            eprintln!("{line}");
             std::process::exit(1);
         }
     }
@@ -146,6 +153,16 @@ fn report(what: &str, result: &Result<(), String>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn report_error_preserves_the_refusal_reason() {
+        let line = format_report_error(
+            "register the core task",
+            r"C:\ProgramData\SysVane is not owned by an administrator or SYSTEM",
+        );
+        assert!(line.contains("register the core task"));
+        assert!(line.contains("not owned by an administrator or SYSTEM"));
+    }
 
     #[test]
     fn task_runs_the_exe_elevated_and_autostart_is_only_the_logon_trigger() {

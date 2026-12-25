@@ -1,4 +1,4 @@
-//! A small rotating log in `%ProgramData%\SysVane\logs`. The core has no console, so this is where
+//! A small rotating log in `<data_dir>\logs` (`%ProgramData%\SysVane` when elevated, `%LOCALAPPDATA%\SysVane` otherwise). The core has no console, so this is where
 //! errors and device state changes go. Raw device commands are not logged. No telemetry: nothing leaves the PC.
 
 use std::fs::{self, File, OpenOptions};
@@ -18,9 +18,7 @@ struct Log {
 }
 
 pub fn dir() -> PathBuf {
-    let base = std::env::var_os("ProgramData")
-        .map_or_else(|| PathBuf::from(r"C:\ProgramData"), PathBuf::from);
-    base.join("SysVane").join("logs")
+    super::trust::data_dir().join("logs")
 }
 
 /// Opens the log, after the data folder was made trusted. Without it, `error` and `info` do nothing.

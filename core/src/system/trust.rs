@@ -60,10 +60,15 @@ pub fn refusal() -> Option<String> {
     REFUSAL.lock().ok()?.clone()
 }
 
+fn ownership_error(path: &Path) -> String {
+    format!(
+        "{} is not owned by an administrator or SYSTEM (likely created by an earlier non-admin run). Back up or remove it once in an elevated terminal or File Explorer, then restart SysVane as administrator.",
+        path.display()
+    )
+}
+
 pub fn data_dir() -> PathBuf {
-    let base = std::env::var_os("ProgramData")
-        .map_or_else(|| PathBuf::from(r"C:\ProgramData"), PathBuf::from);
-    base.join("SysVane")
+    sysvane_wire::data_dir(is_elevated())
 }
 
 /// Makes the whole data folder trusted, or keeps why not in `refusal`. Called before the log is opened.
@@ -78,23 +83,27 @@ pub fn prepare_data() {
 /// Nothing is written when this fails. A listed folder that does not exist is created, except those marked as optional
 /// by being the last of a deeper path (`config/monitor` is only checked when it is there).
 pub fn prepare(root: &Path, folders: &[&str]) -> Result<(), String> {
+    prepare_for(root, folders, is_elevated())
+}
+
+pub fn prepare_for(root: &Path, folders: &[&str], elevated: bool) -> Result<(), String> {
     let parent = root.parent().ok_or("the data folder has no parent")?;
-    check(parent)?;
-    ensure(root)?;
+    check_for(parent, elevated)?;
+    ensure_for(root, elevated)?;
     for f in folders {
         let p = root.join(f);
         if *f == "config/monitor" && !p.exists() {
             continue; // made by the monitor module the first time a profile is saved, under a locked `config`
         }
-        ensure(&p)?;
+        ensure_for(&p, elevated)?;
     }
-    walk(root, is_elevated(), 0, &mut 0)
+    walk(root, elevated, 0, &mut 0)
 }
 
-fn ensure(path: &Path) -> Result<(), String> {
+fn ensure_for(path: &Path, elevated: bool) -> Result<(), String> {
     match std::fs::symlink_metadata(path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            if is_elevated() {
+            if elevated {
                 create_locked(path)?;
             } else {
                 std::fs::create_dir(path).map_err(|e| format!("{}: {e}", path.display()))?;
@@ -103,21 +112,18 @@ fn ensure(path: &Path) -> Result<(), String> {
         Err(e) => return Err(format!("{}: {e}", path.display())),
         Ok(_) => {}
     }
-    check(path)
+    check_for(path, elevated)
 }
 
 /// A real folder, and when elevated one that an administrator or SYSTEM owns.
-fn check(path: &Path) -> Result<(), String> {
+fn check_for(path: &Path, elevated: bool) -> Result<(), String> {
     let m = std::fs::symlink_metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
     if !m.is_dir() || m.file_attributes() & REPARSE_POINT != 0 {
         return Err(format!("{} is a link or not a folder", path.display()));
     }
     // Unelevated (a dev run) there is no privilege boundary to defend, so only links are refused.
-    if is_elevated() && !matches!(owner(path).as_deref(), Some(SYSTEM | ADMINISTRATORS)) {
-        return Err(format!(
-            "{} is not owned by an administrator or SYSTEM; delete the folder once and the core makes it again",
-            path.display()
-        ));
+    if elevated && !matches!(owner(path).as_deref(), Some(SYSTEM | ADMINISTRATORS)) {
+        return Err(ownership_error(path));
     }
     Ok(())
 }
@@ -250,10 +256,7 @@ fn relock_handle(h: HANDLE, path: &Path) -> Result<(), String> {
         let who = sid_text(sid);
         LocalFree(sd);
         if !matches!(who.as_deref(), Some(SYSTEM | ADMINISTRATORS)) {
-            return Err(format!(
-                "{} is not owned by an administrator or SYSTEM; delete the folder once and the core makes it again",
-                path.display()
-            ));
+            return Err(ownership_error(path));
         }
         let descriptor = locked_descriptor()?;
         let ok = SetKernelObjectSecurity(
@@ -455,6 +458,38 @@ mod tests {
             !text.contains("(I)") && !text.contains("(M)") && !text.contains("(W)"),
             "{text}"
         );
+        let _ = std::fs::remove_dir_all(r);
+    }
+
+    #[test]
+    fn unelevated_prepare_succeeds_without_requiring_admin_owner() {
+        let r = root("unelevated");
+        let data = r.join("SysVane");
+        prepare_for(&data, &FOLDERS, false).unwrap();
+        assert!(data.join("logs").is_dir());
+        assert!(data.join("config").is_dir());
+        assert!(data.join("lcd/themes").is_dir());
+        let _ = std::fs::remove_dir_all(r);
+    }
+
+    #[test]
+    fn elevated_prepare_refuses_user_owned_dir_without_modifying_it() {
+        if is_elevated() {
+            return; // running elevated makes the temp folder admin-owned, so there is no user owner to refuse
+        }
+        let r = root("user-owned");
+        let data = r.join("SysVane");
+        std::fs::create_dir_all(&data).unwrap();
+        let marker = data.join("keep.txt");
+        std::fs::write(&marker, "user-data").unwrap();
+        let err = prepare_for(&data, &FOLDERS, true).unwrap_err();
+        assert!(
+            err.contains("not owned by an administrator or SYSTEM"),
+            "{err}"
+        );
+        assert!(err.contains("Back up or remove"), "{err}");
+        assert_eq!(std::fs::read_to_string(&marker).unwrap(), "user-data");
+        assert!(!data.join("logs").exists());
         let _ = std::fs::remove_dir_all(r);
     }
 }

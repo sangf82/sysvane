@@ -3,7 +3,6 @@ import { spring, transition } from "@animate-ui/react/utils/motion";
 import { AnimatePresence, motion } from "motion/react";
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { Flyout } from "./components/Flyout";
-import { Alert } from "./components/Alert";
 import { Glyph } from "./components/glyphs";
 import { Splitter, usePersisted } from "./components/Splitter";
 import { type CoreStart, coreStartStatus, isFlyout, restartCoreElevated, startCore } from "./lib/host";
@@ -23,6 +22,22 @@ import { Icon, type IconName } from "./components/layout";
 import "./styles.css";
 
 type Page = "overview" | "performance" | "processes" | "devices" | "settings";
+type ElevateError = { status: "cancelled" | "task_failed" | "start_failed" | "not_elevated"; detail: string | null };
+
+const BANNER_DISMISS_KEY = "sysvane.adminBanner.dismissed";
+const readBannerDismissed = () => {
+  try {
+    return sessionStorage.getItem(BANNER_DISMISS_KEY) === "1";
+  } catch {
+    return false;
+  }
+};
+const writeBannerDismissed = (dismissed: boolean) => {
+  try {
+    if (dismissed) sessionStorage.setItem(BANNER_DISMISS_KEY, "1");
+    else sessionStorage.removeItem(BANNER_DISMISS_KEY);
+  } catch {}
+};
 
 const NAV: { page: Page; label: Msg; icon: IconName }[] = [
   { page: "overview", label: "Overview", icon: "overview" },
@@ -83,12 +98,16 @@ export default function App() {
   const [resource, setResource] = useState(RES.cpu);
   const [update, recheck] = useUpdate();
   const [coreProblem, setCoreProblem] = useState<CoreStart>("ok");
-  const [problemSeen, setProblemSeen] = useState(false);
+  const [bannerDismissed, setBannerDismissed] = useState(readBannerDismissed);
   const [elevating, setElevating] = useState(false);
-  const [elevateFailed, setElevateFailed] = useState(false);
+  const [elevateError, setElevateError] = useState<ElevateError | null>(null);
+  const dismissBanner = () => {
+    setBannerDismissed(true);
+    writeBannerDismissed(true);
+  };
   const restarted = (r: CoreStart) => {
     setCoreProblem(r);
-    setProblemSeen(false);
+    setElevateError(null);
   };
   useEffect(() => {
     isFlyout().then(setFlyout);
@@ -132,35 +151,63 @@ export default function App() {
     setResource(id);
     setPage("performance");
   };
-  // Only after the shell has revealed (see `revealed`); "failed" is shown by the disconnected state instead.
-  const hasTemp = () => !!latest.current && !!cpuTemp(latest.current);
-  // Restart, then wait for the new core's temperature, so the user sees it work or sees that it did not.
+  // Restart, then wait for the reconnecting core to report host.admin = true.
+  const hasAdmin = () => !!latest.current?.host.admin;
   const elevate = async () => {
     setElevating(true);
-    setElevateFailed(false);
+    setElevateError(null);
+    setBannerDismissed(false);
+    writeBannerDismissed(false);
     const r = await restartCoreElevated();
-    setCoreProblem(r);
-    for (let i = 0; i < 20 && r !== "unelevated" && !hasTemp(); i++) await new Promise((ok) => setTimeout(ok, 1000));
+    if (r.status !== "ok") {
+      setElevating(false);
+      setElevateError({ status: r.status, detail: r.detail });
+      return;
+    }
+    for (let i = 0; i < 20 && !hasAdmin(); i++) await new Promise((ok) => setTimeout(ok, 1000));
     setElevating(false);
-    if (hasTemp()) setProblemSeen(true);
-    else setElevateFailed(true);
+    if (!hasAdmin()) setElevateError({ status: "not_elevated", detail: null });
   };
   const needsAdmin = st.snap ? !st.snap.host.admin : coreProblem === "unelevated";
+  const coreError = st.snap?.devices.find((d) => d.id === "core")?.error ?? null;
+  const trustError = st.snap?.host.admin && coreError?.includes("not owned by an administrator or SYSTEM") ? coreError : null;
   const missingPawnio = !!st.snap && st.snap.host.admin && !st.snap.host.pawnio;
-  const alertEl = (
-    <Alert
-      open={revealed && (elevating || elevateFailed || (noTemp && !!st.snap && !cpuTemp(st.snap)) || needsAdmin) && !problemSeen}
-      onClose={() => setProblemSeen(true)}
-      title={t("CPU temperature unavailable")}
-      closeLabel={needsAdmin || elevating ? t("Not now") : undefined}
-      confirm={
-        needsAdmin || elevating
-          ? { label: elevating ? t("Restarting…") : elevateFailed ? t("Try again") : t("Restart as administrator"), busy: elevating, onClick: elevate }
-          : undefined
-      }
-    >
-      <p>{missingPawnio && !elevating ? t("PawnIO is not installed. Reinstall SysVane to restore CPU temperature.") : elevateFailed ? t("Still unavailable.") : needsAdmin ? t("Needs administrator rights.") : t("Still unavailable.")}</p>
-    </Alert>
+  const noTempBanner = noTemp && !!st.snap && !cpuTemp(st.snap);
+  const adminMessage = (() => {
+    if (elevating) return t("Restarting with administrator rights…");
+    if (elevateError?.status === "cancelled") return t("Administrator prompt was cancelled. Click Restart as administrator and choose Yes to continue.");
+    if (elevateError?.status === "task_failed") {
+      return elevateError.detail
+        ? t("Could not register the SysVane Core task: {why}", { why: elevateError.detail })
+        : t("Could not register the SysVane Core task. Try again or reinstall SysVane.");
+    }
+    if (elevateError?.status === "start_failed") {
+      return elevateError.detail
+        ? t("Could not start sysvane-core with administrator rights: {why}", { why: elevateError.detail })
+        : t("Could not start sysvane-core with administrator rights. Check that sysvane-core.exe is present and try again.");
+    }
+    if (elevateError?.status === "not_elevated") return t("sysvane-core did not restart with administrator rights. Check the log folder or try again.");
+    if (needsAdmin) return t("Administrator rights are needed to read CPU temperature and control devices.");
+    if (trustError) return t("Data folder is not trusted: {why}", { why: trustError });
+    if (missingPawnio) return t("PawnIO is not installed. Reinstall SysVane to restore CPU temperature.");
+    if (noTempBanner) return t("CPU temperature unavailable");
+    return null;
+  })();
+  const showBanner = revealed && !bannerDismissed && (elevating || adminMessage !== null);
+  const bannerEl = showBanner && adminMessage && (
+    <div className="banner admin-banner" role="status">
+      <span className="admin-banner-text">{adminMessage}</span>
+      <div className="admin-banner-actions">
+        {(needsAdmin || elevating) && (
+          <button className="primary" disabled={elevating} onClick={elevate}>
+            {elevating ? t("Restarting…") : elevateError ? t("Try again") : t("Restart as administrator")}
+          </button>
+        )}
+        <button className="iconbtn" aria-label={t("Dismiss")} title={t("Dismiss")} disabled={elevating} onClick={dismissBanner}>
+          <Glyph name="x" size={14} />
+        </button>
+      </div>
+    </div>
   );
   // Phases: no snapshot -> only the mark (or the calm disconnected message); first snapshot -> sidebar, content, then corner chips (CSS stagger).
   if (!s)
@@ -197,22 +244,24 @@ export default function App() {
         </AnimateIcon>
       </aside>
       <main className="content">
-        <div className="corner">
-          {!st.connected && <span className="alert-chip" role="alert">{t("Core disconnected")}</span>}
-          {update && <UpdateNotice update={update} />}
+        {bannerEl}
+        <div className="content-body">
+          <div className="corner">
+            {!st.connected && <span className="alert-chip" role="alert">{t("Core disconnected")}</span>}
+            {update && <UpdateNotice update={update} />}
+          </div>
+          {
+            <>
+              <div className={st.connected ? "reveal" : "reveal stale"}>
+                <AnimatePresence mode="wait" initial={false}>
+                  <motion.div key={page} initial={{ opacity: 0 }} animate={{ opacity: 1, transition: transition.panelIn }} exit={{ opacity: 0, transition: transition.panelOut }}>
+                    {page === "overview" ? <Overview s={s} h={st.hist} open={open} /> : page === "performance" ? <Performance s={s} h={st.hist} sel={resource} setSel={setResource} /> : page === "processes" ? <Processes list={s.processes} /> : page === "devices" ? <Devices devices={s.devices} admin={s.host.admin} /> : <Settings host={s.host} update={update} recheck={recheck} devices={s.devices} />}
+                  </motion.div>
+                </AnimatePresence>
+              </div>
+            </>
+          }
         </div>
-        {alertEl}
-        {
-          <>
-            <div className={st.connected ? "reveal" : "reveal stale"}>
-              <AnimatePresence mode="wait" initial={false}>
-                <motion.div key={page} initial={{ opacity: 0 }} animate={{ opacity: 1, transition: transition.panelIn }} exit={{ opacity: 0, transition: transition.panelOut }}>
-                  {page === "overview" ? <Overview s={s} h={st.hist} open={open} /> : page === "performance" ? <Performance s={s} h={st.hist} sel={resource} setSel={setResource} /> : page === "processes" ? <Processes list={s.processes} /> : page === "devices" ? <Devices devices={s.devices} admin={s.host.admin} /> : <Settings host={s.host} update={update} recheck={recheck} devices={s.devices} />}
-                </motion.div>
-              </AnimatePresence>
-            </div>
-          </>
-        }
       </main>
     </div>
   );

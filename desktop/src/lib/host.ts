@@ -15,8 +15,9 @@ export const openLogFolder = () => (isTauri() ? invoke<void>("open_log_folder") 
 /** Shows `number` big on Windows display `number` for about 2 s (a shell window; no hardware, no core command). */
 export const identifyMonitor = (number: number) => (isTauri() ? invoke<void>("identify_monitor", { number }) : Promise.resolve());
 export type CoreStart = "ok" | "unelevated" | "failed";
+export type ElevateResult = { status: "ok" | "cancelled" | "task_failed" | "start_failed"; detail: string | null };
 export const coreStartStatus = () => call<CoreStart>("core_start_status", "ok");
-export const restartCoreElevated = () => call<CoreStart>("restart_core_elevated", "ok");
+export const restartCoreElevated = () => call<ElevateResult>("restart_core_elevated", { status: "ok", detail: null });
 /** The core answers in its next snapshot (`devices`), so there is nothing to wait for. */
 export const sendCommand = (device: DeviceId, control: ControlId, value: ControlValue) => (isTauri() ? invoke<void>("send_command", { device, control, value }) : Promise.resolve());
 /** The core's LCD preview JPEG (800x720: the picture, then the same without its cards), or a rejection while there is none yet. */
