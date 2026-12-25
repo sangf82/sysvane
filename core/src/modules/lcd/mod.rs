@@ -198,7 +198,7 @@ impl<T: Transport> Lcd<T> {
 
 impl<T: Transport> DeviceDriver for Lcd<T> {
     fn id(&self) -> DeviceId {
-        self.id
+        self.id.clone()
     }
 
     fn stable_id(&self) -> StableId {

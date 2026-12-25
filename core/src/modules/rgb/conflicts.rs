@@ -61,11 +61,27 @@ impl Report {
     }
 }
 
+/// Distinguishes a stop request Windows definitely did not accept from one that was accepted
+/// (or became uncertain after sending `SERVICE_CONTROL_STOP`) and may still complete later (Opus N4).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StopError {
+    NotAccepted(String),
+    Uncertain(String),
+}
+
+impl StopError {
+    pub fn message(&self) -> &str {
+        match self {
+            Self::NotAccepted(s) | Self::Uncertain(s) => s,
+        }
+    }
+}
+
 pub trait Conflicts: Send + 'static {
     /// The competing owners now. Err when the services cannot be listed.
     fn scan(&self) -> Result<Report, String>;
     /// Stops a service that `owns_bus` names and waits for it to stop. Not running counts as stopped.
-    fn stop_service(&self, name: &str) -> Result<(), String>;
+    fn stop_service(&self, name: &str) -> Result<(), StopError>;
     /// Starts a service that `owns_bus` names. Already running counts as started.
     fn start_service(&self, name: &str) -> Result<(), String>;
     /// Writes Windows Dynamic Lighting for this user: on or off.
@@ -105,8 +121,8 @@ impl Conflicts for WinConflicts {
         })
     }
 
-    fn stop_service(&self, name: &str) -> Result<(), String> {
-        check_owned(name)?;
+    fn stop_service(&self, name: &str) -> Result<(), StopError> {
+        check_owned(name).map_err(StopError::NotAccepted)?;
         with_service(name, SERVICE_STOP | SERVICE_QUERY_STATUS, |svc| {
             // SAFETY: `svc` is open with SERVICE_STOP and SERVICE_QUERY_STATUS for the call; the status is written in full by ControlService or QueryServiceStatus before it is read.
             unsafe {
@@ -116,24 +132,31 @@ impl Conflicts for WinConflicts {
                     return if code == ERROR_SERVICE_NOT_ACTIVE {
                         Ok(())
                     } else {
-                        Err(format!("cannot stop {name} (error {code})"))
+                        Err(StopError::NotAccepted(format!(
+                            "cannot stop {name} (error {code})"
+                        )))
                     };
                 }
                 let deadline = Instant::now() + STOP_WAIT;
                 loop {
                     if QueryServiceStatus(svc, &mut status) == 0 {
-                        return Err(format!("cannot read the state of {name}"));
+                        return Err(StopError::Uncertain(format!(
+                            "cannot read the state of {name}"
+                        )));
                     }
                     if status.dwCurrentState == SERVICE_STOPPED {
                         return Ok(());
                     }
                     if Instant::now() >= deadline {
-                        return Err(format!("{name} did not stop within 5 s"));
+                        return Err(StopError::Uncertain(format!(
+                            "{name} did not stop within 5 s"
+                        )));
                     }
                     std::thread::sleep(Duration::from_millis(100));
                 }
             }
         })
+        .map_err(StopError::from_with_service)
     }
 
     fn start_service(&self, name: &str) -> Result<(), String> {
@@ -148,10 +171,13 @@ impl Conflicts for WinConflicts {
                 if code == ERROR_SERVICE_ALREADY_RUNNING {
                     Ok(())
                 } else {
-                    Err(format!("cannot start {name} (error {code})"))
+                    Err(StopError::NotAccepted(format!(
+                        "cannot start {name} (error {code})"
+                    )))
                 }
             }
         })
+        .map_err(|e| StopError::from_with_service(e).message().to_owned())
     }
 
     fn set_dynamic_lighting(&self, enabled: bool) -> Result<(), String> {
@@ -219,19 +245,35 @@ fn utf16z(s: &str) -> Vec<u16> {
     s.encode_utf16().chain([0]).collect()
 }
 
+impl StopError {
+    fn from_with_service(err: WithServiceErr) -> Self {
+        match err {
+            WithServiceErr::Open(msg) => Self::NotAccepted(msg),
+            WithServiceErr::Inner(se) => se,
+        }
+    }
+}
+
+enum WithServiceErr {
+    Open(String),
+    Inner(StopError),
+}
+
 /// Opens one service with `access` and runs `f` on it; both handles are closed on every path.
 /// A service that no longer exists (uninstalled) succeeds as a no-op so revert can clear it.
 fn with_service(
     name: &str,
     access: u32,
-    f: impl FnOnce(SC_HANDLE) -> Result<(), String>,
-) -> Result<(), String> {
+    f: impl FnOnce(SC_HANDLE) -> Result<(), StopError>,
+) -> Result<(), WithServiceErr> {
     let name_w = utf16z(name);
     // SAFETY: handles are checked for null and closed on every path; `name_w` is NUL-terminated and lives for the call.
     unsafe {
         let scm = OpenSCManagerW(null(), null(), SC_MANAGER_CONNECT);
         if scm.is_null() {
-            return Err("cannot open the service manager".to_owned());
+            return Err(WithServiceErr::Open(
+                "cannot open the service manager".to_owned(),
+            ));
         }
         let svc = OpenServiceW(scm, name_w.as_ptr(), access);
         let result = if svc.is_null() {
@@ -239,10 +281,12 @@ fn with_service(
             if code == ERROR_SERVICE_DOES_NOT_EXIST {
                 Ok(())
             } else {
-                Err(format!("cannot open {name} (error {code})"))
+                Err(WithServiceErr::Open(format!(
+                    "cannot open {name} (error {code})"
+                )))
             }
         } else {
-            let r = f(svc);
+            let r = f(svc).map_err(WithServiceErr::Inner);
             CloseServiceHandle(svc);
             r
         };
@@ -325,8 +369,9 @@ pub mod fake {
         pub stopped_calls: Vec<String>,
         pub started_calls: Vec<String>,
         pub dl_writes: Vec<bool>,
-        /// Services whose stop fails, and whose start fails.
+        /// Services whose stop fails definitely (`NotAccepted`) or with uncertain state (`Uncertain`).
         pub fail_stop: Vec<String>,
+        pub fail_stop_uncertain: Vec<String>,
         pub fail_start: Vec<String>,
         pub fail_dl: bool,
         pub fail_scan: bool,
@@ -372,12 +417,19 @@ pub mod fake {
             })
         }
 
-        fn stop_service(&self, name: &str) -> Result<(), String> {
-            check_owned(name)?;
+        fn stop_service(&self, name: &str) -> Result<(), StopError> {
+            check_owned(name).map_err(StopError::NotAccepted)?;
             let mut s = self.state();
             s.stopped_calls.push(name.to_owned());
+            if s.fail_stop_uncertain.iter().any(|n| n == name) {
+                // Simulate Windows accepting stop but taking >5 s so it finishes stopping afterwards.
+                s.running_services.retain(|n| n != name);
+                return Err(StopError::Uncertain(format!(
+                    "{name} did not stop within 5 s (fake)"
+                )));
+            }
             if s.fail_stop.iter().any(|n| n == name) {
-                return Err(format!("cannot stop {name} (fake)"));
+                return Err(StopError::NotAccepted(format!("cannot stop {name} (fake)")));
             }
             s.running_services.retain(|n| n != name);
             Ok(())

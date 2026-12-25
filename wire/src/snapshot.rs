@@ -1,4 +1,5 @@
 use crate::command::{ControlId, ControlValue, DeviceId};
+use crate::id::SettingKey;
 use serde::{Deserialize, Serialize};
 
 /// Everything one tick sends to the UI. A reading that cannot be taken is `None`, never a guessed value.
@@ -56,6 +57,10 @@ pub struct Device {
     pub rgb_devices: Vec<RgbDevice>,
     /// Fan only: monitored fan headers and their read-only state. Empty for other devices.
     pub fans: Vec<FanHeader>,
+    /// True when this device's identity stays stable across restarts and port moves.
+    pub stable: bool,
+    /// Parent device when this entry is a paired logical child (for example, a mouse behind a receiver).
+    pub parent: Option<DeviceId>,
 }
 
 /// RGB only: one controller listed by OpenRGB, with its saved per-device setting and optional zone detail.
@@ -246,24 +251,124 @@ pub struct FanHeader {
     pub write_denied_reason: Option<String>,
 }
 
-/// A generic monitor setting: its value is the `Control` with id `Vcp(code)`.
-#[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
+/// A generic setting descriptor: either a monitor VCP setting (`code > 0`, `key: None`, controlled via
+/// `ControlId::Vcp(code)`) or a peripheral setting (`code: 0`, `key: Some(k)`, controlled via
+/// `ControlId::Setting(k)`). Its current value lives in `Device.controls`.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
 pub struct Extra {
     pub code: u8,
-    /// English key such as `sharpness`; the UI translates it.
+    /// Stable key for `ControlId::Setting(key)`; `None` for VCP monitor extras.
+    pub key: Option<SettingKey>,
+    /// English key such as `sharpness` or `sidetone`; the UI translates it.
     pub label: String,
     pub kind: ExtraKind,
-    /// List: the raw values the monitor declares, in its order. Empty for a range.
+    /// List (monitor VCP): the raw values the monitor declares, in its order. Empty for a range/toggle.
     pub values: Vec<u16>,
+    /// List (peripheral setting): allowed text choices (e.g. `["flat", "bass"]` or `["125", "1000"]`).
+    pub choices: Vec<String>,
+    /// Range bounds and step (inclusive). `None` when not a ranged peripheral setting.
+    pub min: Option<i64>,
+    pub max: Option<i64>,
+    pub step: Option<i64>,
+    /// Optional unit shown in UI (`"%"`, `"min"`, `"DPI"`, `"Hz"`).
+    pub unit: Option<String>,
+    /// True when the setting is displayed only; core refuses writes targeting it.
+    pub read_only: bool,
 }
 
-#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Debug)]
+impl Extra {
+    /// Monitor VCP extra controlled via `ControlId::Vcp(code)`.
+    pub fn vcp(code: u8, label: impl Into<String>, kind: ExtraKind, values: Vec<u16>) -> Self {
+        Self {
+            code,
+            key: None,
+            label: label.into(),
+            kind,
+            values,
+            choices: Vec::new(),
+            min: None,
+            max: None,
+            step: None,
+            unit: None,
+            read_only: false,
+        }
+    }
+
+    /// Boolean peripheral setting controlled via `ControlId::Setting(key)`.
+    pub fn toggle(key: SettingKey, label: impl Into<String>, read_only: bool) -> Self {
+        Self {
+            code: 0,
+            key: Some(key),
+            label: label.into(),
+            kind: ExtraKind::Toggle,
+            values: Vec::new(),
+            choices: Vec::new(),
+            min: None,
+            max: None,
+            step: None,
+            unit: None,
+            read_only,
+        }
+    }
+
+    /// Ranged integer peripheral setting controlled via `ControlId::Setting(key)`.
+    pub fn range(
+        key: SettingKey,
+        label: impl Into<String>,
+        min: i64,
+        max: i64,
+        step: i64,
+        unit: Option<&str>,
+        read_only: bool,
+    ) -> Self {
+        Self {
+            code: 0,
+            key: Some(key),
+            label: label.into(),
+            kind: ExtraKind::Range,
+            values: Vec::new(),
+            choices: Vec::new(),
+            min: Some(min),
+            max: Some(max),
+            step: Some(step.max(1)),
+            unit: unit.map(str::to_owned),
+            read_only,
+        }
+    }
+
+    /// Enumerated text peripheral setting controlled via `ControlId::Setting(key)`.
+    pub fn list(
+        key: SettingKey,
+        label: impl Into<String>,
+        choices: Vec<String>,
+        unit: Option<&str>,
+        read_only: bool,
+    ) -> Self {
+        Self {
+            code: 0,
+            key: Some(key),
+            label: label.into(),
+            kind: ExtraKind::List,
+            values: Vec::new(),
+            choices,
+            min: None,
+            max: None,
+            step: None,
+            unit: unit.map(str::to_owned),
+            read_only,
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
 #[serde(rename_all = "lowercase")]
 pub enum ExtraKind {
-    /// The control value is 0 to 100, a percentage of the monitor's maximum.
+    /// Control value is an integer (0..=100 for VCP, or `min..=max` stepped by `step` for peripheral settings).
     Range,
-    /// The control value is one of `values`.
+    /// Control value is one of `values` (VCP) or `choices` (peripheral settings).
     List,
+    /// Control value is a boolean (`true` / `false`).
+    Toggle,
 }
 
 #[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]

@@ -19,7 +19,7 @@ use super::frame::Transport;
 use super::render::{Clock, Renderer, Values};
 use super::theme::{self, Loaded, MAX_IMAGE_BYTES};
 use super::{Frames, Heartbeat, Lcd};
-use crate::modules::device::{CapabilityKind, CapabilitySnapshot, LcdCaps, StableId};
+use crate::modules::device::{CapabilityKind, CapabilitySnapshot, StableId};
 use crate::modules::{DeviceDriver, config};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -303,7 +303,7 @@ impl<T: Transport> Display<T> {
         let cfg = Config::default();
         let beat = Heartbeat::new();
         let frames = Frames::default();
-        let mut lcd = Lcd::new(id, transport, frames.clone()).with_heartbeat(beat.clone());
+        let mut lcd = Lcd::new(id.clone(), transport, frames.clone()).with_heartbeat(beat.clone());
         lcd.set_enabled(false);
         let current = Loaded {
             theme: theme::builtin()
@@ -630,7 +630,7 @@ impl<T: Transport> Drop for Display<T> {
 
 impl<T: Transport> DeviceDriver for Display<T> {
     fn id(&self) -> DeviceId {
-        self.id
+        self.id.clone()
     }
 
     fn stable_id(&self) -> StableId {
@@ -734,7 +734,7 @@ impl<T: Transport> DeviceDriver for Display<T> {
             .collect();
         CapabilitySnapshot {
             profiles: self.themes.clone(),
-            lcd: Some(LcdCaps { cards }),
+            cards,
             ..Default::default()
         }
     }
@@ -761,7 +761,7 @@ impl<T: Transport> DeviceDriver for Display<T> {
     fn set(&mut self, control: ControlId, value: ControlValue) -> Result<(), String> {
         use ControlValue::{Bool, Int, Text};
         let off = matches!(
-            (control, &value),
+            (&control, &value),
             (ControlId::Enable | ControlId::Preview, Bool(false))
         );
         if !self.trusted && !off {
@@ -1119,7 +1119,10 @@ mod tests {
             (ControlId::Scan, Bool(false)),
         ];
         for (c, v) in bad {
-            assert!(r.d.set(c, v.clone()).is_err(), "{c:?} {v:?} was accepted");
+            assert!(
+                r.d.set(c.clone(), v.clone()).is_err(),
+                "{c:?} {v:?} was accepted"
+            );
         }
         assert_eq!(text(&r, ControlId::Brightness), Int(100));
         r.d.set(ControlId::Brightness, Int(40)).unwrap();
@@ -1481,7 +1484,7 @@ mod tests {
     #[test]
     fn the_cards_are_reported_from_their_true_position() {
         let mut r = rig("cards", "");
-        let cards = r.d.snapshot_caps().lcd.unwrap().cards;
+        let cards = r.d.snapshot_caps().cards;
         assert_eq!(cards.len(), 6);
         assert_eq!(
             (cards[0].kind.as_str(), cards[0].label.as_str()),
@@ -1490,7 +1493,7 @@ mod tests {
         assert_eq!(cards[3].kind, "clock");
         r.d.set(ControlId::MoveCard, ControlValue::Text("3,111,222".into()))
             .unwrap();
-        let c = r.d.snapshot_caps().lcd.unwrap().cards[3].clone();
+        let c = r.d.snapshot_caps().cards[3].clone();
         assert_eq!((c.x, c.y), (111, 222));
         let size = c.size;
         r.d.set(
@@ -1498,15 +1501,15 @@ mod tests {
             ControlValue::Text("3,111,222,48".into()),
         )
         .unwrap();
-        let c = r.d.snapshot_caps().lcd.unwrap().cards[3].clone();
+        let c = r.d.snapshot_caps().cards[3].clone();
         assert_eq!((c.x, c.y, c.size), (111, 222, 48));
         r.d.set(
             ControlId::MoveCard,
             ControlValue::Text(format!("3,111,222,{size}")),
         )
         .unwrap();
-        assert_eq!(r.d.snapshot_caps().lcd.unwrap().cards[3].size, size);
-        assert!(r.d.snapshot_caps().lcd.unwrap().cards.len() <= 32);
+        assert_eq!(r.d.snapshot_caps().cards[3].size, size);
+        assert!(r.d.snapshot_caps().cards.len() <= 32);
     }
 
     fn on_disk(r: &Rig) -> Config {
@@ -1579,8 +1582,8 @@ mod tests {
         let mut r = rig("bounds", "");
         assert_eq!(
             (
-                r.d.snapshot_caps().lcd.unwrap().cards[0].w,
-                r.d.snapshot_caps().lcd.unwrap().cards[0].h
+                r.d.snapshot_caps().cards[0].w,
+                r.d.snapshot_caps().cards[0].h
             ),
             (0, 0),
             "unknown before the first draw"
@@ -1588,9 +1591,9 @@ mod tests {
         r.d.set(ControlId::Preview, ControlValue::Bool(true))
             .unwrap();
         wait("bounds from the first draw", || {
-            r.d.snapshot_caps().lcd.unwrap().cards[0].w > 0
+            r.d.snapshot_caps().cards[0].w > 0
         });
-        let c = r.d.snapshot_caps().lcd.unwrap().cards;
+        let c = r.d.snapshot_caps().cards;
         // Dark: the first card is "CPU --" at size 120 with no reading yet.
         assert!(
             c[0].w > 100 && c[0].w < 1600 && c[0].h >= 120 && c[0].h < 220,

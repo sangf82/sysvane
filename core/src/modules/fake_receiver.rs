@@ -1,28 +1,51 @@
 //! Multi-capability fake receiver proving the device framework handles:
-//! - One USB/HID receiver (`0B05:1ACE`) owned by a single `Host` thread carrying paired keyboard + mouse
-//! - Shared HID transport between battery telemetry and lighting/config commands
-//! - Dynamic child states (online, sleeping, disconnected/unpaired, re-paired)
-//! - Hotplug unplug & replug with a preserved `StableId`
-//! - Hang isolation (watchdog reports receiver hung while other devices stay responsive)
+//! - One physical USB/HID receiver (`0B05:1ACE`) with multiple collections -> ONE `Host` thread
+//! - `GuardedHid` + `HidAllowlist` with full 65-byte Windows report lengths
+//! - Paired keyboard + mouse identified by **device PID/UID** (not slot number!)
+//! - Child devices surfaced in `Snapshot.devices` (`parent: Some(receiver_id)`) and addressed via `DeviceId::Id(...)`
+//! - Generic peripheral settings (`ControlId::Setting`) validated before reaching the driver
+//! - Sleep, disconnect/unpair, re-pair, hotplug unplug/replug (open count checked!), resume, and hang isolation
 
-use crate::modules::device::{
-    BatteryCaps, CapabilityKind, CapabilitySnapshot, ConnectionState, LightingCaps, LogicalDevice,
-    StableId,
+use crate::modules::device::{CapabilityKind, CapabilitySnapshot, ConnectionState, LogicalDevice};
+use crate::modules::hid::{
+    GuardedHid, HidAllowlist, HidCommandRule, HidDeviceInfo, HidEnumerator, HidError,
+    HidReportKind, fake::FakeHid,
 };
-use crate::modules::hid::{HidDevice, HidDeviceInfo, HidEnumerator, HidError, fake::FakeHid};
-use crate::modules::registry::{DeviceSpec, DriverEntry, MatchRule, Probe};
+use crate::modules::registry::{DeviceSpec, DriverEntry, MatchRule};
 use crate::modules::{DeviceDriver, Host};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use sysvane_wire::{
     BatteryDevice, BatteryKind, BatteryStatus, ConnectionKind, Control, ControlId, ControlValue,
-    DeviceId, RgbDevice,
+    DeviceId, Extra, SettingKey, StableId,
 };
 
 pub const RECEIVER_VID: u16 = 0x0B05;
 pub const RECEIVER_PID: u16 = 0x1ACE;
-pub const RECEIVER_PATH: &str = r"\\?\hid#vid_0b05&pid_1ace&mi_02#fake";
+pub const RECEIVER_PATH_COL1: &str = r"\\?\hid#vid_0b05&pid_1ace&mi_02&col01#7&omni&0&0000#{g}";
+pub const RECEIVER_PATH_COL2: &str = r"\\?\hid#vid_0b05&pid_1ace&mi_02&col02#7&omni&0&0001#{g}";
+
+const RECEIVER_ALLOWLIST: HidAllowlist = HidAllowlist::new(&[
+    HidCommandRule {
+        kind: HidReportKind::Output,
+        report_id: 0x00,
+        cmd_offset: Some(1),
+        cmd_byte: Some(0xB0), // read-only battery query
+        min_len: 2,
+        max_len: 65,
+        read_query: true,
+    },
+    HidCommandRule {
+        kind: HidReportKind::Output,
+        report_id: 0x00,
+        cmd_offset: Some(1),
+        cmd_byte: Some(0xB1), // brightness / DPI write
+        min_len: 3,
+        max_len: 65,
+        read_query: false,
+    },
+]);
 
 pub const SPECS: &[DeviceSpec] = &[DeviceSpec {
     id: "fake-rog-omni",
@@ -44,8 +67,9 @@ pub const SPECS: &[DeviceSpec] = &[DeviceSpec {
 }];
 
 #[derive(Clone, Debug)]
-pub struct PairedSlot {
-    pub slot: &'static str,
+pub struct PairedDevice {
+    /// Own device identifier (PID/MAC/UID), NOT slot index (Neon section 5.3).
+    pub device_key: &'static str,
     pub name: &'static str,
     pub model: &'static str,
     pub kind: BatteryKind,
@@ -54,12 +78,12 @@ pub struct PairedSlot {
     pub battery_pct: Option<u8>,
     pub charging: Option<bool>,
     pub read_at_s: Option<u64>,
-    pub color: String,
+    pub dpi: i64,
 }
 
 #[derive(Default)]
 pub struct ReceiverSim {
-    pub slots: Vec<PairedSlot>,
+    pub paired: Vec<PairedDevice>,
     pub hang: AtomicBool,
     pub reapply_count: u32,
 }
@@ -67,9 +91,9 @@ pub struct ReceiverSim {
 impl ReceiverSim {
     pub fn with_keyboard_and_mouse() -> Arc<Mutex<Self>> {
         Arc::new(Mutex::new(Self {
-            slots: vec![
-                PairedSlot {
-                    slot: "slot1",
+            paired: vec![
+                PairedDevice {
+                    device_key: "pid-1b16",
                     name: "Fake Azoth",
                     model: "ROG Azoth (fake)",
                     kind: BatteryKind::Keyboard,
@@ -82,10 +106,10 @@ impl ReceiverSim {
                     battery_pct: Some(78),
                     charging: Some(false),
                     read_at_s: Some(1_766_660_000),
-                    color: "3ECF8E".into(),
+                    dpi: 0,
                 },
-                PairedSlot {
-                    slot: "slot2",
+                PairedDevice {
+                    device_key: "pid-1b1a",
                     name: "Fake Keris II Ace",
                     model: "ROG Keris II Ace (fake)",
                     kind: BatteryKind::Mouse,
@@ -98,7 +122,7 @@ impl ReceiverSim {
                     battery_pct: Some(54),
                     charging: Some(true),
                     read_at_s: Some(1_766_660_000),
-                    color: "FFFFFF".into(),
+                    dpi: 1600,
                 },
             ],
             hang: AtomicBool::new(false),
@@ -107,14 +131,14 @@ impl ReceiverSim {
     }
 }
 
-pub fn sample_hid_info(serial: Option<&str>) -> HidDeviceInfo {
-    HidDeviceInfo {
-        path: RECEIVER_PATH.into(),
+pub fn sample_collections(serial: Option<&str>) -> Vec<HidDeviceInfo> {
+    let base = HidDeviceInfo {
+        path: RECEIVER_PATH_COL1.into(),
         vid: RECEIVER_VID,
         pid: RECEIVER_PID,
         version: 0x0100,
-        usage_page: 0xFF00,
-        usage: 0x0001,
+        usage_page: 0x0001, // generic desktop collection
+        usage: 0x0006,
         interface: Some(2),
         input_report_len: 65,
         output_report_len: 65,
@@ -122,49 +146,50 @@ pub fn sample_hid_info(serial: Option<&str>) -> HidDeviceInfo {
         manufacturer: Some("ASUS (fake)".into()),
         product: Some("Fake Omni Receiver".into()),
         serial: serial.map(str::to_owned),
-    }
+    };
+    let control = HidDeviceInfo {
+        path: RECEIVER_PATH_COL2.into(),
+        usage_page: 0xFF00, // vendor control collection
+        usage: 0x0001,
+        ..base.clone()
+    };
+    vec![base, control]
 }
 
 pub struct FakeReceiver {
     stable_id: StableId,
-    hid: Box<dyn HidDevice>,
+    hid: GuardedHid,
     sim: Arc<Mutex<ReceiverSim>>,
     brightness: u8,
 }
 
 impl FakeReceiver {
-    pub fn open(
-        stable_id: StableId,
-        bus: &FakeHid,
-        path: &str,
+    pub fn driver_entry(
+        bus: FakeHid,
         sim: Arc<Mutex<ReceiverSim>>,
-    ) -> Result<Self, HidError> {
-        let hid = bus.open(path)?;
-        Ok(Self {
-            stable_id,
-            hid,
-            sim,
-            brightness: 80,
-        })
-    }
-
-    pub fn driver_entry(bus: FakeHid, sim: Arc<Mutex<ReceiverSim>>) -> DriverEntry {
-        DriverEntry::new("fake_receiver", SPECS, true, move |probe| {
-            let Probe::Hid(info) = probe else {
+        open_count: Arc<AtomicU32>,
+    ) -> DriverEntry {
+        DriverEntry::new("fake_receiver", SPECS, move |collections, spec| {
+            let Some(ctrl) = collections.iter().find(|c| spec.match_rule.matches_hid(c)) else {
                 return Vec::new();
             };
-            let stable = probe.stable_id();
-            match Self::open(stable, &bus, &info.path, sim.clone()) {
-                Ok(drv) => vec![Host::spawn(drv)],
-                Err(_) => Vec::new(),
-            }
+            let Ok(hid) = bus.open(&ctrl.path, RECEIVER_ALLOWLIST) else {
+                return Vec::new();
+            };
+            open_count.fetch_add(1, Ordering::SeqCst);
+            vec![Host::spawn(Self {
+                stable_id: ctrl.stable_id(),
+                hid,
+                sim: sim.clone(),
+                brightness: 80,
+            })]
         })
     }
 }
 
 impl DeviceDriver for FakeReceiver {
     fn id(&self) -> DeviceId {
-        DeviceId::Fake
+        DeviceId::Id(self.stable_id.clone())
     }
 
     fn stable_id(&self) -> StableId {
@@ -192,68 +217,72 @@ impl DeviceDriver for FakeReceiver {
 
     fn snapshot_caps(&self) -> CapabilitySnapshot {
         let sim = self.sim.lock().unwrap();
-        let lighting_devices = sim
-            .slots
-            .iter()
-            .enumerate()
-            .filter(|(_, s)| s.connection != ConnectionState::Disconnected)
-            .map(|(idx, s)| RgbDevice {
-                index: idx as u8,
-                name: s.name.to_owned(),
-                modes: vec!["Static".into()],
-                mode: "Static".into(),
-                color: s.color.clone(),
-                brightness: self.brightness,
-                speed: None,
-                direction: None,
-                mode_caps: vec![],
-                zones: vec![],
-            })
-            .collect();
         let batteries = sim
-            .slots
+            .paired
             .iter()
-            .map(|s| {
-                let status = match (s.connection, s.battery_pct) {
+            .map(|p| {
+                let status = match (p.connection, p.battery_pct) {
                     (ConnectionState::Online, Some(_)) => BatteryStatus::Ok,
                     (ConnectionState::Online, None) => BatteryStatus::Unreadable,
                     (ConnectionState::Sleeping, _) => BatteryStatus::Sleeping,
                     (ConnectionState::Disconnected, _) => BatteryStatus::Disconnected,
                 };
                 BatteryDevice {
-                    id: self.stable_id.child(s.slot).to_string(),
-                    name: s.name.to_owned(),
-                    kind: s.kind,
+                    id: self.stable_id.child(p.device_key).to_string(),
+                    name: p.name.to_owned(),
+                    kind: p.kind,
                     connection: ConnectionKind::Wireless24,
                     status,
-                    percent: s.battery_pct,
-                    charging: s.charging,
-                    read_at_s: s.read_at_s,
+                    percent: p.battery_pct,
+                    charging: p.charging,
+                    read_at_s: p.read_at_s,
                     low_threshold_pct: 20,
                 }
             })
             .collect();
         CapabilitySnapshot {
-            lighting: Some(LightingCaps {
-                devices: lighting_devices,
-            }),
-            battery: Some(BatteryCaps { devices: batteries }),
+            batteries,
             ..Default::default()
         }
     }
 
     fn children(&self) -> Vec<LogicalDevice> {
         let sim = self.sim.lock().unwrap();
-        sim.slots
+        sim.paired
             .iter()
-            .filter(|s| s.connection != ConnectionState::Disconnected)
-            .map(|s| LogicalDevice {
-                stable_id: self.stable_id.child(s.slot),
-                parent_id: self.stable_id.clone(),
-                name: s.name.to_owned(),
-                model: Some(s.model.to_owned()),
-                capabilities: s.capabilities,
-                connection: s.connection,
+            .filter(|p| p.connection != ConnectionState::Disconnected)
+            .map(|p| {
+                let is_mouse = p.kind == BatteryKind::Mouse;
+                let (extras, controls) = if is_mouse {
+                    let dpi_key = SettingKey::new("dpi");
+                    (
+                        vec![Extra::range(
+                            dpi_key.clone(),
+                            "dpi",
+                            100,
+                            42000,
+                            50,
+                            Some("DPI"),
+                            false,
+                        )],
+                        vec![Control {
+                            id: ControlId::Setting(dpi_key),
+                            value: ControlValue::Int(p.dpi),
+                        }],
+                    )
+                } else {
+                    (Vec::new(), Vec::new())
+                };
+                LogicalDevice {
+                    stable_id: self.stable_id.child(p.device_key),
+                    stable: true,
+                    name: p.name.to_owned(),
+                    model: Some(p.model.to_owned()),
+                    capabilities: p.capabilities,
+                    connection: p.connection,
+                    extras,
+                    controls,
+                }
             })
             .collect()
     }
@@ -263,8 +292,8 @@ impl DeviceDriver for FakeReceiver {
     }
 
     fn tick(&mut self) -> Result<(), String> {
-        // Polling goes through the same HID handle as `set()` — one owner, no contention.
-        let mut buf = [0u8; 8];
+        // Proper 65-byte buffer matching `input_report_len` (Neon B-4).
+        let mut buf = [0u8; 65];
         match self.hid.read(&mut buf, Duration::from_millis(1)) {
             Ok(_) | Err(HidError::Timeout) => Ok(()),
             Err(HidError::Disconnected) => Err("receiver disconnected".into()),
@@ -280,7 +309,11 @@ impl DeviceDriver for FakeReceiver {
             (ControlId::Brightness, ControlValue::Int(v @ 0..=100)) => {
                 let b = v as u8;
                 self.hid
-                    .write(&[0x00, 0xB1, b], Duration::from_millis(20))
+                    .send(
+                        HidReportKind::Output,
+                        &[0x00, 0xB1, b],
+                        Duration::from_millis(20),
+                    )
                     .map_err(String::from)?;
                 self.brightness = b;
                 Ok(())
@@ -289,10 +322,44 @@ impl DeviceDriver for FakeReceiver {
         }
     }
 
+    fn set_target(
+        &mut self,
+        target: &DeviceId,
+        control: ControlId,
+        value: ControlValue,
+    ) -> Result<(), String> {
+        if target == &self.id() {
+            return self.set(control, value);
+        }
+        let DeviceId::Id(child_id) = target else {
+            return Err("unknown target device".into());
+        };
+        let mouse_id = self.stable_id.child("pid-1b1a");
+        if child_id == &mouse_id
+            && let (ControlId::Setting(key), ControlValue::Int(dpi)) = (&control, &value)
+            && key.as_str() == "dpi"
+        {
+            self.hid
+                .send(
+                    HidReportKind::Output,
+                    &[0x00, 0xB1, (*dpi / 200).min(255) as u8],
+                    Duration::from_millis(20),
+                )
+                .map_err(String::from)?;
+            self.sim.lock().unwrap().paired[1].dpi = *dpi;
+            return Ok(());
+        }
+        Err("unsupported child control".into())
+    }
+
     fn reapply(&mut self) -> Result<(), String> {
         self.sim.lock().unwrap().reapply_count += 1;
         self.hid
-            .write(&[0x00, 0xB1, self.brightness], Duration::from_millis(20))
+            .send(
+                HidReportKind::Output,
+                &[0x00, 0xB1, self.brightness],
+                Duration::from_millis(20),
+            )
             .map_err(String::from)?;
         Ok(())
     }
@@ -307,125 +374,146 @@ mod tests {
     use sysvane_wire::{Command, DeviceStatus, PROTOCOL};
 
     #[test]
-    fn receiver_hosts_two_paired_devices_handles_sleep_unpair_hotplug_and_hang() {
+    fn receiver_hosts_paired_children_routes_settings_handles_sleep_hotplug_and_hang() {
         let bus = FakeHid::default();
-        let hid_state = bus.add(sample_hid_info(Some("OMNI01")));
+        let cols = sample_collections(Some("OMNI01"));
+        bus.add(cols[0].clone());
+        let hid_state = bus.add(cols[1].clone());
         let sim = ReceiverSim::with_keyboard_and_mouse();
+        let open_count = Arc::new(AtomicU32::new(0));
 
         let mut reg = Registry::new();
-        reg.register(FakeReceiver::driver_entry(bus.clone(), sim.clone()));
+        reg.register(FakeReceiver::driver_entry(
+            bus.clone(),
+            sim.clone(),
+            open_count.clone(),
+        ));
+        let devices = Devices::with_registry(false, |_| Ok(()), vec![], Vec::new, Arc::new(reg));
 
-        let devices = Devices::with(false, |_| Ok(()), vec![], Vec::new);
-        devices.set_registry(reg);
+        let recv_id = cols[1].stable_id();
+        let mouse_id = recv_id.child("pid-1b1a");
+        assert_eq!(recv_id.as_str(), "hid:0b05:1ace:omni01");
+        assert_eq!(mouse_id.as_str(), "hid:0b05:1ace:omni01#pid-1b1a");
 
-        let probe = Probe::Hid(sample_hid_info(Some("OMNI01")));
-        let stable = probe.stable_id();
-        assert_eq!(stable.as_str(), "hid:0b05:1ace:omni01");
-
-        // Arrival spawns one Host owning both paired devices.
-        devices.reconcile_hotplug(std::slice::from_ref(&probe));
-        wait("both paired children online", || {
-            devices.logical_devices().len() == 2 && devices.batteries().len() == 2
+        // Arrival with 2 sibling collections spawns EXACTLY ONE Host (Neon B-6 / Opus N1).
+        assert!(devices.submit_hid_snapshot(cols.clone()));
+        wait("receiver and both paired children in snapshot", || {
+            devices.snapshot().len() == 4 && devices.batteries().len() == 2
         });
-        assert_eq!(devices.by_capability(CapabilityKind::Battery).len(), 1);
-        assert_eq!(devices.by_capability(CapabilityKind::Keyboard).len(), 1);
-        assert_eq!(devices.by_capability(CapabilityKind::Mouse).len(), 1);
-        assert_eq!(devices.by_capability(CapabilityKind::Lighting).len(), 1);
-        assert!(devices.find_by_stable_id(&stable).is_some());
+        assert_eq!(open_count.load(Ordering::SeqCst), 1);
 
-        // Brightness write uses the single shared HID handle.
+        // Mouse child appears with `parent: Some(receiver_id)` and accepts validated `ControlId::Setting("dpi")`.
+        let mouse_dev = devices
+            .snapshot()
+            .into_iter()
+            .find(|d| d.id == DeviceId::Id(mouse_id.clone()))
+            .unwrap();
+        assert_eq!(mouse_dev.parent, Some(DeviceId::Id(recv_id.clone())));
+        assert!(mouse_dev.stable);
         assert!(devices.submit(Command {
             protocol: PROTOCOL,
-            device: DeviceId::Fake,
-            control: ControlId::Brightness,
-            value: ControlValue::Int(45),
+            device: DeviceId::Id(mouse_id.clone()),
+            control: ControlId::Setting(SettingKey::new("dpi")),
+            value: ControlValue::Int(3200),
         }));
-        wait("brightness written to HID", || {
-            hid_state
-                .lock()
-                .unwrap()
-                .writes
-                .contains(&vec![0x00, 0xB1, 45])
+        wait("mouse DPI updated", || {
+            sim.lock().unwrap().paired[1].dpi == 3200
         });
 
-        // Mouse goes to sleep: stays in logical list as Sleeping, battery keeps last-known percent.
-        sim.lock().unwrap().slots[1].connection = ConnectionState::Sleeping;
+        // Out-of-range DPI is refused by `safety::guard_setting_command` before reaching driver.
+        assert!(devices.submit(Command {
+            protocol: PROTOCOL,
+            device: DeviceId::Id(mouse_id.clone()),
+            control: ControlId::Setting(SettingKey::new("dpi")),
+            value: ControlValue::Int(50),
+        }));
+        wait("out-of-range DPI refused", || {
+            devices
+                .snapshot()
+                .iter()
+                .find(|d| d.id == DeviceId::Id(mouse_id.clone()))
+                .is_some_and(|d| d.error.as_deref().is_some_and(|e| e.contains("100")))
+        });
+        assert_eq!(sim.lock().unwrap().paired[1].dpi, 3200);
+
+        // Reconciling again while plugged must NOT re-open or duplicate the Host (Neon S-5 / mutation M5).
+        assert!(devices.submit_hid_snapshot(cols.clone()));
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(open_count.load(Ordering::SeqCst), 1);
+
+        // Mouse goes to sleep: battery keeps last-known percent with status Sleeping.
+        sim.lock().unwrap().paired[1].connection = ConnectionState::Sleeping;
         wait("mouse sleeping", || {
             devices
                 .batteries()
                 .iter()
-                .any(|b| b.id.ends_with("#slot2") && b.status == BatteryStatus::Sleeping)
-        });
-        let mouse_bat = devices
-            .batteries()
-            .into_iter()
-            .find(|b| b.id.ends_with("#slot2"))
-            .unwrap();
-        assert_eq!(mouse_bat.percent, Some(54));
-        assert!(
-            devices
-                .logical_devices()
-                .iter()
-                .any(|c| c.stable_id.as_str().ends_with("#slot2")
-                    && c.connection == ConnectionState::Sleeping)
-        );
-
-        // Mouse disconnects/unpairs: removed from children & lighting, battery shows Disconnected.
-        {
-            let mut s = sim.lock().unwrap();
-            s.slots[1].connection = ConnectionState::Disconnected;
-            s.slots[1].battery_pct = None;
-            s.slots[1].read_at_s = None;
-        }
-        wait("mouse disconnected", || {
-            devices.logical_devices().len() == 1
-                && devices
-                    .batteries()
-                    .iter()
-                    .any(|b| b.id.ends_with("#slot2") && b.status == BatteryStatus::Disconnected)
+                .any(|b| b.id == mouse_id.as_str() && b.status == BatteryStatus::Sleeping)
         });
         assert_eq!(
             devices
-                .find_by_stable_id(&stable)
+                .batteries()
+                .into_iter()
+                .find(|b| b.id == mouse_id.as_str())
                 .unwrap()
-                .rgb_devices
-                .len(),
-            1,
-            "only keyboard remains in lighting"
+                .percent,
+            Some(54)
         );
 
-        // Reconciling again while still plugged keeps the same Host running (no duplicate reapply).
-        let writes_before = hid_state.lock().unwrap().writes.len();
-        devices.reconcile_hotplug(std::slice::from_ref(&probe));
-        assert_eq!(hid_state.lock().unwrap().writes.len(), writes_before);
-
-        // Unplug receiver: Host stops and disappears.
-        bus.remove(RECEIVER_PATH);
-        devices.reconcile_hotplug(&[]);
-        assert!(devices.find_by_stable_id(&stable).is_none());
-        assert!(devices.logical_devices().is_empty());
-
-        // Replug receiver: spawns again with the exact same StableId.
-        let hid_state_2 = bus.add(sample_hid_info(Some("OMNI01")));
-        sim.lock().unwrap().slots[1].connection = ConnectionState::Online;
-        sim.lock().unwrap().slots[1].battery_pct = Some(60);
-        sim.lock().unwrap().slots[1].read_at_s = Some(1_766_660_100);
-        devices.reconcile_hotplug(std::slice::from_ref(&probe));
-        wait("replugged with same stable id", || {
-            devices.find_by_stable_id(&stable).is_some() && devices.logical_devices().len() == 2
+        // Mouse unpairs: disappears from snapshot children, battery becomes Disconnected.
+        {
+            let mut s = sim.lock().unwrap();
+            s.paired[1].connection = ConnectionState::Disconnected;
+            s.paired[1].battery_pct = None;
+            s.paired[1].read_at_s = None;
+        }
+        wait("mouse unpaired", || {
+            devices.snapshot().len() == 3
+                && devices
+                    .batteries()
+                    .iter()
+                    .any(|b| b.id == mouse_id.as_str() && b.status == BatteryStatus::Disconnected)
         });
 
-        // Sleep/resume re-applies saved state on the receiver.
+        // Unplug receiver: Host stops and vanishes from snapshot.
+        bus.remove(RECEIVER_PATH_COL1);
+        bus.remove(RECEIVER_PATH_COL2);
+        assert!(devices.submit_hid_snapshot(vec![]));
+        wait("receiver removed", || devices.snapshot().len() == 1);
+
+        // Replug receiver: spawns again cleanly with same StableId (`open_count == 2`).
+        bus.add(cols[0].clone());
+        let hid_state_2 = bus.add(cols[1].clone());
+        sim.lock().unwrap().paired[1].connection = ConnectionState::Online;
+        sim.lock().unwrap().paired[1].battery_pct = Some(60);
+        sim.lock().unwrap().paired[1].read_at_s = Some(1_766_660_100);
+        assert!(devices.submit_hid_snapshot(cols));
+        wait("receiver replugged", || devices.snapshot().len() == 4);
+        assert_eq!(open_count.load(Ordering::SeqCst), 2);
+
+        // Resume triggers reapply over the padded 65-byte HID write path.
         devices.resume();
         wait("reapplied after resume", || {
-            !hid_state_2.lock().unwrap().writes.is_empty()
+            hid_state_2
+                .lock()
+                .unwrap()
+                .writes
+                .iter()
+                .any(|w| w.len() == 65 && w[..2] == [0x00, 0xB1])
         });
+        assert!(
+            hid_state
+                .lock()
+                .unwrap()
+                .writes
+                .iter()
+                .all(|w| w.len() == 65)
+        );
 
-        // A hung receiver does not block Core commands.
+        // Hung receiver does not block Core commands.
         sim.lock().unwrap().hang.store(true, Ordering::SeqCst);
         assert!(devices.submit(Command {
             protocol: PROTOCOL,
-            device: DeviceId::Fake,
+            device: DeviceId::Id(recv_id.clone()),
             control: ControlId::Brightness,
             value: ControlValue::Int(20),
         }));
@@ -439,8 +527,11 @@ mod tests {
         sim.lock().unwrap().hang.store(false, Ordering::SeqCst);
         wait("receiver recovers", || {
             devices
-                .find_by_stable_id(&stable)
+                .snapshot()
+                .iter()
+                .find(|d| d.id == DeviceId::Id(recv_id.clone()))
                 .is_some_and(|d| d.status == DeviceStatus::Ok)
         });
+        devices.shutdown();
     }
 }

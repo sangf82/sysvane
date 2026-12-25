@@ -14,7 +14,7 @@ pub mod scaling;
 pub mod vcp;
 
 use crate::modules::DeviceDriver;
-use crate::modules::device::{CapabilityKind, CapabilitySnapshot, DisplayCaps, StableId};
+use crate::modules::device::{CapabilityKind, CapabilitySnapshot, StableId};
 use mode::Mode;
 use profile::{Profile, Store};
 use std::collections::BTreeMap;
@@ -65,6 +65,9 @@ pub struct Monitor<B: Bus> {
     caps: vcp::Caps,
     /// The monitor's own name and id; the capabilities only name the scaler chip.
     edid: Option<edid::Edid>,
+    /// Fallback instance token from Windows registry (`<hardware>-<instance>`), distinguishing two
+    /// identical monitors with all-zero EDID serials (e.g. dual Acer AL258Q).
+    instance_key: Option<String>,
     bus: B,
     store: Store,
     /// Only values read from the monitor, with its maximum; nothing is shown before it is read.
@@ -95,6 +98,7 @@ impl<B: Bus> Monitor<B> {
             trial_for: mode::TRIAL,
             gpu: gamma::Gpu::default(),
             edid: None,
+            instance_key: None,
         }
     }
 
@@ -257,7 +261,13 @@ impl Monitor<ddc::Physical> {
         ddc::detect()
             .into_iter()
             .zip(0..=u8::MAX)
-            .map(|(f, i)| Self::new(i, f.display, f.bus, store()))
+            .map(|(f, i)| {
+                let mut m = Self::new(i, f.display, f.bus, store());
+                // Pre-populate EDID & instance key from registry before `Host::spawn` (Opus N5 / Neon B-6).
+                m.edid = f.edid_bytes.as_deref().and_then(edid::Edid::parse);
+                m.instance_key = f.instance_key;
+                m
+            })
             .collect()
     }
 }
@@ -268,12 +278,15 @@ impl<B: Bus> DeviceDriver for Monitor<B> {
     }
 
     fn stable_id(&self) -> StableId {
-        let key = self
-            .edid
-            .as_ref()
-            .and_then(|e| e.id.as_deref())
-            .unwrap_or(&self.display);
-        StableId::new(&format!("monitor:{}", StableId::sanitize_segment(key)))
+        if let Some(id) = self.edid.as_ref().and_then(|e| e.id.as_deref()) {
+            return StableId::from_parts("monitor", id);
+        }
+        let fallback = self.instance_key.as_deref().unwrap_or(&self.display);
+        StableId::from_parts("monitor", fallback)
+    }
+
+    fn is_stable(&self) -> bool {
+        self.edid.as_ref().is_some_and(|e| e.id.is_some())
     }
 
     fn declared_capabilities(&self) -> &'static [CapabilityKind] {
@@ -326,8 +339,10 @@ impl<B: Bus> DeviceDriver for Monitor<B> {
         let mut gpu = self.gpu;
         let gpu = GPU
             .map(|id| Control {
+                value: ControlValue::Int(
+                    (*gpu_value(&mut gpu, id.clone()).expect("a GPU control")).into(),
+                ),
                 id,
-                value: ControlValue::Int((*gpu_value(&mut gpu, id).expect("a GPU control")).into()),
             })
             .into_iter()
             .filter(|_| self.mode.is_some());
@@ -354,12 +369,7 @@ impl<B: Bus> DeviceDriver for Monitor<B> {
                 } else {
                     (ExtraKind::Range, Vec::new())
                 };
-                Some(Extra {
-                    code,
-                    label: vcp::label(code)?.to_owned(),
-                    kind,
-                    values,
-                })
+                Some(Extra::vcp(code, vcp::label(code)?.to_owned(), kind, values))
             })
             .collect();
         let presets = self
@@ -371,7 +381,8 @@ impl<B: Bus> DeviceDriver for Monitor<B> {
         CapabilitySnapshot {
             profiles: self.store.names(),
             modes: self.modes.iter().map(Mode::to_string).collect(),
-            display: Some(DisplayCaps { presets, extras }),
+            presets,
+            extras,
             ..Default::default()
         }
     }
@@ -508,6 +519,47 @@ mod tests {
         );
         m.set(ControlId::GpuRed, ControlValue::Int(90)).unwrap();
         assert!(m.store.file("gpu-ACR0A4B-SN1.toml").exists());
+        assert_eq!(m.stable_id().as_str(), "monitor:acr0a4b-sn1");
+        assert!(m.is_stable());
+    }
+
+    #[test]
+    fn host_updates_monitor_stable_id_after_start_and_distinguishes_zero_serial_al258q() {
+        let mut m1 = Monitor::new(
+            0,
+            "Display 1".into(),
+            vcp::Fake::monitor(),
+            Store::new(dir()),
+        );
+        m1.bus.edid = Some(edid::tests::edid(b"AL258Q", b"SN1"));
+        let h = crate::modules::Host::spawn(m1);
+        crate::modules::tests::wait("host reads edid", || {
+            h.stable_id().as_str() == "monitor:acr0a4b-sn1"
+        });
+        assert!(h.device().stable);
+
+        // Two identical AL258Q monitors with all-zero serials get distinct unstable IDs via instance_key.
+        let mut zero_edid = edid::tests::edid(b"AL258Q", b"0000000000000");
+        zero_edid[12..16].fill(0);
+        let mut a = Monitor::new(
+            0,
+            "Display 1".into(),
+            vcp::Fake::monitor(),
+            Store::new(dir()),
+        );
+        a.edid = edid::Edid::parse(&zero_edid);
+        a.instance_key = Some("ACR0A4B-5&1111&0&UID1".into());
+        let mut b = Monitor::new(
+            1,
+            "Display 2".into(),
+            vcp::Fake::monitor(),
+            Store::new(dir()),
+        );
+        b.edid = edid::Edid::parse(&zero_edid);
+        b.instance_key = Some("ACR0A4B-5&2222&0&UID2".into());
+        assert_ne!(a.stable_id(), b.stable_id());
+        assert!(!a.is_stable());
+        assert!(!b.is_stable());
     }
 
     #[test]
@@ -644,7 +696,7 @@ mod tests {
             (ControlId::Profile, ControlValue::Int(1)),
             (ControlId::Profile, ControlValue::Text("missing".into())),
         ] {
-            assert!(m.set(bad.0, bad.1.clone()).is_err(), "{bad:?}");
+            assert!(m.set(bad.0.clone(), bad.1.clone()).is_err(), "{bad:?}");
         }
         assert_eq!(m.bus.writes, [(vcp::CONTRAST, 40)]);
     }
@@ -656,7 +708,7 @@ mod tests {
         m.start().unwrap();
         assert_eq!(m.name(), "CVTE · Display 2");
         assert_eq!(
-            m.snapshot_caps().display.unwrap().presets,
+            m.snapshot_caps().presets,
             [5, 6, 8, 11],
             "14 is not an MCCS preset"
         );
@@ -722,8 +774,6 @@ mod tests {
         m.start().unwrap();
         let kinds: Vec<_> = m
             .snapshot_caps()
-            .display
-            .unwrap()
             .extras
             .into_iter()
             .map(|e| (e.code, e.label, e.kind, e.values))
@@ -767,10 +817,7 @@ mod tests {
         let mut m = monitor();
         m.bus.values.insert(vcp::BRIGHTNESS, (128, 255));
         m.start().unwrap();
-        assert!(
-            m.snapshot_caps().display.unwrap().presets.is_empty(),
-            "no capabilities"
-        );
+        assert!(m.snapshot_caps().presets.is_empty(), "no capabilities");
         assert_eq!(
             value(&m, ControlId::Brightness),
             Some(ControlValue::Int(50))

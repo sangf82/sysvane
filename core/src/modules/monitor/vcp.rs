@@ -170,13 +170,17 @@ fn hex_pairs(text: &str) -> impl Iterator<Item = u8> + '_ {
     })
 }
 
+/// Seal token minted exclusively inside `vcp::write` so callers outside `vcp.rs` cannot invoke
+/// `Bus::write_raw` directly (Opus N3).
+pub struct WriteToken(());
+
 /// How the core reaches one monitor: DDC/CI for its settings, Windows for its display mode. The real one is
 /// `ddc::Physical`; tests use `Fake`.
 pub trait Bus: Send + 'static {
     /// Current and maximum value.
     fn read(&mut self, code: u8) -> Result<(u16, u16), String>;
-    /// Unchecked. Only `write` may call it.
-    fn write_raw(&mut self, code: u8, value: u16) -> Result<(), String>;
+    /// Unchecked. Requires `WriteToken`, which only `vcp::write` can create.
+    fn write_raw(&mut self, _token: WriteToken, code: u8, value: u16) -> Result<(), String>;
     /// The raw capabilities string, if the monitor reports one.
     fn capabilities(&mut self) -> Option<String> {
         None
@@ -260,7 +264,7 @@ pub fn write(bus: &mut dyn Bus, caps: &Caps, code: u8, level: u16) -> Result<(),
             "0x{code:02X} = {value} is not a value this monitor takes (maximum {max})"
         )));
     }
-    bus.write_raw(code, value)
+    bus.write_raw(WriteToken(()), code, value)
         .map_err(|e| WriteError::Failed(format!("0x{code:02X}: {e}")))
 }
 
@@ -313,7 +317,7 @@ impl Bus for Fake {
             .copied()
             .ok_or_else(|| "unsupported".to_owned())
     }
-    fn write_raw(&mut self, code: u8, value: u16) -> Result<(), String> {
+    fn write_raw(&mut self, _token: WriteToken, code: u8, value: u16) -> Result<(), String> {
         self.writes.push((code, value));
         if self.broken.contains(&code) {
             return Err("no reply".to_owned());

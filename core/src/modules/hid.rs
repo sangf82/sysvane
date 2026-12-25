@@ -1,12 +1,25 @@
 //! Shared HID transport for peripheral drivers (ROG Omni Receiver, SteelSeries headsets, etc.).
-//! Provides enumeration, open, overlapped read/write with timeout, feature/output reports, and a fake
-//! implementation for unit tests. Uses `windows-sys` directly — no extra crate dependency.
-// shortcut: no real HID driver wired yet (next: ROG Omni Receiver, SteelSeries Arctis Nova 3P); remove this allow once one exists.
+//!
+//! Safety: raw `HidDevice` write methods stay private to this module. Callers only receive a
+//! `GuardedHid` bound to a declarative `HidAllowlist` (report kind, report ID, optional command byte,
+//! length bounds, and whether the rule is a read query vs a write command). An empty allowlist
+//! (`HidAllowlist::READ_ONLY`) forbids all writes and queries. Note: a driver that calls `windows-sys`
+//! directly outside this module can only be caught in code review.
+//!
+//! Win32 references:
+//! - Overlapped I/O & cancellation: https://learn.microsoft.com/en-us/windows/win32/fileio/cancelioex-func
+//! - `GetOverlappedResult`: https://learn.microsoft.com/en-us/windows/win32/api/ioapiset/nf-ioapiset-getoverlappedresult
+//! - `SetupDiGetDeviceInterfaceDetailW`: https://learn.microsoft.com/en-us/windows/win32/api/setupapi/nf-setupapi-setupdigetdeviceinterfacedetailw
+//! - HID report lengths (`hidclass.sys`): https://learn.microsoft.com/en-us/windows-hardware/drivers/hid/obtaining-hid-reports
+//! - `IOCTL_HID_GET_FEATURE` / `SET_FEATURE` / `SET_OUTPUT_REPORT`: https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/hidclass/ni-hidclass-ioctl_hid_get_feature
+
+// shortcut: no real HID driver wired yet (next: ROG Omni Receiver, SteelSeries Arctis Nova 3P); remove once one exists.
 #![allow(dead_code)]
 
 use crate::modules::registry::MatchRule;
 use std::fmt;
 use std::time::Duration;
+use sysvane_wire::StableId;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HidError {
@@ -14,6 +27,7 @@ pub enum HidError {
     PermissionDenied,
     Timeout,
     Disconnected,
+    Refused(String),
     InvalidReport(String),
     Io(String),
 }
@@ -25,6 +39,7 @@ impl fmt::Display for HidError {
             Self::PermissionDenied => f.write_str("HID access denied"),
             Self::Timeout => f.write_str("HID transfer timed out"),
             Self::Disconnected => f.write_str("HID device disconnected"),
+            Self::Refused(msg) => write!(f, "HID command refused: {msg}"),
             Self::InvalidReport(msg) => write!(f, "invalid HID report: {msg}"),
             Self::Io(msg) => write!(f, "HID I/O error: {msg}"),
         }
@@ -34,6 +49,84 @@ impl fmt::Display for HidError {
 impl From<HidError> for String {
     fn from(err: HidError) -> Self {
         err.to_string()
+    }
+}
+
+/// Which HID transfer channel a command rule applies to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HidReportKind {
+    /// Interrupt OUT (`WriteFile`), padded to `OutputReportByteLength`.
+    Output,
+    /// Feature report (`IOCTL_HID_SET_FEATURE`), padded to `FeatureReportByteLength`.
+    Feature,
+    /// Control-pipe output report (`IOCTL_HID_SET_OUTPUT_REPORT`), padded to `OutputReportByteLength`.
+    ControlOutput,
+}
+
+/// One allowlisted HID outbound packet declared per model.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HidCommandRule {
+    pub kind: HidReportKind,
+    pub report_id: u8,
+    /// Optional command opcode check at `data[cmd_offset]`.
+    pub cmd_offset: Option<usize>,
+    pub cmd_byte: Option<u8>,
+    /// Inclusive outbound payload length bounds before report padding.
+    pub min_len: usize,
+    pub max_len: usize,
+    /// `true` for request-response read queries (for example, asking for battery level),
+    /// `false` for state-mutating writes. `GuardedHid::query` accepts only `true`;
+    /// `GuardedHid::send` accepts only `false`.
+    pub read_query: bool,
+}
+
+impl HidCommandRule {
+    fn matches(&self, kind: HidReportKind, data: &[u8], read_query: bool) -> bool {
+        if self.kind != kind || self.read_query != read_query {
+            return false;
+        }
+        if data.is_empty() || data[0] != self.report_id {
+            return false;
+        }
+        if data.len() < self.min_len || data.len() > self.max_len {
+            return false;
+        }
+        match (self.cmd_offset, self.cmd_byte) {
+            (Some(off), Some(expected)) => data.get(off) == Some(&expected),
+            _ => true,
+        }
+    }
+}
+
+/// Declarative outbound allowlist attached to a `GuardedHid`. Empty means strictly read-only.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HidAllowlist {
+    rules: &'static [HidCommandRule],
+}
+
+impl HidAllowlist {
+    pub const READ_ONLY: Self = Self { rules: &[] };
+
+    pub const fn new(rules: &'static [HidCommandRule]) -> Self {
+        Self { rules }
+    }
+
+    pub fn check(
+        &self,
+        kind: HidReportKind,
+        data: &[u8],
+        read_query: bool,
+    ) -> Result<(), HidError> {
+        if self.rules.iter().any(|r| r.matches(kind, data, read_query)) {
+            Ok(())
+        } else {
+            let role = if read_query { "read query" } else { "write" };
+            let rid = data.first().copied().unwrap_or(0);
+            Err(HidError::Refused(format!(
+                "{role} on {kind:?} report_id=0x{rid:02X} len={} is not in allowlist",
+                data.len()
+            )))
+        }
     }
 }
 
@@ -71,9 +164,57 @@ impl HidDeviceInfo {
                     && usage.is_none_or(|u| self.usage == u)
                     && interface.is_none_or(|i| self.interface == Some(i))
             }
-            _ => false,
         }
     }
+
+    /// True when the device reports a non-empty, non-zero serial number.
+    pub fn has_stable_serial(&self) -> bool {
+        self.serial.as_deref().is_some_and(|s| {
+            let t = s.trim();
+            !t.is_empty() && t.chars().any(|c| c != '0' && c != ' ')
+        })
+    }
+
+    /// Groups multiple HID collections (`&mi_XX`, `&colXX`) of one physical device under a single key.
+    /// When a real serial is absent, falls back to the Windows path instance segment (not port-stable).
+    pub fn physical_key(&self) -> String {
+        if self.has_stable_serial() {
+            return format!(
+                "hid:{:04x}:{:04x}:{}",
+                self.vid,
+                self.pid,
+                StableId::sanitize_segment(self.serial.as_deref().unwrap_or_default())
+            );
+        }
+        let instance = parse_instance_from_path(&self.path)
+            .map(StableId::sanitize_segment)
+            .unwrap_or_else(|| "noserial".to_owned());
+        format!("hid:{:04x}:{:04x}:inst-{instance}", self.vid, self.pid)
+    }
+
+    /// Deterministic `StableId` for this physical device (never panics on long serials).
+    pub fn stable_id(&self) -> StableId {
+        let prefix = format!("hid:{:04x}:{:04x}", self.vid, self.pid);
+        if self.has_stable_serial() {
+            StableId::from_parts(&prefix, self.serial.as_deref().unwrap_or_default())
+        } else {
+            let seg = parse_instance_from_path(&self.path)
+                .map(|s| format!("inst-{}", StableId::sanitize_segment(s)))
+                .unwrap_or_else(|| "unknown".to_owned());
+            StableId::from_parts(&prefix, &seg)
+        }
+    }
+}
+
+/// Extracts `(VID, PID)` straight from a Windows HID device interface path without opening the device.
+/// Example: `\\?\hid#vid_0b05&pid_1ace&mi_02&col01#...` -> `Some((0x0B05, 0x1ACE))`.
+pub fn parse_vid_pid_from_path(path: &str) -> Option<(u16, u16)> {
+    let lower = path.to_ascii_lowercase();
+    let v_idx = lower.find("vid_")?;
+    let vid = u16::from_str_radix(lower.get(v_idx + 4..v_idx + 8)?, 16).ok()?;
+    let p_idx = lower.find("pid_")?;
+    let pid = u16::from_str_radix(lower.get(p_idx + 4..p_idx + 8)?, 16).ok()?;
+    Some((vid, pid))
 }
 
 /// Extracts the USB interface index (`MI_XX`) from a Windows HID device interface path.
@@ -89,28 +230,164 @@ pub fn parse_interface_from_path(path: &str) -> Option<i32> {
     i32::from_str_radix(&rest[..hex_len.min(4)], 16).ok()
 }
 
-/// One opened HID device handle owned by a single driver thread.
-pub trait HidDevice: Send {
+/// Extracts a physical-device container token from the Windows HID instance ID
+/// (`\\?\hid#vid_0b05&pid_1ace&mi_02&col01#7&123456&0&0000#{guid}` -> `Some("7&123456")`).
+fn parse_instance_from_path(path: &str) -> Option<&str> {
+    let mut parts = path.split('#');
+    let _prefix = parts.next()?;
+    let _hw = parts.next()?;
+    let instance = parts.next()?;
+    if instance.is_empty() {
+        return None;
+    }
+    // Strip trailing `&XXXX` interface/collection counters so sibling collections share one key.
+    let trimmed = match instance.rfind('&') {
+        Some(pos) => {
+            let tail = &instance[pos + 1..];
+            if !tail.is_empty() && tail.bytes().all(|b| b.is_ascii_hexdigit()) {
+                &instance[..pos]
+            } else {
+                instance
+            }
+        }
+        None => instance,
+    };
+    Some(trimmed)
+}
+
+/// Validates and zero-pads an outbound report to match Windows `hidclass.sys` exact report-length rules.
+fn validate_and_pad_write(expected: u16, data: &[u8]) -> Result<Vec<u8>, HidError> {
+    let exp = expected as usize;
+    if exp == 0 {
+        return Err(HidError::InvalidReport(
+            "device declares report length 0".into(),
+        ));
+    }
+    if data.is_empty() {
+        return Err(HidError::InvalidReport("empty report buffer".into()));
+    }
+    if data.len() > exp {
+        return Err(HidError::InvalidReport(format!(
+            "report length {} exceeds declared {exp}",
+            data.len()
+        )));
+    }
+    let mut padded = vec![0u8; exp];
+    padded[..data.len()].copy_from_slice(data);
+    Ok(padded)
+}
+
+/// Validates an inbound report buffer against Windows `hidclass.sys` minimum buffer length rules.
+fn validate_read_buf(expected: u16, buf: &[u8]) -> Result<usize, HidError> {
+    let exp = expected as usize;
+    if exp == 0 {
+        return Err(HidError::InvalidReport(
+            "device declares report length 0".into(),
+        ));
+    }
+    if buf.len() < exp {
+        return Err(HidError::InvalidReport(format!(
+            "read buffer length {} is shorter than declared {exp}",
+            buf.len()
+        )));
+    }
+    Ok(exp)
+}
+
+/// Private raw HID handle trait. Only `GuardedHid` inside this module can invoke write operations.
+trait HidDevice: Send {
     fn info(&self) -> &HidDeviceInfo;
-    /// Writes an interrupt OUT report. The first byte is the report ID (`0` when unnumbered).
-    fn write(&mut self, data: &[u8], timeout: Duration) -> Result<usize, HidError>;
-    /// Reads an interrupt IN report into `buf`, waiting up to `timeout`.
-    fn read(&mut self, buf: &mut [u8], timeout: Duration) -> Result<usize, HidError>;
-    /// Reads a feature report. `buf` must be non-empty; `buf[0]` is set to `report_id`.
-    fn get_feature_report(&mut self, report_id: u8, buf: &mut [u8]) -> Result<usize, HidError>;
-    /// Sends a feature report. `data[0]` is the report ID.
-    fn send_feature_report(&mut self, data: &[u8]) -> Result<(), HidError>;
-    /// Sends an output report via control transfer (`HidD_SetOutputReport`).
-    fn send_output_report(&mut self, data: &[u8]) -> Result<(), HidError>;
+    fn write_raw(&mut self, data: &[u8], timeout: Duration) -> Result<usize, HidError>;
+    fn read_raw(&mut self, buf: &mut [u8], timeout: Duration) -> Result<usize, HidError>;
+    fn get_feature_raw(
+        &mut self,
+        report_id: u8,
+        buf: &mut [u8],
+        timeout: Duration,
+    ) -> Result<usize, HidError>;
+    fn send_feature_raw(&mut self, data: &[u8], timeout: Duration) -> Result<usize, HidError>;
+    fn send_output_raw(&mut self, data: &[u8], timeout: Duration) -> Result<usize, HidError>;
+}
+
+/// The only HID handle exposed to drivers. Every outbound transfer passes through `HidAllowlist`.
+pub struct GuardedHid {
+    inner: Box<dyn HidDevice>,
+    allowlist: HidAllowlist,
+}
+
+impl GuardedHid {
+    fn new(inner: Box<dyn HidDevice>, allowlist: HidAllowlist) -> Self {
+        Self { inner, allowlist }
+    }
+
+    pub fn info(&self) -> &HidDeviceInfo {
+        self.inner.info()
+    }
+
+    /// Reads an interrupt IN report into `buf` (must be at least `info().input_report_len` bytes).
+    pub fn read(&mut self, buf: &mut [u8], timeout: Duration) -> Result<usize, HidError> {
+        self.inner.read_raw(buf, timeout)
+    }
+
+    /// Reads a feature report (must be at least `info().feature_report_len` bytes).
+    pub fn get_feature_report(
+        &mut self,
+        report_id: u8,
+        buf: &mut [u8],
+        timeout: Duration,
+    ) -> Result<usize, HidError> {
+        self.inner.get_feature_raw(report_id, buf, timeout)
+    }
+
+    /// Sends a request-response **read query** (for example, asking for battery %).
+    /// Requires a matching rule with `read_query == true`.
+    pub fn query(
+        &mut self,
+        kind: HidReportKind,
+        data: &[u8],
+        timeout: Duration,
+    ) -> Result<usize, HidError> {
+        self.allowlist.check(kind, data, true)?;
+        self.dispatch_write(kind, data, timeout)
+    }
+
+    /// Sends a state-changing **write command**.
+    /// Requires a matching rule with `read_query == false`.
+    pub fn send(
+        &mut self,
+        kind: HidReportKind,
+        data: &[u8],
+        timeout: Duration,
+    ) -> Result<usize, HidError> {
+        self.allowlist.check(kind, data, false)?;
+        self.dispatch_write(kind, data, timeout)
+    }
+
+    fn dispatch_write(
+        &mut self,
+        kind: HidReportKind,
+        data: &[u8],
+        timeout: Duration,
+    ) -> Result<usize, HidError> {
+        match kind {
+            HidReportKind::Output => self.inner.write_raw(data, timeout),
+            HidReportKind::Feature => self.inner.send_feature_raw(data, timeout),
+            HidReportKind::ControlOutput => self.inner.send_output_raw(data, timeout),
+        }
+    }
 }
 
 /// Enumerates and opens HID devices. Swappable with `FakeHid` in tests.
 pub trait HidEnumerator: Send + Sync {
-    fn list(&self) -> Result<Vec<HidDeviceInfo>, HidError>;
-    fn open(&self, path: &str) -> Result<Box<dyn HidDevice>, HidError>;
+    /// Lists only devices matching one of `vid_pids`. When `vid_pids` is empty, returns empty immediately
+    /// without opening or querying any device.
+    fn list_filtered(&self, vid_pids: &[(u16, u16)]) -> Result<Vec<HidDeviceInfo>, HidError>;
+    /// Opens a HID collection wrapped in a `GuardedHid` enforcing `allowlist`.
+    fn open(&self, path: &str, allowlist: HidAllowlist) -> Result<GuardedHid, HidError>;
 }
 
 #[cfg(windows)]
+#[allow(dead_code)] // shortcut: exercised on real hardware once ROG/SteelSeries drivers land.
 mod win {
     use super::*;
     use std::ffi::c_void;
@@ -118,21 +395,38 @@ mod win {
     use windows_sys::Win32::Devices::HumanInterfaceDevice::*;
     use windows_sys::Win32::Foundation::*;
     use windows_sys::Win32::Storage::FileSystem::*;
-    use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
-    use windows_sys::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
+    use windows_sys::Win32::System::IO::{
+        CancelIoEx, DeviceIoControl, GetOverlappedResult, OVERLAPPED,
+    };
+    use windows_sys::Win32::System::Threading::{CreateEventW, ResetEvent, WaitForSingleObject};
 
     const WAIT_OBJECT_0: u32 = 0;
     const WAIT_TIMEOUT: u32 = 0x102;
+    const ERROR_FILE_NOT_FOUND: u32 = 2;
+    const ERROR_PATH_NOT_FOUND: u32 = 3;
+    const ERROR_ACCESS_DENIED: u32 = 5;
+    const ERROR_GEN_FAILURE: u32 = 31;
+    const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
+    const ERROR_NO_SUCH_DEVICE: u32 = 433;
+    const ERROR_OPERATION_ABORTED: u32 = 995;
     const ERROR_IO_PENDING: u32 = 997;
     const ERROR_DEVICE_NOT_CONNECTED: u32 = 1167;
-    const ERROR_FILE_NOT_FOUND: u32 = 2;
-    const ERROR_ACCESS_DENIED: u32 = 5;
+    const ERROR_DEVICE_REMOVED: u32 = 1617;
+
+    // Documented WDK `hidclass.h` CTL_CODE definitions:
+    // FILE_DEVICE_KEYBOARD (0x000B), FILE_ANY_ACCESS (0).
+    const IOCTL_HID_SET_FEATURE: u32 = (0x000B << 16) | (100 << 2) | 1;
+    const IOCTL_HID_GET_FEATURE: u32 = (0x000B << 16) | (100 << 2) | 2;
+    const IOCTL_HID_SET_OUTPUT_REPORT: u32 = (0x000B << 16) | (101 << 2) | 1;
 
     fn map_err(code: u32) -> HidError {
         match code {
-            ERROR_FILE_NOT_FOUND => HidError::NotFound,
+            ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND => HidError::NotFound,
             ERROR_ACCESS_DENIED => HidError::PermissionDenied,
-            ERROR_DEVICE_NOT_CONNECTED => HidError::Disconnected,
+            ERROR_DEVICE_NOT_CONNECTED
+            | ERROR_GEN_FAILURE
+            | ERROR_DEVICE_REMOVED
+            | ERROR_NO_SUCH_DEVICE => HidError::Disconnected,
             other => HidError::Io(format!("Windows error {other}")),
         }
     }
@@ -229,46 +523,135 @@ mod win {
         Ok(info)
     }
 
+    /// Reads the NUL-terminated UTF-16 `DevicePath` from `SetupDiGetDeviceInterfaceDetailW` without
+    /// creating a `[u16; 1]` reference (avoids Stacked/Tree Borrows UB) and strictly bounded by `buf_bytes`.
+    fn read_interface_path(
+        detail: *const SP_DEVICE_INTERFACE_DETAIL_DATA_W,
+        buf_bytes: usize,
+    ) -> Option<String> {
+        let offset = std::mem::offset_of!(SP_DEVICE_INTERFACE_DETAIL_DATA_W, DevicePath);
+        if buf_bytes <= offset {
+            return None;
+        }
+        let max_u16 = (buf_bytes - offset) / size_of::<u16>();
+        // SAFETY: raw pointer projection stays inside the allocated `Vec<u32>` buffer.
+        let p = unsafe { std::ptr::addr_of!((*detail).DevicePath).cast::<u16>() };
+        let slice = unsafe { std::slice::from_raw_parts(p, max_u16) };
+        let len = slice.iter().position(|&c| c == 0)?;
+        Some(String::from_utf16_lossy(&slice[..len]))
+    }
+
     pub struct WinHidDevice {
         handle: HANDLE,
+        /// Reused manual-reset event handle for overlapped transfers (Neon N-2).
+        event: HANDLE,
         info: HidDeviceInfo,
     }
 
-    // SAFETY: `WinHidDevice` is exclusively owned by a single driver thread.
+    // SAFETY: `WinHidDevice` is exclusively owned by a single driver thread, and `wait_overlapped`
+    // always drains/cancels pending kernel I/O before returning.
     unsafe impl Send for WinHidDevice {}
 
     impl Drop for WinHidDevice {
         fn drop(&mut self) {
-            // SAFETY: valid handle owned solely by this struct.
-            unsafe { CloseHandle(self.handle) };
+            // SAFETY: both handles are valid and owned solely by this struct.
+            unsafe {
+                CloseHandle(self.event);
+                CloseHandle(self.handle);
+            }
         }
     }
 
     impl WinHidDevice {
+        fn fresh_overlapped(&self) -> Result<OVERLAPPED, HidError> {
+            // SAFETY: manual-reset event owned solely by `self`.
+            if unsafe { ResetEvent(self.event) } == 0 {
+                return Err(map_err(last_err()));
+            }
+            let mut ov: OVERLAPPED = unsafe { std::mem::zeroed() };
+            ov.hEvent = self.event;
+            Ok(ov)
+        }
+
         fn wait_overlapped(
             &self,
             ov: &mut OVERLAPPED,
             timeout: Duration,
         ) -> Result<usize, HidError> {
-            let ms = timeout.as_millis().min(u32::MAX as u128) as u32;
+            // Cap below `u32::MAX` (`INFINITE`) so `Duration::MAX` never hangs forever.
+            let ms = timeout.as_millis().min((u32::MAX - 1) as u128) as u32;
             let wait = unsafe { WaitForSingleObject(ov.hEvent, ms) };
             let mut transferred = 0u32;
-            if wait == WAIT_TIMEOUT {
-                // Always cancel and wait synchronously so the kernel stops referencing our buffer before return.
-                unsafe {
-                    CancelIoEx(self.handle, ov);
-                    GetOverlappedResult(self.handle, ov, &mut transferred, 1);
-                }
-                return Err(HidError::Timeout);
+            if wait == WAIT_OBJECT_0 {
+                let ok = unsafe { GetOverlappedResult(self.handle, ov, &mut transferred, 0) } != 0;
+                return if ok {
+                    Ok(transferred as usize)
+                } else {
+                    Err(map_err(last_err()))
+                };
             }
-            if wait != WAIT_OBJECT_0 {
-                return Err(map_err(last_err()));
+            // On WAIT_TIMEOUT OR WAIT_FAILED: ALWAYS cancel and wait synchronously so the kernel stops
+            // touching stack `ov` and caller `buf` before return (prevents UAF/UB — Neon B-3).
+            unsafe { CancelIoEx(self.handle, ov) };
+            let ok = unsafe { GetOverlappedResult(self.handle, ov, &mut transferred, 1) } != 0;
+            if ok {
+                // Transfer completed right before cancellation — return it instead of swallowing data.
+                return Ok(transferred as usize);
             }
-            let ok = unsafe { GetOverlappedResult(self.handle, ov, &mut transferred, 0) } != 0;
-            if !ok {
-                return Err(map_err(last_err()));
+            let err = last_err();
+            if wait == WAIT_TIMEOUT && err == ERROR_OPERATION_ABORTED {
+                Err(HidError::Timeout)
+            } else {
+                Err(map_err(err))
             }
-            Ok(transferred as usize)
+        }
+
+        fn finish_immediate_or_wait(
+            &self,
+            immediate_ok: bool,
+            ov: &mut OVERLAPPED,
+            timeout: Duration,
+        ) -> Result<usize, HidError> {
+            if immediate_ok {
+                let mut transferred = 0u32;
+                let ok = unsafe { GetOverlappedResult(self.handle, ov, &mut transferred, 0) } != 0;
+                return if ok {
+                    Ok(transferred as usize)
+                } else {
+                    Err(map_err(last_err()))
+                };
+            }
+            let err = last_err();
+            if err == ERROR_IO_PENDING {
+                self.wait_overlapped(ov, timeout)
+            } else {
+                Err(map_err(err))
+            }
+        }
+
+        fn ioctl_overlapped(
+            &mut self,
+            code: u32,
+            in_buf: *const c_void,
+            in_len: u32,
+            out_buf: *mut c_void,
+            out_len: u32,
+            timeout: Duration,
+        ) -> Result<usize, HidError> {
+            let mut ov = self.fresh_overlapped()?;
+            let ok = unsafe {
+                DeviceIoControl(
+                    self.handle,
+                    code,
+                    in_buf,
+                    in_len,
+                    out_buf,
+                    out_len,
+                    std::ptr::null_mut(),
+                    &mut ov,
+                )
+            } != 0;
+            self.finish_immediate_or_wait(ok, &mut ov, timeout)
         }
     }
 
@@ -277,105 +660,76 @@ mod win {
             &self.info
         }
 
-        fn write(&mut self, data: &[u8], timeout: Duration) -> Result<usize, HidError> {
-            if data.is_empty() {
-                return Err(HidError::InvalidReport("empty write buffer".into()));
-            }
-            let event = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
-            if event.is_null() {
-                return Err(map_err(last_err()));
-            }
-            let mut ov: OVERLAPPED = unsafe { std::mem::zeroed() };
-            ov.hEvent = event;
-            let mut written = 0u32;
+        fn write_raw(&mut self, data: &[u8], timeout: Duration) -> Result<usize, HidError> {
+            let padded = validate_and_pad_write(self.info.output_report_len, data)?;
+            let mut ov = self.fresh_overlapped()?;
             let ok = unsafe {
                 WriteFile(
                     self.handle,
-                    data.as_ptr(),
-                    data.len() as u32,
-                    &mut written,
+                    padded.as_ptr(),
+                    padded.len() as u32,
+                    std::ptr::null_mut(),
                     &mut ov,
                 )
             } != 0;
-            let res = if ok {
-                Ok(written as usize)
-            } else {
-                let err = last_err();
-                if err == ERROR_IO_PENDING {
-                    self.wait_overlapped(&mut ov, timeout)
-                } else {
-                    Err(map_err(err))
-                }
-            };
-            unsafe { CloseHandle(event) };
-            res
+            self.finish_immediate_or_wait(ok, &mut ov, timeout)
         }
 
-        fn read(&mut self, buf: &mut [u8], timeout: Duration) -> Result<usize, HidError> {
-            if buf.is_empty() {
-                return Err(HidError::InvalidReport("empty read buffer".into()));
-            }
-            let event = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
-            if event.is_null() {
-                return Err(map_err(last_err()));
-            }
-            let mut ov: OVERLAPPED = unsafe { std::mem::zeroed() };
-            ov.hEvent = event;
-            let mut got = 0u32;
+        fn read_raw(&mut self, buf: &mut [u8], timeout: Duration) -> Result<usize, HidError> {
+            let expected = validate_read_buf(self.info.input_report_len, buf)?;
+            let mut ov = self.fresh_overlapped()?;
             let ok = unsafe {
                 ReadFile(
                     self.handle,
                     buf.as_mut_ptr(),
-                    buf.len() as u32,
-                    &mut got,
+                    expected as u32,
+                    std::ptr::null_mut(),
                     &mut ov,
                 )
             } != 0;
-            let res = if ok {
-                Ok(got as usize)
-            } else {
-                let err = last_err();
-                if err == ERROR_IO_PENDING {
-                    self.wait_overlapped(&mut ov, timeout)
-                } else {
-                    Err(map_err(err))
-                }
-            };
-            unsafe { CloseHandle(event) };
-            res
+            self.finish_immediate_or_wait(ok, &mut ov, timeout)
         }
 
-        fn get_feature_report(&mut self, report_id: u8, buf: &mut [u8]) -> Result<usize, HidError> {
-            if buf.is_empty() {
-                return Err(HidError::InvalidReport("empty feature buffer".into()));
-            }
+        fn get_feature_raw(
+            &mut self,
+            report_id: u8,
+            buf: &mut [u8],
+            timeout: Duration,
+        ) -> Result<usize, HidError> {
+            let expected = validate_read_buf(self.info.feature_report_len, buf)?;
             buf[0] = report_id;
-            let ok =
-                unsafe { HidD_GetFeature(self.handle, buf.as_mut_ptr().cast(), buf.len() as u32) };
-            if ok {
-                Ok(buf.len())
-            } else {
-                Err(map_err(last_err()))
-            }
+            self.ioctl_overlapped(
+                IOCTL_HID_GET_FEATURE,
+                std::ptr::null(),
+                0,
+                buf.as_mut_ptr().cast(),
+                expected as u32,
+                timeout,
+            )
         }
 
-        fn send_feature_report(&mut self, data: &[u8]) -> Result<(), HidError> {
-            if data.is_empty() {
-                return Err(HidError::InvalidReport("empty feature report".into()));
-            }
-            let ok =
-                unsafe { HidD_SetFeature(self.handle, data.as_ptr().cast(), data.len() as u32) };
-            if ok { Ok(()) } else { Err(map_err(last_err())) }
+        fn send_feature_raw(&mut self, data: &[u8], timeout: Duration) -> Result<usize, HidError> {
+            let padded = validate_and_pad_write(self.info.feature_report_len, data)?;
+            self.ioctl_overlapped(
+                IOCTL_HID_SET_FEATURE,
+                padded.as_ptr().cast(),
+                padded.len() as u32,
+                std::ptr::null_mut(),
+                0,
+                timeout,
+            )
         }
 
-        fn send_output_report(&mut self, data: &[u8]) -> Result<(), HidError> {
-            if data.is_empty() {
-                return Err(HidError::InvalidReport("empty output report".into()));
-            }
-            let ok = unsafe {
-                HidD_SetOutputReport(self.handle, data.as_ptr().cast(), data.len() as u32)
-            };
-            if ok { Ok(()) } else { Err(map_err(last_err())) }
+        fn send_output_raw(&mut self, data: &[u8], timeout: Duration) -> Result<usize, HidError> {
+            let padded = validate_and_pad_write(self.info.output_report_len, data)?;
+            self.ioctl_overlapped(
+                IOCTL_HID_SET_OUTPUT_REPORT,
+                padded.as_ptr().cast(),
+                padded.len() as u32,
+                std::ptr::null_mut(),
+                0,
+                timeout,
+            )
         }
     }
 
@@ -384,7 +738,10 @@ mod win {
     pub struct WinHid;
 
     impl HidEnumerator for WinHid {
-        fn list(&self) -> Result<Vec<HidDeviceInfo>, HidError> {
+        fn list_filtered(&self, vid_pids: &[(u16, u16)]) -> Result<Vec<HidDeviceInfo>, HidError> {
+            if vid_pids.is_empty() {
+                return Ok(Vec::new());
+            }
             let mut guid = unsafe { std::mem::zeroed() };
             unsafe { HidD_GetHidGuid(&mut guid) };
             let set = unsafe {
@@ -407,7 +764,23 @@ mod win {
                 {
                     break;
                 }
-                let mut buf = [0u32; 256];
+                // Two-step query allocates exact required size (Neon S-1).
+                let mut required = 0u32;
+                let _ = unsafe {
+                    SetupDiGetDeviceInterfaceDetailW(
+                        set,
+                        &itf,
+                        std::ptr::null_mut(),
+                        0,
+                        &mut required,
+                        std::ptr::null_mut(),
+                    )
+                };
+                let err = last_err();
+                if required == 0 || (err != 0 && err != ERROR_INSUFFICIENT_BUFFER) {
+                    continue;
+                }
+                let mut buf = vec![0u32; (required as usize).div_ceil(size_of::<u32>()).max(2)];
                 let detail = buf.as_mut_ptr().cast::<SP_DEVICE_INTERFACE_DETAIL_DATA_W>();
                 unsafe {
                     (*detail).cbSize = size_of::<SP_DEVICE_INTERFACE_DETAIL_DATA_W>() as u32;
@@ -415,26 +788,33 @@ mod win {
                         set,
                         &itf,
                         detail,
-                        size_of_val(&buf) as u32,
+                        (buf.len() * size_of::<u32>()) as u32,
                         std::ptr::null_mut(),
                         std::ptr::null_mut(),
                     ) == 0
                     {
                         continue;
                     }
-                    let p = (*detail).DevicePath.as_ptr();
-                    let len = (0..).take_while(|n| *p.add(*n) != 0).count();
-                    let path = String::from_utf16_lossy(std::slice::from_raw_parts(p, len));
-                    if let Ok(info) = query_info(&path) {
-                        out.push(info);
-                    }
+                }
+                let Some(path) = read_interface_path(detail, buf.len() * size_of::<u32>()) else {
+                    continue;
+                };
+                // Filter strictly by VID:PID from the path string BEFORE opening any device.
+                let Some(vp) = parse_vid_pid_from_path(&path) else {
+                    continue;
+                };
+                if !vid_pids.contains(&vp) {
+                    continue;
+                }
+                if let Ok(info) = query_info(&path) {
+                    out.push(info);
                 }
             }
             unsafe { SetupDiDestroyDeviceInfoList(set) };
             Ok(out)
         }
 
-        fn open(&self, path: &str) -> Result<Box<dyn HidDevice>, HidError> {
+        fn open(&self, path: &str, allowlist: HidAllowlist) -> Result<GuardedHid, HidError> {
             let info = query_info(path)?;
             let wpath = wide(path);
             let handle = unsafe {
@@ -451,17 +831,28 @@ mod win {
             if handle == INVALID_HANDLE_VALUE {
                 return Err(map_err(last_err()));
             }
-            Ok(Box::new(WinHidDevice { handle, info }))
+            let event = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
+            if event.is_null() {
+                let err = map_err(last_err());
+                unsafe { CloseHandle(handle) };
+                return Err(err);
+            }
+            Ok(GuardedHid::new(
+                Box::new(WinHidDevice {
+                    handle,
+                    event,
+                    info,
+                }),
+                allowlist,
+            ))
         }
     }
 }
 
-// shortcut: re-exported for upcoming ROG Omni & SteelSeries drivers.
 #[cfg(windows)]
-#[allow(unused_imports)]
-pub use win::{WinHid, WinHidDevice};
+pub use win::WinHid;
 
-/// Fake HID enumerator & device for unit tests (never touches real hardware).
+/// Fake HID enumerator & device for unit tests (enforces the same report-length rules as `hidclass.sys`).
 #[cfg(test)]
 pub mod fake {
     use super::*;
@@ -480,13 +871,13 @@ pub mod fake {
         pub fail_write: Option<HidError>,
     }
 
-    pub struct FakeHidDevice {
+    struct FakeHidDevice {
         info: HidDeviceInfo,
         state: Arc<Mutex<FakeHidState>>,
     }
 
     impl FakeHidDevice {
-        pub fn new(state: Arc<Mutex<FakeHidState>>) -> Self {
+        fn new(state: Arc<Mutex<FakeHidState>>) -> Self {
             let info = state.lock().unwrap().info.clone();
             Self { info, state }
         }
@@ -497,10 +888,8 @@ pub mod fake {
             &self.info
         }
 
-        fn write(&mut self, data: &[u8], _timeout: Duration) -> Result<usize, HidError> {
-            if data.is_empty() {
-                return Err(HidError::InvalidReport("empty write buffer".into()));
-            }
+        fn write_raw(&mut self, data: &[u8], _timeout: Duration) -> Result<usize, HidError> {
+            let padded = validate_and_pad_write(self.info.output_report_len, data)?;
             let mut s = self.state.lock().unwrap();
             if !s.connected {
                 return Err(HidError::Disconnected);
@@ -508,14 +897,13 @@ pub mod fake {
             if let Some(err) = s.fail_write.take() {
                 return Err(err);
             }
-            s.writes.push(data.to_vec());
-            Ok(data.len())
+            let len = padded.len();
+            s.writes.push(padded);
+            Ok(len)
         }
 
-        fn read(&mut self, buf: &mut [u8], _timeout: Duration) -> Result<usize, HidError> {
-            if buf.is_empty() {
-                return Err(HidError::InvalidReport("empty read buffer".into()));
-            }
+        fn read_raw(&mut self, buf: &mut [u8], _timeout: Duration) -> Result<usize, HidError> {
+            let _expected = validate_read_buf(self.info.input_report_len, buf)?;
             let mut s = self.state.lock().unwrap();
             if !s.connected {
                 return Err(HidError::Disconnected);
@@ -531,10 +919,13 @@ pub mod fake {
             }
         }
 
-        fn get_feature_report(&mut self, report_id: u8, buf: &mut [u8]) -> Result<usize, HidError> {
-            if buf.is_empty() {
-                return Err(HidError::InvalidReport("empty feature buffer".into()));
-            }
+        fn get_feature_raw(
+            &mut self,
+            report_id: u8,
+            buf: &mut [u8],
+            _timeout: Duration,
+        ) -> Result<usize, HidError> {
+            let _expected = validate_read_buf(self.info.feature_report_len, buf)?;
             let s = self.state.lock().unwrap();
             if !s.connected {
                 return Err(HidError::Disconnected);
@@ -547,28 +938,26 @@ pub mod fake {
             Ok(n)
         }
 
-        fn send_feature_report(&mut self, data: &[u8]) -> Result<(), HidError> {
-            if data.is_empty() {
-                return Err(HidError::InvalidReport("empty feature report".into()));
-            }
+        fn send_feature_raw(&mut self, data: &[u8], _timeout: Duration) -> Result<usize, HidError> {
+            let padded = validate_and_pad_write(self.info.feature_report_len, data)?;
             let mut s = self.state.lock().unwrap();
             if !s.connected {
                 return Err(HidError::Disconnected);
             }
-            s.feature_out.push(data.to_vec());
-            Ok(())
+            let len = padded.len();
+            s.feature_out.push(padded);
+            Ok(len)
         }
 
-        fn send_output_report(&mut self, data: &[u8]) -> Result<(), HidError> {
-            if data.is_empty() {
-                return Err(HidError::InvalidReport("empty output report".into()));
-            }
+        fn send_output_raw(&mut self, data: &[u8], _timeout: Duration) -> Result<usize, HidError> {
+            let padded = validate_and_pad_write(self.info.output_report_len, data)?;
             let mut s = self.state.lock().unwrap();
             if !s.connected {
                 return Err(HidError::Disconnected);
             }
-            s.output_reports.push(data.to_vec());
-            Ok(())
+            let len = padded.len();
+            s.output_reports.push(padded);
+            Ok(len)
         }
     }
 
@@ -600,17 +989,21 @@ pub mod fake {
     }
 
     impl HidEnumerator for FakeHid {
-        fn list(&self) -> Result<Vec<HidDeviceInfo>, HidError> {
+        fn list_filtered(&self, vid_pids: &[(u16, u16)]) -> Result<Vec<HidDeviceInfo>, HidError> {
+            if vid_pids.is_empty() {
+                return Ok(Vec::new());
+            }
             Ok(self
                 .devices
                 .lock()
                 .unwrap()
                 .iter()
                 .map(|d| d.lock().unwrap().info.clone())
+                .filter(|info| vid_pids.contains(&(info.vid, info.pid)))
                 .collect())
         }
 
-        fn open(&self, path: &str) -> Result<Box<dyn HidDevice>, HidError> {
+        fn open(&self, path: &str, allowlist: HidAllowlist) -> Result<GuardedHid, HidError> {
             let found = self
                 .devices
                 .lock()
@@ -619,7 +1012,10 @@ pub mod fake {
                 .find(|d| d.lock().unwrap().info.path == path)
                 .cloned()
                 .ok_or(HidError::NotFound)?;
-            Ok(Box::new(FakeHidDevice::new(found)))
+            Ok(GuardedHid::new(
+                Box::new(FakeHidDevice::new(found)),
+                allowlist,
+            ))
         }
     }
 }
@@ -628,6 +1024,45 @@ pub mod fake {
 mod tests {
     use super::fake::FakeHid;
     use super::*;
+
+    const TEST_RULES: &[HidCommandRule] = &[
+        HidCommandRule {
+            kind: HidReportKind::Output,
+            report_id: 0x00,
+            cmd_offset: Some(1),
+            cmd_byte: Some(0x12),
+            min_len: 3,
+            max_len: 65,
+            read_query: false,
+        },
+        HidCommandRule {
+            kind: HidReportKind::Output,
+            report_id: 0x00,
+            cmd_offset: Some(1),
+            cmd_byte: Some(0xB0),
+            min_len: 2,
+            max_len: 65,
+            read_query: true,
+        },
+        HidCommandRule {
+            kind: HidReportKind::Feature,
+            report_id: 0x02,
+            cmd_offset: None,
+            cmd_byte: None,
+            min_len: 2,
+            max_len: 65,
+            read_query: false,
+        },
+        HidCommandRule {
+            kind: HidReportKind::ControlOutput,
+            report_id: 0x03,
+            cmd_offset: None,
+            cmd_byte: None,
+            min_len: 2,
+            max_len: 65,
+            read_query: false,
+        },
+    ];
 
     fn sample_info(path: &str, vid: u16, pid: u16) -> HidDeviceInfo {
         HidDeviceInfo {
@@ -648,11 +1083,11 @@ mod tests {
     }
 
     #[test]
-    fn parses_windows_hid_interface_number() {
-        assert_eq!(
-            parse_interface_from_path(r"\\?\hid#vid_0b05&pid_1ace&mi_02&col01#7&1234"),
-            Some(2)
-        );
+    fn parses_windows_hid_path_fields() {
+        let p = r"\\?\hid#vid_0b05&pid_1ace&mi_02&col01#7&123456&0&0000#{guid}";
+        assert_eq!(parse_vid_pid_from_path(p), Some((0x0B05, 0x1ACE)));
+        assert_eq!(parse_interface_from_path(p), Some(2));
+        assert_eq!(parse_instance_from_path(p), Some("7&123456&0"));
         assert_eq!(
             parse_interface_from_path(r"\\?\hid#vid_1038&pid_2269&MI_0a#7&5678"),
             Some(0x0A)
@@ -664,30 +1099,134 @@ mod tests {
     }
 
     #[test]
-    fn fake_hid_lists_opens_exchanges_reports_times_out_and_disconnects() {
+    fn physical_key_groups_sibling_collections_and_handles_long_serial() {
+        let a = sample_info(
+            r"\\?\hid#vid_0b05&pid_1ace&mi_02&col01#7&abc&0&0000#{g}",
+            0x0B05,
+            0x1ACE,
+        );
+        let b = sample_info(
+            r"\\?\hid#vid_0b05&pid_1ace&mi_02&col02#7&abc&0&0001#{g}",
+            0x0B05,
+            0x1ACE,
+        );
+        assert_eq!(a.physical_key(), b.physical_key());
+
+        let mut no_ser_a = a.clone();
+        no_ser_a.serial = None;
+        let mut no_ser_b = b.clone();
+        no_ser_b.serial = Some("0000".into());
+        assert!(!no_ser_a.has_stable_serial());
+        assert!(!no_ser_b.has_stable_serial());
+        assert_eq!(no_ser_a.physical_key(), no_ser_b.physical_key());
+
+        let mut long_ser = a;
+        long_ser.serial = Some("S".repeat(120));
+        assert!(long_ser.stable_id().as_str().len() <= 96);
+    }
+
+    #[test]
+    fn guarded_hid_enforces_allowlist_and_read_only_mode() {
+        let bus = FakeHid::default();
+        let path = r"\\?\hid#vid_0b05&pid_1ace&mi_02#1";
+        bus.add(sample_info(path, 0x0B05, 0x1ACE));
+
+        let mut ro = bus.open(path, HidAllowlist::READ_ONLY).unwrap();
+        assert!(matches!(
+            ro.send(
+                HidReportKind::Output,
+                &[0x00, 0x12, 0x34],
+                Duration::from_millis(20)
+            ),
+            Err(HidError::Refused(_))
+        ));
+        assert!(matches!(
+            ro.query(
+                HidReportKind::Output,
+                &[0x00, 0xB0],
+                Duration::from_millis(20)
+            ),
+            Err(HidError::Refused(_))
+        ));
+
+        let mut dev = bus.open(path, HidAllowlist::new(TEST_RULES)).unwrap();
+        // Write rule rejects query call and vice versa.
+        assert!(matches!(
+            dev.query(
+                HidReportKind::Output,
+                &[0x00, 0x12, 0x34],
+                Duration::from_millis(20)
+            ),
+            Err(HidError::Refused(_))
+        ));
+        assert!(matches!(
+            dev.send(
+                HidReportKind::Output,
+                &[0x00, 0xB0],
+                Duration::from_millis(20)
+            ),
+            Err(HidError::Refused(_))
+        ));
+        // Unlisted opcode (e.g. OTA/firmware) is refused.
+        assert!(matches!(
+            dev.send(
+                HidReportKind::Output,
+                &[0x00, 0xFF, 0x01],
+                Duration::from_millis(20)
+            ),
+            Err(HidError::Refused(_))
+        ));
+        // Allowed query and write succeed and are zero-padded to declared 65 bytes.
+        assert_eq!(
+            dev.query(
+                HidReportKind::Output,
+                &[0x00, 0xB0],
+                Duration::from_millis(20)
+            ),
+            Ok(65)
+        );
+        assert_eq!(
+            dev.send(
+                HidReportKind::Output,
+                &[0x00, 0x12, 0x34],
+                Duration::from_millis(20)
+            ),
+            Ok(65)
+        );
+    }
+
+    #[test]
+    fn fake_hid_enforces_windows_report_length_rules_and_disconnects() {
         let bus = FakeHid::default();
         let path = r"\\?\hid#vid_0b05&pid_1ace&mi_02#1";
         let state = bus.add(sample_info(path, 0x0B05, 0x1ACE));
-        let listed = bus.list().unwrap();
+        // Empty filter returns empty immediately.
+        assert!(bus.list_filtered(&[]).unwrap().is_empty());
+        // Unmatched filter excludes device.
+        assert!(bus.list_filtered(&[(0x1038, 0x2269)]).unwrap().is_empty());
+        let listed = bus.list_filtered(&[(0x0B05, 0x1ACE)]).unwrap();
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].interface, Some(2));
 
-        let mut dev = bus.open(path).unwrap();
+        let mut dev = bus.open(path, HidAllowlist::new(TEST_RULES)).unwrap();
         assert_eq!((dev.info().vid, dev.info().pid), (0x0B05, 0x1ACE));
-        assert_eq!(
-            dev.write(&[0x00, 0x12, 0x34], Duration::from_millis(50)),
-            Ok(3)
-        );
-        assert_eq!(state.lock().unwrap().writes, vec![vec![0x00, 0x12, 0x34]]);
+        // Short read buffer rejected just like hidclass.sys (Neon B-4).
+        let mut short = [0u8; 8];
+        assert!(matches!(
+            dev.read(&mut short, Duration::from_millis(10)),
+            Err(HidError::InvalidReport(_))
+        ));
+        assert!(matches!(
+            dev.get_feature_report(0x02, &mut short, Duration::from_millis(10)),
+            Err(HidError::InvalidReport(_))
+        ));
 
-        // Empty queue returns Timeout.
-        let mut buf = [0u8; 8];
+        // Proper 65-byte buffer times out when empty, then returns queued report.
+        let mut buf = [0u8; 65];
         assert_eq!(
             dev.read(&mut buf, Duration::from_millis(10)),
             Err(HidError::Timeout)
         );
-
-        // Queued report arrives intact.
         state
             .lock()
             .unwrap()
@@ -696,26 +1235,49 @@ mod tests {
         assert_eq!(dev.read(&mut buf, Duration::from_millis(50)), Ok(3));
         assert_eq!(&buf[..3], &[0x01, 0x55, 0xAA]);
 
-        // Feature and output reports round-trip.
+        // Feature and control-output reports are padded to 65 bytes.
         state
             .lock()
             .unwrap()
             .feature_in
             .insert(0x02, vec![0x02, 0x42]);
-        assert_eq!(dev.get_feature_report(0x02, &mut buf), Ok(2));
+        assert_eq!(
+            dev.get_feature_report(0x02, &mut buf, Duration::from_millis(20)),
+            Ok(2)
+        );
         assert_eq!(&buf[..2], &[0x02, 0x42]);
-        assert_eq!(dev.send_feature_report(&[0x02, 0x99]), Ok(()));
-        assert_eq!(dev.send_output_report(&[0x03, 0x77]), Ok(()));
-        assert_eq!(state.lock().unwrap().feature_out, vec![vec![0x02, 0x99]]);
-        assert_eq!(state.lock().unwrap().output_reports, vec![vec![0x03, 0x77]]);
+        assert_eq!(
+            dev.send(
+                HidReportKind::Feature,
+                &[0x02, 0x99],
+                Duration::from_millis(20)
+            ),
+            Ok(65)
+        );
+        assert_eq!(
+            dev.send(
+                HidReportKind::ControlOutput,
+                &[0x03, 0x77],
+                Duration::from_millis(20)
+            ),
+            Ok(65)
+        );
+        assert_eq!(state.lock().unwrap().feature_out[0].len(), 65);
+        assert_eq!(&state.lock().unwrap().feature_out[0][..2], &[0x02, 0x99]);
+        assert_eq!(state.lock().unwrap().output_reports[0].len(), 65);
+        assert_eq!(&state.lock().unwrap().output_reports[0][..2], &[0x03, 0x77]);
 
         // Removal disconnects open handles and removes from list.
         bus.remove(path);
-        assert!(bus.list().unwrap().is_empty());
+        assert!(bus.list_filtered(&[(0x0B05, 0x1ACE)]).unwrap().is_empty());
         assert_eq!(
-            dev.write(&[0x00, 0x01], Duration::from_millis(10)),
+            dev.send(
+                HidReportKind::Output,
+                &[0x00, 0x12, 0x34],
+                Duration::from_millis(10)
+            ),
             Err(HidError::Disconnected)
         );
-        assert!(bus.open(path).is_err());
+        assert!(bus.open(path, HidAllowlist::READ_ONLY).is_err());
     }
 }

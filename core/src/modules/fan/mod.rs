@@ -8,7 +8,7 @@ pub mod config;
 pub mod curve;
 pub mod safety;
 
-use backend::{FanBackend, FanMode};
+use backend::{FanMode, FanWriteBackend, FanWriteToken};
 use curve::{Curve, Follower};
 use safety::{FanKind, Guard, SafeDuty, Thermal, clamp_duty};
 use std::time::{Duration, Instant};
@@ -42,15 +42,16 @@ struct Managed {
     owned: bool,
 }
 
-pub struct FanEngine<B: FanBackend> {
+pub struct FanEngine<B: FanWriteBackend> {
     backend: B,
+    token: FanWriteToken,
     managed: Vec<Managed>,
     guard: Guard,
     started: bool,
 }
 
-impl<B: FanBackend> FanEngine<B> {
-    pub fn new(backend: B, headers: Vec<Header>) -> Self {
+impl<B: FanWriteBackend> FanEngine<B> {
+    pub fn new(backend: B, headers: Vec<Header>, token: FanWriteToken) -> Self {
         let managed = headers
             .into_iter()
             .filter_map(|h| {
@@ -66,6 +67,7 @@ impl<B: FanBackend> FanEngine<B> {
             .collect();
         Self {
             backend,
+            token,
             managed,
             guard: Guard::default(),
             started: false,
@@ -77,7 +79,7 @@ impl<B: FanBackend> FanEngine<B> {
     pub fn start(&mut self) -> Result<(), String> {
         for m in &self.managed {
             if self.backend.read_mode(m.id)? == FanMode::Manual {
-                self.backend.restore_bios_auto(m.id)?;
+                self.backend.restore_bios_auto(&self.token, m.id)?;
             }
         }
         self.started = true;
@@ -103,8 +105,8 @@ impl<B: FanBackend> FanEngine<B> {
     fn failsafe(&mut self) -> Result<(), String> {
         let mut err = None;
         for m in self.managed.iter_mut().filter(|m| m.owned) {
-            let set = self.backend.set_duty_pct(m.id, SafeDuty::FULL);
-            let restore = self.backend.restore_bios_auto(m.id);
+            let set = self.backend.set_duty_pct(&self.token, m.id, SafeDuty::FULL);
+            let restore = self.backend.restore_bios_auto(&self.token, m.id);
             match set.and(restore) {
                 Ok(()) => m.owned = false,
                 Err(e) => {
@@ -121,7 +123,7 @@ impl<B: FanBackend> FanEngine<B> {
         let mut err = None;
         for m in &mut self.managed {
             m.follower = Follower::default();
-            if let Err(e) = drive(&mut self.backend, m, SafeDuty::FULL) {
+            if let Err(e) = drive(&mut self.backend, &self.token, m, SafeDuty::FULL) {
                 err.get_or_insert(e);
             }
         }
@@ -138,9 +140,9 @@ impl<B: FanBackend> FanEngine<B> {
         for m in &mut self.managed {
             let result = if m.owned {
                 let duty = clamp_duty(m.kind, i64::from(m.follower.step(&m.curve, temp, dt)));
-                drive(&mut self.backend, m, duty)
+                drive(&mut self.backend, &self.token, m, duty)
             } else {
-                drive(&mut self.backend, m, SafeDuty::FULL)
+                drive(&mut self.backend, &self.token, m, SafeDuty::FULL)
             };
             if let Err(e) = result {
                 err.get_or_insert(e);
@@ -152,16 +154,21 @@ impl<B: FanBackend> FanEngine<B> {
 
 /// Writes `duty` to a managed header. If the write fails, the header is handed straight back to BIOS auto
 /// when that succeeds, so a failing fan is not left under a value the engine can no longer see.
-fn drive<B: FanBackend>(backend: &mut B, m: &mut Managed, duty: SafeDuty) -> Result<(), String> {
+fn drive<B: FanWriteBackend>(
+    backend: &mut B,
+    token: &FanWriteToken,
+    m: &mut Managed,
+    duty: SafeDuty,
+) -> Result<(), String> {
     m.owned = true;
-    backend.set_duty_pct(m.id, duty).inspect_err(|_| {
-        if backend.restore_bios_auto(m.id).is_ok() {
+    backend.set_duty_pct(token, m.id, duty).inspect_err(|_| {
+        if backend.restore_bios_auto(token, m.id).is_ok() {
             m.owned = false;
         }
     })
 }
 
-impl<B: FanBackend> Drop for FanEngine<B> {
+impl<B: FanWriteBackend> Drop for FanEngine<B> {
     /// Every managed header back to BIOS auto. Only after a successful `start`: an unprobed chip is never
     /// written to. Errors are dropped: nothing can act on them during shutdown.
     fn drop(&mut self) {
@@ -169,7 +176,7 @@ impl<B: FanBackend> Drop for FanEngine<B> {
             return;
         }
         for m in &self.managed {
-            let _ = self.backend.restore_bios_auto(m.id);
+            let _ = self.backend.restore_bios_auto(&self.token, m.id);
         }
     }
 }
@@ -206,7 +213,10 @@ mod tests {
     fn engine(headers: Vec<Header>) -> (FanEngine<FakeFanBackend>, Arc<Mutex<FakeState>>) {
         let fake = FakeFanBackend::default();
         let state = fake.0.clone();
-        (FanEngine::new(fake, headers), state)
+        (
+            FanEngine::new(fake, headers, FanWriteToken::for_test()),
+            state,
+        )
     }
 
     fn writes(state: &Arc<Mutex<FakeState>>) -> Vec<(u8, u8)> {
@@ -359,6 +369,7 @@ mod tests {
         let mut e = FanEngine::new(
             fake,
             vec![header(1, FanKind::ChassisFan, &[(20.0, 20), (100.0, 60)])],
+            FanWriteToken::for_test(),
         );
         e.start().unwrap();
         assert_eq!(restores(&state), vec![1]);
@@ -373,6 +384,7 @@ mod tests {
         let mut e = FanEngine::new(
             fake,
             vec![header(1, FanKind::ChassisFan, &[(20.0, 20), (100.0, 60)])],
+            FanWriteToken::for_test(),
         );
         assert!(e.start().is_err());
         assert!(
@@ -389,6 +401,7 @@ mod tests {
         let mut e = FanEngine::new(
             fake,
             vec![header(1, FanKind::ChassisFan, &[(20.0, 20), (100.0, 60)])],
+            FanWriteToken::for_test(),
         );
         e.start().unwrap();
         let t0 = Instant::now();
@@ -419,6 +432,7 @@ mod tests {
                 },
                 header(3, FanKind::CpuFan, &[(20.0, 20), (100.0, 100)]),
             ],
+            FanWriteToken::for_test(),
         );
         e.start().unwrap();
         drop(e);
@@ -434,6 +448,7 @@ mod tests {
         let mut e = FanEngine::new(
             fake,
             vec![header(1, FanKind::ChassisFan, &[(20.0, 20), (100.0, 60)])],
+            FanWriteToken::for_test(),
         );
         assert!(e.start().is_err());
         drop(e);
@@ -575,7 +590,7 @@ mod tests {
 
     impl crate::modules::DeviceDriver for FakeReadOnlyFan {
         fn id(&self) -> sysvane_wire::DeviceId {
-            self.id
+            self.id.clone()
         }
         fn stable_id(&self) -> crate::modules::device::StableId {
             crate::modules::device::StableId::new("fan:fake:0")
@@ -591,9 +606,7 @@ mod tests {
         }
         fn snapshot_caps(&self) -> crate::modules::device::CapabilitySnapshot {
             crate::modules::device::CapabilitySnapshot {
-                fan: Some(crate::modules::device::FanCaps {
-                    headers: self.headers.clone(),
-                }),
+                fans: self.headers.clone(),
                 ..Default::default()
             }
         }
@@ -614,7 +627,7 @@ mod tests {
         use crate::modules::DeviceDriver;
         use sysvane_wire::{ControlId, ControlValue};
         let mut fan = FakeReadOnlyFan::sample(0);
-        let headers = fan.snapshot_caps().fan.unwrap().headers;
+        let headers = fan.snapshot_caps().fans;
         assert_eq!(headers.len(), 3);
         assert!(
             headers

@@ -4,10 +4,12 @@
 
 mod command;
 mod consts;
+mod id;
 mod snapshot;
 
 pub use command::*;
 pub use consts::*;
+pub use id::*;
 pub use snapshot::*;
 
 /// A snapshot with every `Option` empty and `gpus` holding one sample entry; the wire test and core tests build on it.
@@ -129,9 +131,16 @@ pub fn sample() -> Snapshot {
             presets: vec![],
             extras: vec![Extra {
                 code: 0,
+                key: None,
                 label: String::new(),
                 kind: ExtraKind::Range,
                 values: vec![],
+                choices: vec![],
+                min: None,
+                max: None,
+                step: None,
+                unit: None,
+                read_only: false,
             }],
             cards: vec![LcdCard {
                 kind: String::new(),
@@ -187,6 +196,8 @@ pub fn sample() -> Snapshot {
                 }],
                 write_denied_reason: None,
             }],
+            stable: true,
+            parent: None,
         }],
         batteries: vec![BatteryDevice {
             id: String::new(),
@@ -373,6 +384,16 @@ mod tests {
             serde_json::from_str::<Command>(ok).unwrap().control,
             ControlId::Vcp(0x62)
         );
+        let ok = r#"{"protocol":10,"device":{"id":"hid:0b05:1ace#pid-1b05"},"control":{"setting":"sidetone"},"value":50}"#;
+        let c: Command = serde_json::from_str(ok).unwrap();
+        assert_eq!(
+            (c.device, c.control, c.value),
+            (
+                DeviceId::Id(StableId::new("hid:0b05:1ace#pid-1b05")),
+                ControlId::Setting(SettingKey::new("sidetone")),
+                ControlValue::Int(50)
+            )
+        );
         for bad in [
             r#"{"protocol":5,"device":"core","control":"autostart","value":true,"path":"x"}"#,
             r#"{"protocol":5,"device":"gpu","control":"autostart","value":true}"#,
@@ -382,6 +403,11 @@ mod tests {
             r#"{"protocol":5,"device":{"monitor":0},"control":{"vcp":256},"value":1}"#,
             r#"{"protocol":5,"device":"core","control":"autostart","value":[1]}"#,
             r#"{"device":"core","control":"autostart","value":true}"#,
+            r#"{"protocol":10,"device":{"id":""},"control":{"setting":"sidetone"},"value":10}"#,
+            r#"{"protocol":10,"device":{"id":"../bad"},"control":{"setting":"sidetone"},"value":10}"#,
+            r#"{"protocol":10,"device":{"id":"bad id"},"control":{"setting":"sidetone"},"value":10}"#,
+            r#"{"protocol":10,"device":{"id":"hid:0b05:1ace"},"control":{"setting":""},"value":10}"#,
+            r#"{"protocol":10,"device":{"id":"hid:0b05:1ace"},"control":{"setting":"BAD KEY"},"value":10}"#,
         ] {
             assert!(serde_json::from_str::<Command>(bad).is_err(), "{bad}");
         }
@@ -431,6 +457,14 @@ mod tests {
                 .collect();
             assert_eq!(in_ts, in_rust, "{ts_name} in wire.ts");
         };
+        check_enum(
+            "ExtraKind",
+            vec![
+                serde_json::to_value(ExtraKind::Range).unwrap(),
+                serde_json::to_value(ExtraKind::List).unwrap(),
+                serde_json::to_value(ExtraKind::Toggle).unwrap(),
+            ],
+        );
         check_enum(
             "BatteryKind",
             vec![
@@ -518,6 +552,26 @@ mod tests {
             TICK.as_secs().to_string(),
             "TICK_S in wire.ts"
         );
+    }
+
+    #[test]
+    fn stable_id_handles_long_serials_and_preserves_child_suffix() {
+        let long_serial = "A".repeat(120);
+        let id1 = StableId::from_parts("hid:0b05:1ace", &long_serial);
+        let id2 = StableId::from_parts("hid:0b05:1ace", &format!("{long_serial}B"));
+        assert!(id1.as_str().len() <= MAX_STABLE_ID_LEN);
+        assert!(id2.as_str().len() <= MAX_STABLE_ID_LEN);
+        assert_ne!(id1, id2);
+        assert!(StableId::parse(id1.as_str()).is_ok());
+
+        let long_parent = StableId::parse("a".repeat(95)).unwrap();
+        let c1 = long_parent.child("pid-1b05");
+        let c2 = long_parent.child("pid-1b06");
+        assert!(c1.as_str().len() <= MAX_STABLE_ID_LEN);
+        assert!(c2.as_str().len() <= MAX_STABLE_ID_LEN);
+        assert!(c1.as_str().ends_with("#pid-1b05"), "{c1}");
+        assert!(c2.as_str().ends_with("#pid-1b06"), "{c2}");
+        assert_ne!(c1, c2);
     }
 
     #[test]

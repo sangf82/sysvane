@@ -1,6 +1,7 @@
-//! A device module and the thread that hosts it. Every module runs on its own thread, so one that hangs
-//! costs only its own device: the core, the pipe and the other modules keep going. The watchdog is the
-//! clock on the call in progress; a module is reported failed while a call outlasts `DEADLINE`.
+//! A device driver and the thread that hosts it. Every physical device (including a wireless receiver
+//! carrying paired peripherals) runs on one thread, so one that hangs costs only itself: the core,
+//! the pipe and the other devices keep going. The watchdog is the clock on the call in progress; a
+//! device is reported failed while a call outlasts `DEADLINE`.
 
 pub mod battery;
 pub mod config;
@@ -19,24 +20,28 @@ pub mod rgb;
 pub mod safety;
 
 use device::{CapabilityKind, CapabilitySnapshot, ConnectionState, LogicalDevice, StableId};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{RecvTimeoutError, SyncSender, sync_channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use sysvane_wire::{Control, ControlId, ControlValue, Device, DeviceId, DeviceStatus};
+use sysvane_wire::{Control, ControlId, ControlValue, Device, DeviceId, DeviceStatus, Extra};
 
 /// A call that takes longer than this marks the module failed.
 pub(crate) const DEADLINE: Duration = Duration::from_secs(5);
 /// Jobs waiting for a busy module. Beyond this they are dropped, so a hung module cannot grow a queue.
 const QUEUE: usize = 4;
 
-/// Driver interface for every device hosted by `Host`. Each physical device (including a wireless
-/// receiver managing multiple paired peripherals) has one `DeviceDriver` running on one `Host` thread.
+/// Driver interface for every device hosted by `Host`.
 pub trait DeviceDriver: Send + 'static {
     /// Wire ID for IPC compatibility.
     fn id(&self) -> DeviceId;
-    /// Identifier that stays stable across restarts and port/scan-order changes.
+    /// Identifier that stays stable across restarts and port/scan-order changes when possible.
     fn stable_id(&self) -> StableId;
-    /// Capabilities this driver declares (D-6). Safety gates and shared services inspect these.
+    /// True when `stable_id()` is hardware-stable (for example, backed by a non-zero serial/EDID).
+    fn is_stable(&self) -> bool {
+        true
+    }
+    /// Capabilities this driver declares (D-6). Safety gates inspect these.
     fn declared_capabilities(&self) -> &'static [CapabilityKind];
     /// Shown in the UI. Empty when the UI names the device itself.
     fn name(&self) -> String {
@@ -55,7 +60,7 @@ pub trait DeviceDriver: Send + 'static {
         Ok(())
     }
     fn controls(&self) -> Vec<Control>;
-    /// Capability-grouped state snapshot (profiles, modes, display, lcd, lighting, fan, battery).
+    /// Flat capability snapshot (profiles, modes, presets, extras, cards, lighting, fans, batteries).
     fn snapshot_caps(&self) -> CapabilitySnapshot {
         CapabilitySnapshot::default()
     }
@@ -78,15 +83,25 @@ pub trait DeviceDriver: Send + 'static {
     fn tick(&mut self) -> Result<(), String> {
         Ok(())
     }
-    /// Validates `value` and writes it. Capability safety gates run before this is called.
+    /// Validates `value` and writes it to the parent device. Capability safety gates run before this.
     fn set(&mut self, control: ControlId, value: ControlValue) -> Result<(), String>;
+    /// Routes a command addressed to either this device or one of its paired `children()`.
+    /// Override when a receiver exposes controls on paired child `DeviceId::Id(...)` entries.
+    fn set_target(
+        &mut self,
+        _target: &DeviceId,
+        control: ControlId,
+        value: ControlValue,
+    ) -> Result<(), String> {
+        self.set(control, value)
+    }
     /// After sleep or a device change: write the saved state to the device again.
     fn reapply(&mut self) -> Result<(), String>;
 }
 
 enum Job {
     Start,
-    Set(ControlId, ControlValue),
+    Set(DeviceId, ControlId, ControlValue),
     Reapply,
     /// Not queued: the module's `wake` ran out.
     Tick,
@@ -94,6 +109,8 @@ enum Job {
 
 #[derive(Default)]
 struct Shared {
+    stable_id: Option<StableId>,
+    stable: bool,
     name: String,
     model: Option<String>,
     connection: ConnectionState,
@@ -101,7 +118,7 @@ struct Shared {
     profiles: Vec<String>,
     modes: Vec<String>,
     presets: Vec<u16>,
-    extras: Vec<sysvane_wire::Extra>,
+    extras: Vec<Extra>,
     cards: Vec<sysvane_wire::LcdCard>,
     rgb_devices: Vec<sysvane_wire::RgbDevice>,
     fans: Vec<sysvane_wire::FanHeader>,
@@ -118,21 +135,29 @@ struct Shared {
 
 pub struct Host {
     id: DeviceId,
-    #[allow(dead_code)] // shortcut: read in tests and upcoming hotplug/persistence services.
-    stable_id: StableId,
-    capabilities: &'static [CapabilityKind],
     deadline: Duration,
     shared: Arc<Mutex<Shared>>,
+    /// Set by `Host::stop` so queued commands are discarded immediately instead of running on a removed device (Neon S-4).
+    stopping: Arc<AtomicBool>,
+    /// Set when the worker thread finishes, so hotplug knows when a previously stuck handle is finally released (Opus N1).
+    exited: Arc<AtomicBool>,
     tx: SyncSender<Job>,
     thread: std::thread::JoinHandle<()>,
 }
 
 impl Host {
-    /// Ends the module after its queued jobs and waits up to `wait` for its thread, so the next owner of the
-    /// device starts only once this one has let go, and the module's `Drop` (a display-mode revert) runs.
-    /// False when the thread is still in a call: a hung module cannot be stopped, only left behind.
+    /// Ends the module promptly, discarding queued jobs, and waits up to `wait` for its thread so the
+    /// module's `Drop` (a display-mode revert) runs before returning.
+    /// Returns `false` when the thread is still stuck inside a call; callers should inspect `exited_flag()`
+    /// before spawning a replacement for the same device.
     pub fn stop(self, wait: Duration) -> bool {
-        let Self { tx, thread, .. } = self;
+        let Self {
+            stopping,
+            tx,
+            thread,
+            ..
+        } = self;
+        stopping.store(true, Ordering::Release);
         drop(tx);
         let start = Instant::now();
         while !thread.is_finished() {
@@ -150,21 +175,37 @@ impl Host {
 
     fn with_deadline(mut module: impl DeviceDriver, deadline: Duration) -> Self {
         let id = module.id();
-        let stable_id = module.stable_id();
+        let worker_id = id.clone();
+        let initial_stable = module.stable_id();
+        let initial_is_stable = module.is_stable();
         let capabilities = module.declared_capabilities();
-        let shared = Arc::new(Mutex::new(Shared::default()));
+        let shared = Arc::new(Mutex::new(Shared {
+            stable_id: Some(initial_stable),
+            stable: initial_is_stable,
+            ..Default::default()
+        }));
+        let stopping = Arc::new(AtomicBool::new(false));
+        let exited = Arc::new(AtomicBool::new(false));
         let (tx, rx) = sync_channel(QUEUE);
         tx.try_send(Job::Start)
             .expect("an empty queue takes the first job");
         let state = shared.clone();
+        let stop_flag = stopping.clone();
+        let exited_flag = exited.clone();
         let thread = std::thread::spawn(move || {
             let mut last_battery_err: Option<String> = None;
             let mut last_rgb_err: Option<String> = None;
             loop {
+                if stop_flag.load(Ordering::Acquire) {
+                    break;
+                }
                 let job = match module.wake() {
                     None => rx.recv().map_err(|_| RecvTimeoutError::Disconnected),
                     Some(wait) => rx.recv_timeout(wait),
                 };
+                if stop_flag.load(Ordering::Acquire) {
+                    break;
+                }
                 let job = match job {
                     Ok(job) => job,
                     Err(RecvTimeoutError::Timeout) => Job::Tick,
@@ -178,9 +219,19 @@ impl Host {
                 }
                 let result = match job {
                     Job::Start => module.start(),
-                    Job::Set(control, value) => {
-                        match safety::guard_command(id, capabilities, control, &value) {
-                            Ok(()) => module.set(control, value),
+                    Job::Set(target, control, value) => {
+                        let (target_caps, target_extras) = {
+                            let s = state.lock().unwrap();
+                            target_caps_and_extras(&worker_id, capabilities, &s, &target)
+                        };
+                        match safety::guard_command(
+                            &target,
+                            target_caps,
+                            &target_extras,
+                            &control,
+                            &value,
+                        ) {
+                            Ok(()) => module.set_target(&target, control, value),
                             Err(e) => Err(e),
                         }
                     }
@@ -188,8 +239,11 @@ impl Host {
                     Job::Tick => module.tick(),
                 };
                 if let Err(e) = &result {
-                    crate::system::log::error(&format!("{id:?}: {e}"));
+                    crate::system::log::error(&format!("{worker_id:?}: {e}"));
                 }
+                // Re-read `stable_id` and `is_stable` after every job (especially `Start` once EDID is loaded — Opus N5 / Neon B-6).
+                let stable_id = module.stable_id();
+                let is_stable = module.is_stable();
                 let name = module.name();
                 let model = module.model();
                 let connection = module.connection_state();
@@ -199,27 +253,16 @@ impl Host {
                 let m_busy = module.busy();
                 let m_clear = module.clear_error();
 
-                let (presets, extras) = caps
-                    .display
-                    .map_or_else(|| (Vec::new(), Vec::new()), |d| (d.presets, d.extras));
-                let cards = caps.lcd.map_or_else(Vec::new, |l| l.cards);
-                let (rgb, rgb_err) = match caps.lighting {
-                    Some(l) => safety::sanitize_lighting(id, l.devices),
-                    None => (Vec::new(), None),
-                };
+                let (rgb, rgb_err) = safety::sanitize_lighting(&worker_id, caps.lighting);
                 if rgb_err != last_rgb_err {
                     if let Some(err) = &rgb_err {
-                        crate::system::log::error(&format!("RGB reading dropped: {err}"));
+                        crate::system::log::error(&format!("RGB reading normalized: {err}"));
                     }
                     last_rgb_err = rgb_err;
                 }
-                let fans = caps
-                    .fan
-                    .map_or_else(Vec::new, |f| safety::sanitize_fans(f.headers));
-                let (batteries, battery_err) = match caps.battery {
-                    Some(b) => safety::sanitize_batteries(id, b.devices),
-                    None => (Vec::new(), None),
-                };
+                let fans = safety::sanitize_fans(caps.fans);
+                let (batteries, battery_err) =
+                    safety::sanitize_batteries(&worker_id, caps.batteries);
                 if battery_err != last_battery_err {
                     if let Some(err) = &battery_err {
                         crate::system::log::error(&format!("battery reading dropped: {err}"));
@@ -228,15 +271,17 @@ impl Host {
                 }
 
                 let mut s = state.lock().unwrap();
+                s.stable_id = Some(stable_id);
+                s.stable = is_stable;
                 s.name = name;
                 s.model = model;
                 s.connection = connection;
                 s.controls = controls;
                 s.profiles = caps.profiles;
                 s.modes = caps.modes;
-                s.presets = presets;
-                s.extras = extras;
-                s.cards = cards;
+                s.presets = caps.presets;
+                s.extras = caps.extras;
+                s.cards = caps.cards;
                 s.rgb_devices = rgb;
                 s.fans = fans;
                 s.batteries = batteries;
@@ -248,49 +293,63 @@ impl Host {
                 }
                 s.busy_since = None;
             }
+            drop(module);
+            exited_flag.store(true, Ordering::Release);
         });
         Self {
             id,
-            stable_id,
-            capabilities,
             deadline,
             shared,
+            stopping,
+            exited,
             tx,
             thread,
         }
     }
 
-    pub fn id(&self) -> DeviceId {
-        self.id
+    pub fn id(&self) -> &DeviceId {
+        &self.id
     }
 
-    #[allow(dead_code)] // shortcut: read in tests and upcoming hotplug/shared services.
-    pub fn stable_id(&self) -> &StableId {
-        &self.stable_id
+    #[cfg(test)]
+    pub fn stable_id(&self) -> StableId {
+        self.shared
+            .lock()
+            .unwrap()
+            .stable_id
+            .clone()
+            .expect("host initializes stable_id")
     }
 
-    pub fn capabilities(&self) -> &'static [CapabilityKind] {
-        self.capabilities
+    pub fn exited_flag(&self) -> Arc<AtomicBool> {
+        self.exited.clone()
     }
 
-    #[allow(dead_code)] // shortcut: read in tests and upcoming shared services (RGB sync, battery center).
-    pub fn has_capability(&self, cap: CapabilityKind) -> bool {
-        self.capabilities.contains(&cap)
-    }
-
-    #[allow(dead_code)] // shortcut: read in tests and upcoming wireless peripheral UI.
-    pub fn connection_state(&self) -> ConnectionState {
-        self.shared.lock().unwrap().connection
-    }
-
-    #[allow(dead_code)] // shortcut: read in tests and upcoming receiver/paired-device views.
-    pub fn children(&self) -> Vec<LogicalDevice> {
-        self.shared.lock().unwrap().children.clone()
+    /// True when `target` is this device itself or one of its currently paired `children()`.
+    pub fn owns(&self, target: &DeviceId) -> bool {
+        if &self.id == target {
+            return true;
+        }
+        let DeviceId::Id(child_id) = target else {
+            return false;
+        };
+        self.shared
+            .lock()
+            .unwrap()
+            .children
+            .iter()
+            .any(|c| &c.stable_id == child_id)
     }
 
     /// Never blocks. False when the module is too far behind to take it.
+    #[cfg(test)]
     pub fn set(&self, control: ControlId, value: ControlValue) -> bool {
-        self.tx.try_send(Job::Set(control, value)).is_ok()
+        self.set_target(self.id.clone(), control, value)
+    }
+
+    /// Never blocks. Routes a command to this host (parent or paired child `target`).
+    pub fn set_target(&self, target: DeviceId, control: ControlId, value: ControlValue) -> bool {
+        self.tx.try_send(Job::Set(target, control, value)).is_ok()
     }
 
     pub fn reapply(&self) -> bool {
@@ -301,6 +360,7 @@ impl Host {
         self.shared.lock().unwrap().batteries.clone()
     }
 
+    #[cfg(test)]
     pub fn device(&self) -> Device {
         let s = self.shared.lock().unwrap();
         let hung = s.busy_since.is_some_and(|t| t.elapsed() > self.deadline);
@@ -310,7 +370,7 @@ impl Host {
             s.error.clone()
         };
         Device {
-            id: self.id,
+            id: self.id.clone(),
             name: s.name.clone(),
             model: s.model.clone(),
             status: if error.is_some() {
@@ -328,8 +388,86 @@ impl Host {
             rgb_devices: s.rgb_devices.clone(),
             fans: s.fans.clone(),
             busy: s.module_busy || (s.busy_since.is_some() && !s.quiet),
+            stable: s.stable,
+            parent: None,
         }
     }
+
+    /// Returns the parent `Device` plus all currently paired `LogicalDevice` children.
+    pub fn devices(&self) -> Vec<Device> {
+        let s = self.shared.lock().unwrap();
+        let hung = s.busy_since.is_some_and(|t| t.elapsed() > self.deadline);
+        let error = if hung {
+            Some("not answering".to_owned())
+        } else {
+            s.error.clone()
+        };
+        let status = if error.is_some() {
+            DeviceStatus::Failed
+        } else {
+            DeviceStatus::Ok
+        };
+        let parent = Device {
+            id: self.id.clone(),
+            name: s.name.clone(),
+            model: s.model.clone(),
+            status,
+            error: error.clone(),
+            controls: s.controls.clone(),
+            profiles: s.profiles.clone(),
+            modes: s.modes.clone(),
+            presets: s.presets.clone(),
+            extras: s.extras.clone(),
+            cards: s.cards.clone(),
+            rgb_devices: s.rgb_devices.clone(),
+            fans: s.fans.clone(),
+            busy: s.module_busy || (s.busy_since.is_some() && !s.quiet),
+            stable: s.stable,
+            parent: None,
+        };
+        let mut out = Vec::with_capacity(1 + s.children.len());
+        out.push(parent);
+        for c in &s.children {
+            out.push(Device {
+                id: DeviceId::Id(c.stable_id.clone()),
+                name: c.name.clone(),
+                model: c.model.clone(),
+                status,
+                error: error.clone(),
+                controls: c.controls.clone(),
+                profiles: Vec::new(),
+                modes: Vec::new(),
+                presets: Vec::new(),
+                extras: c.extras.clone(),
+                cards: Vec::new(),
+                rgb_devices: Vec::new(),
+                fans: Vec::new(),
+                busy: false,
+                stable: c.stable,
+                parent: Some(self.id.clone()),
+            });
+        }
+        out
+    }
+}
+
+/// Resolves the capabilities and declared `extras` of the **exact** target (parent or paired child)
+/// so a multi-capability receiver cannot bypass a child's `Fan` or `Setting` rules (Neon B-2 / Opus N3).
+fn target_caps_and_extras(
+    parent_id: &DeviceId,
+    parent_caps: &'static [CapabilityKind],
+    s: &Shared,
+    target: &DeviceId,
+) -> (&'static [CapabilityKind], Vec<Extra>) {
+    if target == parent_id {
+        return (parent_caps, s.extras.clone());
+    }
+    if let DeviceId::Id(child_id) = target
+        && let Some(child) = s.children.iter().find(|c| &c.stable_id == child_id)
+    {
+        return (child.capabilities, child.extras.clone());
+    }
+    (parent_caps, s.extras.clone())
 }
 
 #[cfg(test)]
@@ -393,7 +531,6 @@ pub mod tests {
     #[test]
     fn stop_waits_for_the_thread_and_gives_up_on_a_hung_one() {
         let h = Host::spawn(Probe::default());
-        assert_eq!(h.connection_state(), ConnectionState::Online);
         assert!(h.stop(Duration::from_secs(2)), "an idle module stops");
         let probe = Probe::default();
         let hang = probe.hang.clone();
@@ -406,6 +543,49 @@ pub mod tests {
             "a hung module is left behind"
         );
         hang.store(false, Ordering::SeqCst);
+    }
+
+    #[test]
+    fn stop_discards_queued_jobs_instead_of_running_them() {
+        struct Counting(Arc<AtomicBool>, Arc<AtomicU32>);
+        impl DeviceDriver for Counting {
+            fn id(&self) -> DeviceId {
+                DeviceId::Fake
+            }
+            fn stable_id(&self) -> StableId {
+                StableId::new("fake:stop-queue")
+            }
+            fn declared_capabilities(&self) -> &'static [CapabilityKind] {
+                &[]
+            }
+            fn controls(&self) -> Vec<Control> {
+                Vec::new()
+            }
+            fn set(&mut self, _: ControlId, _: ControlValue) -> Result<(), String> {
+                self.1.fetch_add(1, Ordering::SeqCst);
+                while self.0.load(Ordering::SeqCst) {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Ok(())
+            }
+            fn reapply(&mut self) -> Result<(), String> {
+                Ok(())
+            }
+        }
+        let block = Arc::new(AtomicBool::new(true));
+        let ran = Arc::new(AtomicU32::new(0));
+        let h = Host::spawn(Counting(block.clone(), ran.clone()));
+        assert!(h.set(ControlId::Level, ControlValue::Int(1)));
+        wait("first job started", || ran.load(Ordering::SeqCst) == 1);
+        assert!(h.set(ControlId::Level, ControlValue::Int(2)));
+        assert!(h.set(ControlId::Level, ControlValue::Int(3)));
+        let exited = h.exited_flag();
+        let stopper = std::thread::spawn(move || h.stop(Duration::from_secs(2)));
+        std::thread::sleep(Duration::from_millis(20));
+        block.store(false, Ordering::SeqCst);
+        assert!(stopper.join().unwrap());
+        assert!(exited.load(Ordering::Acquire));
+        assert_eq!(ran.load(Ordering::SeqCst), 1, "queued jobs were discarded");
     }
 
     /// None until the module has started.
@@ -471,21 +651,19 @@ pub mod tests {
             }
             fn snapshot_caps(&self) -> CapabilitySnapshot {
                 CapabilitySnapshot {
-                    fan: Some(device::FanCaps {
-                        headers: vec![sysvane_wire::FanHeader {
-                            id: 0,
-                            name: "CPU_FAN".into(),
-                            kind: sysvane_wire::FanKind::CpuFan,
-                            rpm: Some(1200),
-                            duty_pct: Some(50),
-                            mode: None,
-                            temp_source: sysvane_wire::FanTempSource::Cpu,
-                            min_duty_pct: 0,
-                            profile: None,
-                            curve: vec![],
-                            write_denied_reason: None,
-                        }],
-                    }),
+                    fans: vec![sysvane_wire::FanHeader {
+                        id: 0,
+                        name: "CPU_FAN".into(),
+                        kind: sysvane_wire::FanKind::CpuFan,
+                        rpm: Some(1200),
+                        duty_pct: Some(50),
+                        mode: None,
+                        temp_source: sysvane_wire::FanTempSource::Cpu,
+                        min_duty_pct: 0,
+                        profile: None,
+                        curve: vec![],
+                        write_denied_reason: None,
+                    }],
                     ..Default::default()
                 }
             }
@@ -519,6 +697,79 @@ pub mod tests {
     }
 
     #[test]
+    fn host_sanitizes_lighting_clamping_over_100_and_dropping_empty_names() {
+        use sysvane_wire::{RgbDevice, RgbZone};
+        struct LightingProbe;
+        impl DeviceDriver for LightingProbe {
+            fn id(&self) -> DeviceId {
+                DeviceId::Rgb
+            }
+            fn stable_id(&self) -> StableId {
+                StableId::new("openrgb:test")
+            }
+            fn declared_capabilities(&self) -> &'static [CapabilityKind] {
+                &[CapabilityKind::Lighting]
+            }
+            fn controls(&self) -> Vec<Control> {
+                Vec::new()
+            }
+            fn snapshot_caps(&self) -> CapabilitySnapshot {
+                CapabilitySnapshot {
+                    lighting: vec![
+                        RgbDevice {
+                            index: 0,
+                            name: "Board".into(),
+                            modes: vec!["Static".into()],
+                            mode: "Static".into(),
+                            color: "3ECF8E".into(),
+                            brightness: 120,
+                            speed: None,
+                            direction: None,
+                            mode_caps: vec![],
+                            zones: vec![RgbZone {
+                                index: 0,
+                                name: "Z0".into(),
+                                led_count: 8,
+                                mode: "Static".into(),
+                                color: "3ECF8E".into(),
+                                speed: None,
+                                direction: None,
+                                brightness: 150,
+                            }],
+                        },
+                        RgbDevice {
+                            index: 1,
+                            name: "  ".into(),
+                            modes: vec![],
+                            mode: String::new(),
+                            color: "000000".into(),
+                            brightness: 50,
+                            speed: None,
+                            direction: None,
+                            mode_caps: vec![],
+                            zones: vec![],
+                        },
+                    ],
+                    ..Default::default()
+                }
+            }
+            fn set(&mut self, _: ControlId, _: ControlValue) -> Result<(), String> {
+                Ok(())
+            }
+            fn reapply(&mut self) -> Result<(), String> {
+                Ok(())
+            }
+        }
+        let h = Host::spawn(LightingProbe);
+        wait("lighting sanitized", || !h.device().rgb_devices.is_empty());
+        let devs = h.device().rgb_devices;
+        assert_eq!(devs.len(), 1);
+        assert_eq!(devs[0].name, "Board");
+        assert_eq!(devs[0].brightness, 100);
+        assert_eq!(devs[0].zones[0].brightness, 100);
+    }
+
+    #[test]
     fn host_keeps_battery_with_zero_threshold_and_drops_invalid_percent() {
         use sysvane_wire::{BatteryDevice, BatteryKind, BatteryStatus, ConnectionKind};
         struct BatteryProbe;
@@ -537,32 +788,30 @@ pub mod tests {
             }
             fn snapshot_caps(&self) -> CapabilitySnapshot {
                 CapabilitySnapshot {
-                    battery: Some(device::BatteryCaps {
-                        devices: vec![
-                            BatteryDevice {
-                                id: "ok".into(),
-                                name: "Mouse".into(),
-                                kind: BatteryKind::Mouse,
-                                connection: ConnectionKind::Wireless24,
-                                status: BatteryStatus::Ok,
-                                percent: Some(80),
-                                charging: Some(false),
-                                read_at_s: Some(1_766_660_000),
-                                low_threshold_pct: 0,
-                            },
-                            BatteryDevice {
-                                id: "bad".into(),
-                                name: "Bad".into(),
-                                kind: BatteryKind::Keyboard,
-                                connection: ConnectionKind::Wireless24,
-                                status: BatteryStatus::Ok,
-                                percent: Some(101),
-                                charging: Some(false),
-                                read_at_s: Some(1_766_660_000),
-                                low_threshold_pct: 20,
-                            },
-                        ],
-                    }),
+                    batteries: vec![
+                        BatteryDevice {
+                            id: "ok".into(),
+                            name: "Mouse".into(),
+                            kind: BatteryKind::Mouse,
+                            connection: ConnectionKind::Wireless24,
+                            status: BatteryStatus::Ok,
+                            percent: Some(80),
+                            charging: Some(false),
+                            read_at_s: Some(1_766_660_000),
+                            low_threshold_pct: 0,
+                        },
+                        BatteryDevice {
+                            id: "bad".into(),
+                            name: "Bad".into(),
+                            kind: BatteryKind::Keyboard,
+                            connection: ConnectionKind::Wireless24,
+                            status: BatteryStatus::Ok,
+                            percent: Some(101),
+                            charging: Some(false),
+                            read_at_s: Some(1_766_660_000),
+                            low_threshold_pct: 20,
+                        },
+                    ],
                     ..Default::default()
                 }
             }

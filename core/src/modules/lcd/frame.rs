@@ -26,12 +26,17 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_millis(1000);
 /// Observed frames are at most about 300 KB.
 const MAX_JPEG: usize = 512 * 1024;
 
+/// Seal token minted exclusively inside `frame::Guarded` so callers outside `frame.rs` cannot invoke
+/// `Transport::send` directly (Opus N3).
+pub struct SendToken(());
+
 /// One bulk OUT transfer per frame, to endpoint 0x01.
 pub trait Transport: Send + 'static {
     /// Opens the device and runs the USB host sequence. It sends nothing on the bulk endpoints.
     fn connect(&mut self) -> Result<(), String>;
-    /// Sends one whole transfer; gives up after `timeout`. Only `Guarded` calls it.
-    fn send(&mut self, transfer: &[u8], timeout: Duration) -> Result<(), String>;
+    /// Sends one whole transfer; gives up after `timeout`. Requires `SendToken` (only `Guarded` creates it).
+    fn send(&mut self, _token: SendToken, transfer: &[u8], timeout: Duration)
+    -> Result<(), String>;
     /// Releases the device. Nothing is sent after this until `connect` succeeds again.
     fn disconnect(&mut self) {}
     /// Reads one transfer from IN 0x81 into `buf`; returns its length. Only the handshake uses it.
@@ -152,7 +157,7 @@ impl<T: Transport> Guarded<T> {
         self.panel = None;
         self.transport.connect()?;
         self.transport
-            .send(&handshake_request(), HANDSHAKE_TIMEOUT)?;
+            .send(SendToken(()), &handshake_request(), HANDSHAKE_TIMEOUT)?;
         let mut buf = [0u8; 1024];
         let n = self.transport.read(&mut buf, HANDSHAKE_TIMEOUT)?;
         self.panel = Some(check_reply(&buf[..n])?);
@@ -165,7 +170,7 @@ impl<T: Transport> Guarded<T> {
             return Err("refused: no accepted handshake".into());
         }
         check(frame)?;
-        self.transport.send(frame, timeout)
+        self.transport.send(SendToken(()), frame, timeout)
     }
 }
 
@@ -210,7 +215,7 @@ pub mod fake {
             }
             Ok(())
         }
-        fn send(&mut self, transfer: &[u8], _: Duration) -> Result<(), String> {
+        fn send(&mut self, _token: SendToken, transfer: &[u8], _: Duration) -> Result<(), String> {
             while self.hang.load(Ordering::SeqCst) {
                 std::thread::sleep(Duration::from_millis(5));
             }

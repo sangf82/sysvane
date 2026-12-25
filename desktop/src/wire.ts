@@ -3,7 +3,7 @@
 
 export type TempKind = "cpu" | "ccd" | "sensor";
 
-export type DeviceId = "core" | "fake" | "lcd" | "rgb" | { monitor: number } | { fan: number };
+export type DeviceId = "core" | "fake" | "lcd" | "rgb" | { monitor: number } | { fan: number } | { id: string };
 
 export type ControlId =
   | "autostart"
@@ -44,13 +44,14 @@ export type ControlId =
   | "fan_mode"
   | "fan_curve"
   | { vcp: number }
-  | { fan_speed: number };
+  | { fan_speed: number }
+  | { setting: string };
 
 export type ControlValue = boolean | number | string;
 
 export type DeviceStatus = "ok" | "failed";
 
-export type ExtraKind = "range" | "list";
+export type ExtraKind = "range" | "list" | "toggle";
 
 export type BatteryKind = "keyboard" | "mouse" | "headset" | "controller" | "other";
 
@@ -189,9 +190,16 @@ export type Control = {
 /** A generic monitor setting; its value is the control with id { vcp: code }. */
 export type Extra = {
   code: number;
+  key: string | null;
   label: string;
   kind: ExtraKind;
   values: number[];
+  choices: string[];
+  min: number | null;
+  max: number | null;
+  step: number | null;
+  unit: string | null;
+  read_only: boolean;
 };
 
 export type Device = {
@@ -209,6 +217,8 @@ export type Device = {
   busy: boolean;
   rgb_devices: RgbDevice[];
   fans: FanHeader[];
+  stable: boolean;
+  parent: DeviceId | null;
 };
 export type LcdCard = {
   kind: string;
