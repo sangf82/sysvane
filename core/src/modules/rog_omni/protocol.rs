@@ -54,6 +54,8 @@ pub const fn mouse_dpi_request() -> [u8; 4] {
 }
 
 /// Default lighting zone for `AsusMouse` is `Logo` (index `0x00`).
+/// Omitted from production read-only allowlist because `rgb_devices` is disabled in read-only mode.
+#[cfg_attr(not(test), allow(dead_code))]
 pub const fn mouse_lighting_request() -> [u8; 4] {
     [RID_MOUSE, 0x12, 0x03, 0x00]
 }
@@ -450,9 +452,6 @@ pub fn decode_mouse_booster(r: &[u8]) -> Option<bool> {
     if r.len() < 6 || r[0] != RID_MOUSE || r[1] != 0x7D {
         return None;
     }
-    if is_error_frame(r) {
-        return None;
-    }
     Some(r[5] == 0x01)
 }
 
@@ -508,6 +507,7 @@ pub fn decode_mouse_dpi_profiles(r: &[u8]) -> Option<Vec<i64>> {
 
 /// Decodes mouse logo lighting from reply to `[0x03, 0x12, 0x03, 0x00]`.
 /// Source: `AsusMouse.cs:2092-2126`.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn decode_mouse_lighting(r: &[u8]) -> Option<MouseLighting> {
     if r.len() < 10 || r[..3] != [RID_MOUSE, 0x12, 0x03] {
         return None;

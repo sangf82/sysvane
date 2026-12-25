@@ -114,15 +114,6 @@ pub const COL3_READ_ONLY_RULES: &[HidCommandRule] = &[
         read_query: true,
         source: "seerge/g-helper@ddece35f5cb3b19b46ad88db1e06d3db036f511f app/Peripherals/Mouse/AsusMouse.cs:1414-1422,1447-1468,1497; Models/KerisIIAce.cs:57-60",
     },
-    // Mouse logo lighting query (default SupportedLightingZones = [Logo])
-    HidCommandRule {
-        kind: HidReportKind::Output,
-        prefix: &[0x03, 0x12, 0x03, 0x00],
-        min_len: 4,
-        max_len: 4,
-        read_query: true,
-        source: "seerge/g-helper@ddece35f5cb3b19b46ad88db1e06d3db036f511f app/Peripherals/Mouse/AsusMouse.cs:1994-1997,2055-2065,2092-2126",
-    },
 ];
 
 pub const SPEC_COL1_PAIRS: DeviceSpec = DeviceSpec {

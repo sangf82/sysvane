@@ -42,10 +42,9 @@ use crate::modules::{DeviceDriver, Host};
 use protocol::{
     MouseLighting, PollingRate, PowerAnswer, PowerOffSetting, decode_keyboard_power,
     decode_mouse_active_dpi_profile, decode_mouse_booster, decode_mouse_dpi_profiles,
-    decode_mouse_lighting, decode_mouse_polling_rate, decode_mouse_power, decode_pairs,
-    is_empty_frame, keyboard_power_request, matches_reply_header, mouse_booster_request,
-    mouse_dpi_request, mouse_lighting_request, mouse_polling_rate_request, mouse_power_request,
-    mouse_profile_request, pairs_request,
+    decode_mouse_polling_rate, decode_mouse_power, decode_pairs, is_empty_frame,
+    keyboard_power_request, matches_reply_header, mouse_booster_request, mouse_dpi_request,
+    mouse_polling_rate_request, mouse_power_request, mouse_profile_request, pairs_request,
 };
 use specs::{
     COL_KEYBOARD_USAGE_PAGE, COL_MOUSE_USAGE_PAGE, COL_PAIRS_USAGE_PAGE, COL_USAGE, KERIS_DPI_MAX,
@@ -67,6 +66,7 @@ const RETRY_STEPS: &[Duration] = &[
     Duration::from_secs(15),
     Duration::from_secs(60),
 ];
+#[cfg(test)]
 const IO_TIMEOUT: Duration = Duration::from_millis(120);
 const QUERY_BUDGET: Duration = Duration::from_millis(300);
 const DRAIN_BUDGET: Duration = Duration::from_millis(50);
@@ -76,6 +76,7 @@ const SETTINGS_MIN_BUDGET: Duration = Duration::from_millis(600);
 const MAX_DRAIN_READS: usize = 8;
 const MAX_REPLY_READS: usize = 6;
 const MAX_CONSECUTIVE_TIMEOUTS: u8 = 3;
+const MAX_SETTINGS_ATTEMPTS: u8 = 3;
 const MIN_VENDOR_REPORT_LEN: u16 = 16;
 
 #[derive(Clone, Copy, Debug)]
@@ -140,6 +141,7 @@ struct PairedState {
     dpi_colors: Option<Vec<[u8; 3]>>,
     lighting: Option<MouseLighting>,
     settings_loaded: bool,
+    settings_attempts: u8,
     settings_retry: RetryBackoff,
     battery_retry: RetryBackoff,
     consecutive_timeouts: u8,
@@ -164,6 +166,7 @@ impl PairedState {
             dpi_colors: None,
             lighting: None,
             settings_loaded: false,
+            settings_attempts: 0,
             settings_retry: RetryBackoff::new(retry_steps),
             battery_retry: RetryBackoff::new(retry_steps),
             consecutive_timeouts: 0,
@@ -189,6 +192,7 @@ impl PairedState {
         self.dpi_colors = None;
         self.lighting = None;
         self.settings_loaded = false;
+        self.settings_attempts = 0;
         self.settings_retry.reset_due();
         self.consecutive_timeouts = 0;
     }
@@ -238,6 +242,7 @@ pub struct RogOmniDriver<B: HidEnumerator + 'static> {
     writes_enabled: bool,
     paired: BTreeMap<u16, PairedState>,
     last_unknown_pids: Vec<u16>,
+    empty_pair_confirmations: u8,
     pair_retry: RetryBackoff,
     pair_interval: Duration,
     online_battery_interval: Duration,
@@ -337,6 +342,7 @@ pub fn driver_entry(bus: impl HidEnumerator + Clone + 'static) -> DriverEntry {
             writes_enabled: false,
             paired: BTreeMap::new(),
             last_unknown_pids: Vec::new(),
+            empty_pair_confirmations: 0,
             pair_retry: RetryBackoff::new(RETRY_STEPS),
             pair_interval: PAIR_POLL_INTERVAL,
             online_battery_interval: BATTERY_POLL_ONLINE,
@@ -387,7 +393,7 @@ fn query_matching(
     if rem.is_zero() {
         return Ok(None);
     }
-    col.query(HidReportKind::Output, req, IO_TIMEOUT.min(rem))?;
+    col.query(HidReportKind::Output, req, rem)?;
     read_matching_reply(col, req, match_len, &mut buf, overall_deadline)
 }
 
@@ -403,7 +409,9 @@ fn read_matching_reply(
         if rem.is_zero() {
             return Ok(None);
         }
-        match col.read(buf, IO_TIMEOUT.min(rem)) {
+        // Use the remaining query budget directly so one slow RF reply waits up to QUERY_BUDGET
+        // instead of cutting off early at IO_TIMEOUT (#4).
+        match col.read(buf, rem) {
             Ok(n) => {
                 let slice = &buf[..n];
                 if is_empty_frame(slice) {
@@ -446,8 +454,11 @@ fn is_fatal_handle_error(err: &HidError) -> bool {
 }
 
 impl<B: HidEnumerator + 'static> RogOmniDriver<B> {
-    fn try_reopen_missing(&mut self, now: Instant, force: bool) {
-        if self.col_pairs.is_none() && (force || self.col1_reopen.is_due(now)) {
+    fn try_reopen_missing(&mut self, now: Instant, force: bool, deadline: Option<Instant>) {
+        if self.col_pairs.is_none()
+            && (force || self.col1_reopen.is_due(now))
+            && deadline.is_none_or(|d| Instant::now() < d)
+        {
             match open_logged(&self.bus, &self.col1_info, &self.spec_col1, "col01 (pairs)") {
                 Ok(h) => {
                     self.col_pairs = Some(h);
@@ -461,6 +472,7 @@ impl<B: HidEnumerator + 'static> RogOmniDriver<B> {
         if self.col_kb.is_none()
             && let Some(info) = self.col2_info.clone()
             && (force || self.col2_reopen.is_due(now))
+            && deadline.is_none_or(|d| Instant::now() < d)
         {
             match open_logged(&self.bus, &info, &self.spec_col2, "col02 (keyboard)") {
                 Ok(h) => {
@@ -475,6 +487,7 @@ impl<B: HidEnumerator + 'static> RogOmniDriver<B> {
         if self.col_mouse.is_none()
             && let Some(info) = self.col3_info.clone()
             && (force || self.col3_reopen.is_due(now))
+            && deadline.is_none_or(|d| Instant::now() < d)
         {
             match open_logged(&self.bus, &info, &self.spec_col3, "col03 (mouse)") {
                 Ok(h) => {
@@ -488,14 +501,37 @@ impl<B: HidEnumerator + 'static> RogOmniDriver<B> {
         }
     }
 
-    fn reopen_all_handles(&mut self, now: Instant) {
+    fn reopen_all_handles(&mut self, now: Instant, deadline: Instant) {
         self.col_pairs = None;
         self.col_kb = None;
         self.col_mouse = None;
         self.col1_reopen.reset_due();
         self.col2_reopen.reset_due();
         self.col3_reopen.reset_due();
-        self.try_reopen_missing(now, true);
+        // Replace stale handles in one reapply(), respecting job deadline between opens;
+        // any handle deferred past deadline stays due for the next tick() (#4).
+        self.try_reopen_missing(now, true, Some(deadline));
+    }
+
+    fn missing_paired_handle_error(&self) -> Option<String> {
+        if self.col_pairs.is_none() {
+            return Some("receiver col01 (pairs) handle unavailable".into());
+        }
+        let has_kb = self
+            .paired
+            .values()
+            .any(|s| !s.unpaired && s.model.is_keyboard());
+        let has_mouse = self
+            .paired
+            .values()
+            .any(|s| !s.unpaired && s.model.is_mouse());
+        if has_kb && self.col_kb.is_none() {
+            return Some("keyboard col02 handle unavailable".into());
+        }
+        if has_mouse && self.col_mouse.is_none() {
+            return Some("mouse col03 handle unavailable".into());
+        }
+        None
     }
 
     fn budget_for(&self, job_deadline: Instant) -> Duration {
@@ -513,7 +549,8 @@ impl<B: HidEnumerator + 'static> RogOmniDriver<B> {
         };
         if budget.is_zero() {
             self.pair_retry.schedule_failure(now);
-            return Ok(());
+            self.last_ok = false;
+            return Err("receiver pairs query deferred (budget exhausted)".into());
         }
         let req = pairs_request();
         let reply = match query_matching(col, &req, 2, budget, self.drain_stale) {
@@ -528,16 +565,30 @@ impl<B: HidEnumerator + 'static> RogOmniDriver<B> {
                 return Err(format!("receiver pairs query failed: {e}"));
             }
         };
-        self.pair_retry.schedule_after(now, self.pair_interval);
         let Some(bytes) = reply else {
-            self.last_ok = true;
-            return Ok(());
+            // Timeout / empty reply: do NOT claim Ok (#1).
+            self.pair_retry.schedule_failure(now);
+            self.last_ok = false;
+            return Err("receiver pairs query timed out".into());
         };
         let Some(pids) = decode_pairs(&bytes) else {
             crate::system::log::error("rog_omni: malformed pair list reply");
-            self.last_ok = true;
-            return Ok(());
+            self.pair_retry.schedule_failure(now);
+            self.last_ok = false;
+            return Err("receiver returned malformed pair list".into());
         };
+        self.pair_retry.schedule_after(now, self.pair_interval);
+
+        let had_active = self.paired.values().any(|s| !s.unpaired);
+        if pids.is_empty() && had_active {
+            // Require 2 consecutive empty pair lists before unpairing active devices (#5).
+            self.empty_pair_confirmations = self.empty_pair_confirmations.saturating_add(1);
+            if self.empty_pair_confirmations < 2 {
+                self.last_ok = self.missing_paired_handle_error().is_none();
+                return Ok(());
+            }
+        }
+        self.empty_pair_confirmations = 0;
 
         let mut present_supported = Vec::new();
         let mut unknown = Vec::new();
@@ -574,7 +625,7 @@ impl<B: HidEnumerator + 'static> RogOmniDriver<B> {
                 st.clear_readings();
             }
         }
-        self.last_ok = true;
+        self.last_ok = self.missing_paired_handle_error().is_none();
         Ok(())
     }
 
@@ -614,7 +665,8 @@ impl<B: HidEnumerator + 'static> RogOmniDriver<B> {
         let budget = self.budget_for(job_deadline);
         let Some(col) = self.col_kb.as_mut() else {
             let st = self.paired.get_mut(&pid).expect("pid present");
-            st.battery_retry.schedule_failure(now);
+            // Advance timeout counter so stale battery degrades to Unreadable after 3 attempts (#1).
+            st.record_timeout_or_malformed(now, self.sleep_battery_interval);
             return;
         };
         if budget.is_zero() {
@@ -677,7 +729,7 @@ impl<B: HidEnumerator + 'static> RogOmniDriver<B> {
             let budget = self.budget_for(job_deadline);
             let Some(col) = self.col_mouse.as_mut() else {
                 let st = self.paired.get_mut(&pid).expect("pid present");
-                st.battery_retry.schedule_failure(now);
+                st.record_timeout_or_malformed(now, self.sleep_battery_interval);
                 st.settings_retry.schedule_failure(now);
                 return;
             };
@@ -725,7 +777,13 @@ impl<B: HidEnumerator + 'static> RogOmniDriver<B> {
                     }
                     st.battery_retry
                         .schedule_after(now, self.online_battery_interval);
-                    need_settings = force_settings || !st.settings_loaded || !was_online;
+                    if !was_online || force_settings {
+                        // Reset retry budget whenever mouse wakes up or on reapply() (#2).
+                        st.settings_attempts = 0;
+                        st.settings_loaded = false;
+                        st.settings_retry.reset_due();
+                    }
+                    need_settings = !st.settings_loaded && st.settings_retry.is_due(now);
                 }
                 Some(PowerAnswer::Asleep) => {
                     st.consecutive_timeouts = 0;
@@ -753,11 +811,11 @@ impl<B: HidEnumerator + 'static> RogOmniDriver<B> {
                     Some(Instant::now() + Duration::from_millis(100));
                 return;
             }
-            self.load_mouse_settings(pid, job_deadline);
+            self.load_mouse_settings(pid, force_settings, job_deadline);
         }
     }
 
-    fn load_mouse_settings(&mut self, pid: u16, job_deadline: Instant) {
+    fn load_mouse_settings(&mut self, pid: u16, force_all: bool, job_deadline: Instant) {
         let now = Instant::now();
         let Some(col) = self.col_mouse.as_mut() else {
             self.paired
@@ -766,6 +824,22 @@ impl<B: HidEnumerator + 'static> RogOmniDriver<B> {
                 .settings_retry
                 .schedule_failure(now);
             return;
+        };
+
+        let (need_booster, need_profile, need_rate, need_dpi, need_lighting) = {
+            let st = &self.paired[&pid];
+            (
+                force_all || st.booster.is_none(),
+                force_all || st.active_dpi_profile.is_none(),
+                force_all || st.polling_rate.is_none(),
+                force_all || st.dpi_profiles.is_none(),
+                self.writes_enabled && (force_all || st.lighting.is_none()),
+            )
+        };
+        let existing_booster = if force_all {
+            None
+        } else {
+            self.paired[&pid].booster
         };
 
         macro_rules! query_opt {
@@ -782,11 +856,13 @@ impl<B: HidEnumerator + 'static> RogOmniDriver<B> {
                             if is_fatal_handle_error(&e) {
                                 self.col_mouse = None;
                                 self.col3_reopen.schedule_failure(now);
-                                self.paired
-                                    .get_mut(&pid)
-                                    .unwrap()
-                                    .settings_retry
-                                    .schedule_failure(now);
+                                let st = self.paired.get_mut(&pid).unwrap();
+                                st.settings_attempts = st.settings_attempts.saturating_add(1);
+                                if st.settings_attempts >= MAX_SETTINGS_ATTEMPTS {
+                                    st.settings_loaded = true;
+                                } else {
+                                    st.settings_retry.schedule_failure(now);
+                                }
                                 return;
                             }
                             None
@@ -796,34 +872,59 @@ impl<B: HidEnumerator + 'static> RogOmniDriver<B> {
             }};
         }
 
-        // 1. Booster capability (never guess false on error — see review #3)
-        let booster = query_opt!(mouse_booster_request(), 2)
-            .as_deref()
-            .and_then(decode_mouse_booster);
+        // Only query fields that are still missing (never re-poll already-known values — #2).
+        let booster = if need_booster {
+            query_opt!(mouse_booster_request(), 2)
+                .as_deref()
+                .and_then(decode_mouse_booster)
+        } else {
+            None
+        };
 
-        // 2. Active DPI profile (03 12 00; see review #9)
-        let active_profile = query_opt!(mouse_profile_request(), 3)
-            .as_deref()
-            .and_then(decode_mouse_active_dpi_profile);
+        let active_profile = if need_profile {
+            query_opt!(mouse_profile_request(), 3)
+                .as_deref()
+                .and_then(decode_mouse_active_dpi_profile)
+        } else {
+            None
+        };
 
-        let st_booster = booster.or(self.paired[&pid].booster);
+        let st_booster = booster.or(existing_booster);
 
-        // 3. Polling rate (strict 4-byte header match per G-Helper)
-        let polling_rate = query_opt!(mouse_polling_rate_request(), 4)
-            .as_deref()
-            .and_then(|b| decode_mouse_polling_rate(b, st_booster));
+        let polling_rate = if need_rate {
+            query_opt!(mouse_polling_rate_request(), 4)
+                .as_deref()
+                .and_then(|b| decode_mouse_polling_rate(b, st_booster))
+        } else {
+            None
+        };
 
-        // 4. DPI profiles (strict 4-byte header match per G-Helper)
-        let dpi_profiles = query_opt!(mouse_dpi_request(), 4)
-            .as_deref()
-            .and_then(decode_mouse_dpi_profiles);
+        let dpi_profiles = if need_dpi {
+            query_opt!(mouse_dpi_request(), 4)
+                .as_deref()
+                .and_then(decode_mouse_dpi_profiles)
+        } else {
+            None
+        };
 
-        // 5. Logo RGB lighting (3-byte header match per G-Helper)
-        let lighting = query_opt!(mouse_lighting_request(), 3)
-            .as_deref()
-            .and_then(decode_mouse_lighting);
+        // Never send 03 12 03 00 in read-only mode (removed from production allowlist — #2).
+        let lighting = if need_lighting {
+            #[cfg(test)]
+            {
+                query_opt!(protocol::mouse_lighting_request(), 3)
+                    .as_deref()
+                    .and_then(protocol::decode_mouse_lighting)
+            }
+            #[cfg(not(test))]
+            {
+                None
+            }
+        } else {
+            None
+        };
 
         let st = self.paired.get_mut(&pid).expect("pid present");
+        st.settings_attempts = st.settings_attempts.saturating_add(1);
         if booster.is_some() {
             st.booster = booster;
         }
@@ -844,7 +945,8 @@ impl<B: HidEnumerator + 'static> RogOmniDriver<B> {
             && st.active_dpi_profile.is_some()
             && st.polling_rate.is_some()
             && st.dpi_profiles.is_some();
-        if complete {
+        if complete || st.settings_attempts >= MAX_SETTINGS_ATTEMPTS {
+            // Cap retries at MAX_SETTINGS_ATTEMPTS per online session; retries on wake or reapply() (#2).
             st.settings_loaded = true;
             st.settings_retry.reset_due();
         } else {
@@ -1132,9 +1234,14 @@ impl<B: HidEnumerator + 'static> DeviceDriver for RogOmniDriver<B> {
 
     fn start(&mut self) -> Result<(), String> {
         let deadline = Instant::now() + self.job_budget;
-        self.try_reopen_missing(Instant::now(), false);
+        self.try_reopen_missing(Instant::now(), false, Some(deadline));
         self.refresh_pairs(deadline)?;
-        self.poll_due_devices(true, deadline)
+        self.poll_due_devices(true, deadline)?;
+        if let Some(err) = self.missing_paired_handle_error() {
+            self.last_ok = false;
+            return Err(err);
+        }
+        Ok(())
     }
 
     fn controls(&self) -> Vec<Control> {
@@ -1214,11 +1321,16 @@ impl<B: HidEnumerator + 'static> DeviceDriver for RogOmniDriver<B> {
     fn tick(&mut self) -> Result<(), String> {
         let now = Instant::now();
         let deadline = now + self.job_budget;
-        self.try_reopen_missing(now, false);
+        self.try_reopen_missing(now, false, Some(deadline));
         if self.pair_retry.is_due(now) {
             self.refresh_pairs(deadline)?;
         }
-        self.poll_due_devices(false, deadline)
+        self.poll_due_devices(false, deadline)?;
+        if let Some(err) = self.missing_paired_handle_error() {
+            self.last_ok = false;
+            return Err(err);
+        }
+        Ok(())
     }
 
     fn set(&mut self, _control: ControlId, _value: ControlValue) -> Result<(), String> {
@@ -1257,12 +1369,18 @@ impl<B: HidEnumerator + 'static> DeviceDriver for RogOmniDriver<B> {
     }
 
     fn reapply(&mut self) -> Result<(), String> {
-        // After system resume: reopen all 3 handles cleanly, refresh pair list, re-read once.
+        // After system resume: replace stale handles (respecting job deadline between opens),
+        // refresh pair list, and re-read battery + settings once (#4).
         let now = Instant::now();
         let deadline = now + self.job_budget;
-        self.reopen_all_handles(now);
+        self.reopen_all_handles(now, deadline);
         self.refresh_pairs(deadline)?;
-        self.poll_due_devices(true, deadline)
+        self.poll_due_devices(true, deadline)?;
+        if let Some(err) = self.missing_paired_handle_error() {
+            self.last_ok = false;
+            return Err(err);
+        }
+        Ok(())
     }
 }
 
@@ -1461,6 +1579,7 @@ mod tests {
             writes_enabled,
             paired: BTreeMap::new(),
             last_unknown_pids: Vec::new(),
+            empty_pair_confirmations: 0,
             pair_retry: RetryBackoff::new(TEST_RETRY_STEPS),
             pair_interval: PAIR_POLL_INTERVAL,
             online_battery_interval: BATTERY_POLL_ONLINE,
@@ -1513,6 +1632,7 @@ mod tests {
         active_profile: u8,
         rate_byte: u8,
         dpis: [i64; 4],
+        include_lighting: bool,
     ) {
         let mut g = s.lock().unwrap();
         let mut b = frame(&[0x03, 0x7D, 0x20, 0x02]);
@@ -1536,13 +1656,15 @@ mod tests {
         }
         g.reads.push_back(Ok(d));
 
-        let mut rgb = frame(&[0x03, 0x12, 0x03, 0x00]);
-        rgb[5] = 0x00;
-        rgb[6] = 65;
-        rgb[7] = 0x3E;
-        rgb[8] = 0xCF;
-        rgb[9] = 0x8E;
-        g.reads.push_back(Ok(rgb));
+        if include_lighting {
+            let mut rgb = frame(&[0x03, 0x12, 0x03, 0x00]);
+            rgb[5] = 0x00;
+            rgb[6] = 65;
+            rgb[7] = 0x3E;
+            rgb[8] = 0xCF;
+            rgb[9] = 0x8E;
+            g.reads.push_back(Ok(rgb));
+        }
     }
 
     #[test]
@@ -1745,14 +1867,30 @@ mod tests {
         );
         assert!(!st.settings_loaded, "incomplete settings MUST retry later");
 
-        // Retry succeeds with Booster = true -> decodes 4000 Hz correctly!
+        // Retry succeeds with Booster = true -> ONLY missing fields are queried (profile already known).
         driver
             .paired
             .get_mut(&PID_KERIS_II_ACE_A)
             .unwrap()
             .settings_retry
             .reset_due();
-        push_mouse_settings(&s3, true, 2, 0x53, [400, 800, 1600, 3200]);
+        {
+            let mut g = s3.lock().unwrap();
+            let mut b = frame(&[0x03, 0x7D, 0x20, 0x02]);
+            b[5] = 1;
+            g.reads.push_back(Ok(b));
+            let mut pr = frame(&[0x03, 0x12, 0x04, 0x00]);
+            pr[13] = 0x53;
+            g.reads.push_back(Ok(pr));
+            let mut d = frame(&[0x03, 0x12, 0x04, 0x02]);
+            for (i, v) in [400i64, 800, 1600, 3200].iter().enumerate() {
+                let raw = ((v - 50) / 50) as u16;
+                let [lo, hi] = raw.to_le_bytes();
+                d[5 + i * 4] = lo;
+                d[5 + i * 4 + 1] = hi;
+            }
+            g.reads.push_back(Ok(d));
+        }
         driver.tick().unwrap();
         let st = &driver.paired[&PID_KERIS_II_ACE_A];
         assert_eq!(st.booster, Some(true));
@@ -1873,14 +2011,14 @@ mod tests {
             .unwrap()
             .reads
             .push_back(Ok(mouse_power_frame(45, false, 1, 10)));
-        push_mouse_settings(&s3, false, 1, 0x03, [400, 800, 1600, 3200]);
+        push_mouse_settings(&s3, false, 1, 0x03, [400, 800, 1600, 3200], false);
         driver.start().unwrap();
         assert_eq!(
             driver.paired[&PID_KERIS_II_ACE_A].dpi_profiles,
             Some(vec![400, 800, 1600, 3200])
         );
 
-        // Unpair clears all stale config fields (#13).
+        // Unpair requires 2 consecutive replies without mouse PID (single empty reply keeps it — #5).
         driver.pair_retry.reset_due();
         s1.lock()
             .unwrap()
@@ -1907,7 +2045,7 @@ mod tests {
             .unwrap()
             .reads
             .push_back(Ok(mouse_power_frame(44, false, 1, 10)));
-        push_mouse_settings(&s3, false, 1, 0x03, [800, 1600, 3200, 6400]);
+        push_mouse_settings(&s3, false, 1, 0x03, [800, 1600, 3200, 6400], false);
         driver.reapply().unwrap();
         assert!(driver.col_pairs.is_some());
         assert!(driver.col_kb.is_some());
@@ -1939,7 +2077,7 @@ mod tests {
             .unwrap()
             .reads
             .push_back(Ok(mouse_power_frame(50, false, 3, 20)));
-        push_mouse_settings(&s3, true, 2, 0x03, [400, 800, 1600, 3200]);
+        push_mouse_settings(&s3, true, 2, 0x03, [400, 800, 1600, 3200], true);
         driver.start().unwrap();
 
         let kb_id = DeviceId::Id(driver.stable_id.child("pid-1a85"));
@@ -2106,7 +2244,7 @@ mod tests {
             .unwrap()
             .reads
             .push_back(Ok(mouse_power_frame(66, false, 3, 20)));
-        push_mouse_settings(&s3, true, 1, 0x53, [400, 800, 1600, 3200]);
+        push_mouse_settings(&s3, true, 1, 0x53, [400, 800, 1600, 3200], false);
 
         driver.start().unwrap();
         let st = &driver.paired[&PID_KERIS_II_ACE_A];
@@ -2121,5 +2259,402 @@ mod tests {
             st.settings_retry.remaining(Instant::now()) <= Duration::from_millis(150),
             "deferred settings should run on the next tick shortly after start()"
         );
+    }
+
+    #[test]
+    fn round3_reg1_missing_kb_handle_surfaces_error_and_degrades_battery_after_3() {
+        let bus = FakeHid::default();
+        let cols = sample_collections();
+        let s1 = bus.add(cols[0].clone());
+        let s2 = bus.add(cols[1].clone());
+        let s3 = bus.add(cols[2].clone());
+        let mut driver = make_driver(bus.clone(), &cols, false, false);
+
+        // Initial read succeeds for both KB (82%) and mouse (54%).
+        s1.lock()
+            .unwrap()
+            .reads
+            .push_back(Ok(pair_frame(&[PID_AZOTH, PID_KERIS_II_ACE_A])));
+        s2.lock()
+            .unwrap()
+            .reads
+            .push_back(Ok(kb_power_frame(82, false, 3)));
+        s3.lock()
+            .unwrap()
+            .reads
+            .push_back(Ok(mouse_power_frame(54, false, 3, 20)));
+        push_mouse_settings(&s3, false, 1, 0x03, [400, 800, 1600, 3200], false);
+        driver.start().unwrap();
+        assert!(driver.clear_error());
+
+        // col01 timeout/malformed MUST keep last_ok = false (#1b).
+        driver.pair_retry.reset_due();
+        assert!(driver.tick().is_err());
+        assert!(!driver.clear_error());
+
+        // col02 removed / locked: missing handle surfaces error, mouse still reads, KB drops to Unreadable after 3!
+        bus.remove(PATH_COL2);
+        driver.col_kb = None;
+        driver.pair_retry.reset_due();
+        s1.lock()
+            .unwrap()
+            .reads
+            .push_back(Ok(pair_frame(&[PID_AZOTH, PID_KERIS_II_ACE_A])));
+        s3.lock()
+            .unwrap()
+            .reads
+            .push_back(Ok(mouse_power_frame(53, false, 3, 20)));
+        driver
+            .paired
+            .get_mut(&PID_KERIS_II_ACE_A)
+            .unwrap()
+            .battery_retry
+            .reset_due();
+        for _ in 0..MAX_CONSECUTIVE_TIMEOUTS {
+            driver
+                .paired
+                .get_mut(&PID_AZOTH)
+                .unwrap()
+                .battery_retry
+                .reset_due();
+            assert!(driver.tick().is_err());
+            assert!(!driver.clear_error());
+        }
+        assert_eq!(driver.paired[&PID_AZOTH].battery_pct, None);
+        assert_eq!(driver.paired[&PID_KERIS_II_ACE_A].battery_pct, Some(53));
+    }
+
+    #[test]
+    fn round3_reg2_settings_retry_only_missing_caps_at_3_and_skips_rgb_read_only() {
+        let bus = FakeHid::default();
+        let cols = sample_collections();
+        let s1 = bus.add(cols[0].clone());
+        let s3 = bus.add(cols[2].clone());
+        let mut driver = make_driver(bus, &cols, false, false);
+
+        s1.lock()
+            .unwrap()
+            .reads
+            .push_back(Ok(pair_frame(&[PID_KERIS_II_ACE_A])));
+        s3.lock()
+            .unwrap()
+            .reads
+            .push_back(Ok(mouse_power_frame(70, false, 3, 20)));
+        // Booster fails (timeout); profile, rate (1000 Hz, high nibble 0), and DPI succeed.
+        {
+            let mut g = s3.lock().unwrap();
+            g.reads.push_back(Err(HidError::Timeout));
+            let mut prof = frame(&[0x03, 0x12, 0x00, 0x00]);
+            prof[12] = 1;
+            g.reads.push_back(Ok(prof));
+            let mut pr = frame(&[0x03, 0x12, 0x04, 0x00]);
+            pr[13] = 0x03;
+            g.reads.push_back(Ok(pr));
+            let mut d = frame(&[0x03, 0x12, 0x04, 0x02]);
+            for (i, v) in [400i64, 800, 1600, 3200].iter().enumerate() {
+                let raw = ((v - 50) / 50) as u16;
+                let [lo, hi] = raw.to_le_bytes();
+                d[5 + i * 4] = lo;
+                d[5 + i * 4 + 1] = hi;
+            }
+            g.reads.push_back(Ok(d));
+        }
+        driver.start().unwrap();
+        // Read-only mode MUST NEVER send 03 12 03 00.
+        assert!(
+            s3.lock()
+                .unwrap()
+                .writes
+                .iter()
+                .all(|w| w[..3] != [0x03, 0x12, 0x03])
+        );
+        assert_eq!(driver.paired[&PID_KERIS_II_ACE_A].settings_attempts, 1);
+
+        // Next 2 retries ONLY send Booster (03 7D 20 02), NOT profile/rate/DPI again, then stop!
+        let before = s3.lock().unwrap().writes.len();
+        for _ in 0..2 {
+            driver
+                .paired
+                .get_mut(&PID_KERIS_II_ACE_A)
+                .unwrap()
+                .settings_retry
+                .reset_due();
+            driver.tick().unwrap();
+        }
+        let added = s3.lock().unwrap().writes[before..].to_vec();
+        assert_eq!(added.len(), 2);
+        assert!(added.iter().all(|w| w[..4] == [0x03, 0x7D, 0x20, 0x02]));
+        assert!(driver.paired[&PID_KERIS_II_ACE_A].settings_loaded);
+
+        // 4th tick MUST send nothing for settings.
+        let before4 = s3.lock().unwrap().writes.len();
+        driver.tick().unwrap();
+        assert_eq!(s3.lock().unwrap().writes.len(), before4);
+
+        // Production COL3_READ_ONLY_RULES MUST NOT contain 03 12 03 00.
+        assert!(
+            COL3_READ_ONLY_RULES
+                .iter()
+                .all(|r| r.prefix != [0x03, 0x12, 0x03, 0x00])
+        );
+    }
+
+    #[test]
+    fn round3_reg4_reapply_respects_deadline_between_opens() {
+        let bus = FakeHid::default();
+        let cols = sample_collections();
+        for c in &cols {
+            bus.add(c.clone());
+        }
+        let mut driver = make_driver(bus, &cols, false, false);
+        assert!(driver.col_pairs.is_some());
+        let expired = Instant::now() - Duration::from_millis(1);
+        driver.reopen_all_handles(Instant::now(), expired);
+        // Expired deadline defers reopening to the next tick() instead of blocking synchronously.
+        assert!(driver.col_pairs.is_none());
+        assert!(driver.col_kb.is_none());
+        assert!(driver.col_mouse.is_none());
+
+        driver.try_reopen_missing(Instant::now(), false, Some(Instant::now() + JOB_BUDGET));
+        assert!(driver.col_pairs.is_some());
+        assert!(driver.col_kb.is_some());
+        assert!(driver.col_mouse.is_some());
+    }
+
+    #[test]
+    fn round3_reg5_empty_pair_list_requires_two_consecutive_reads_before_unpair() {
+        let bus = FakeHid::default();
+        let cols = sample_collections();
+        let s1 = bus.add(cols[0].clone());
+        let s2 = bus.add(cols[1].clone());
+        let s3 = bus.add(cols[2].clone());
+        let mut driver = make_driver(bus, &cols, false, false);
+
+        s1.lock()
+            .unwrap()
+            .reads
+            .push_back(Ok(pair_frame(&[PID_AZOTH, PID_KERIS_II_ACE_A])));
+        s2.lock()
+            .unwrap()
+            .reads
+            .push_back(Ok(kb_power_frame(80, false, 3)));
+        s3.lock()
+            .unwrap()
+            .reads
+            .push_back(Ok(mouse_power_frame(60, false, 3, 20)));
+        push_mouse_settings(&s3, false, 1, 0x03, [400, 800, 1600, 3200], false);
+        driver.start().unwrap();
+
+        // First empty pair list (e.g. rogue Armoury Crate frame 01 A0 xx yy) MUST keep devices!
+        driver.pair_retry.reset_due();
+        s1.lock()
+            .unwrap()
+            .reads
+            .push_back(Ok(frame(&[0x01, 0xA0, 0x05, 0x01])));
+        driver.tick().unwrap();
+        assert!(!driver.paired[&PID_AZOTH].unpaired);
+        assert!(!driver.paired[&PID_KERIS_II_ACE_A].unpaired);
+
+        // Second consecutive empty pair list confirms and unpairs both cleanly.
+        driver.pair_retry.reset_due();
+        s1.lock().unwrap().reads.push_back(Ok(pair_frame(&[])));
+        driver.tick().unwrap();
+        assert!(driver.paired[&PID_AZOTH].unpaired);
+        assert!(driver.paired[&PID_KERIS_II_ACE_A].unpaired);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "reads real ROG Omni Receiver (0B05:1ACE) only when SYSVANE_HW_READ=1"]
+    fn hw_probe_read_only() {
+        if std::env::var("SYSVANE_HW_READ").as_deref() != Ok("1") {
+            eprintln!("skipped: set SYSVANE_HW_READ=1 to run");
+            return;
+        }
+        let step = std::env::var("SYSVANE_HW_STEP").unwrap_or_else(|_| "0".into());
+        if step != "0" && step != "1" {
+            panic!("invalid SYSVANE_HW_STEP={step:?} (expected \"0\" or \"1\")");
+        }
+
+        let bus = crate::modules::hid::WinHid;
+        let found = bus
+            .list_filtered(&[(RECEIVER_VID, RECEIVER_PID)])
+            .expect("list_filtered failed");
+
+        let find_one = |spec: &DeviceSpec, col: u8, page: u16| -> Option<HidDeviceInfo> {
+            found
+                .iter()
+                .find(|c| spec.match_rule.matches_hid(c) && is_vendor_collection(c, col, page))
+                .cloned()
+        };
+        let col1 = find_one(&SPEC_COL1_PAIRS, 1, COL_PAIRS_USAGE_PAGE);
+        let col2 = find_one(&SPEC_COL2_KEYBOARD, 2, COL_KEYBOARD_USAGE_PAGE);
+        let col3 = find_one(&SPEC_COL3_MOUSE, 3, COL_MOUSE_USAGE_PAGE);
+
+        let mut matched_count = 0usize;
+        for (label, item) in [("col01", &col1), ("col02", &col2), ("col03", &col3)] {
+            if let Some(c) = item {
+                matched_count += 1;
+                // Intentionally omit serial, ContainerId, and device path from stdout.
+                println!(
+                    "{label}: interface={:?} usage_page=0x{:04X} usage=0x{:04X} in_len={} out_len={} feat_len={}",
+                    c.interface,
+                    c.usage_page,
+                    c.usage,
+                    c.input_report_len,
+                    c.output_report_len,
+                    c.feature_report_len
+                );
+            } else {
+                println!("{label}: missing");
+            }
+        }
+        assert_eq!(
+            matched_count, 3,
+            "expected exactly 3 matching MI_02 collections"
+        );
+
+        if step == "0" {
+            println!("step=0 complete (0 bytes sent)");
+            return;
+        }
+
+        fn fmt_hex_16(bytes: &[u8], mask_pair_extra: bool) -> String {
+            bytes
+                .iter()
+                .take(16)
+                .enumerate()
+                .map(|(i, b)| {
+                    // Mask undocumented slot bytes [2..=3] of each 4-byte pair slot starting at [5].
+                    if mask_pair_extra && i >= 5 && ((i - 5) % 4 >= 2) {
+                        "**".to_owned()
+                    } else {
+                        format!("{b:02X}")
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(" ")
+        }
+
+        // 1. Pair list (col01) — sent ONCE.
+        let mut h1 = open_logged(&bus, col1.as_ref().unwrap(), &SPEC_COL1_PAIRS, "col01")
+            .expect("open col01 failed");
+        let pair_req = pairs_request();
+        let pids = match query_matching(&mut h1, &pair_req, 2, QUERY_BUDGET, true) {
+            Ok(Some(raw)) => {
+                println!(
+                    "pairs raw[..16]=[{}] decoded={:?}",
+                    fmt_hex_16(&raw, true),
+                    decode_pairs(&raw)
+                );
+                decode_pairs(&raw).unwrap_or_default()
+            }
+            Ok(None) => {
+                println!("pairs: timeout/empty");
+                Vec::new()
+            }
+            Err(e) => {
+                println!("pairs: error={e}");
+                Vec::new()
+            }
+        };
+
+        // 2. Keyboard power (col02) — ONLY if Azoth is paired; sent ONCE.
+        if pids.contains(&PID_AZOTH) {
+            match open_logged(&bus, col2.as_ref().unwrap(), &SPEC_COL2_KEYBOARD, "col02") {
+                Ok(mut h2) => {
+                    match query_matching(&mut h2, &keyboard_power_request(), 3, QUERY_BUDGET, true)
+                    {
+                        Ok(Some(raw)) => println!(
+                            "kb_power raw[..16]=[{}] decoded={:?}",
+                            fmt_hex_16(&raw, false),
+                            decode_keyboard_power(&raw)
+                        ),
+                        Ok(None) => println!("kb_power: timeout/empty"),
+                        Err(e) => println!("kb_power: error={e}"),
+                    }
+                }
+                Err(e) => println!("col02 open error={e}"),
+            }
+        } else {
+            println!("kb_power: skipped (Azoth 0x1A85 not in pair list)");
+        }
+
+        // 3. Mouse queries (col03) — ONLY if Keris II Ace is paired; each allowlisted command ONCE.
+        if pids.contains(&PID_KERIS_II_ACE_A) || pids.contains(&PID_KERIS_II_ACE_B) {
+            match open_logged(&bus, col3.as_ref().unwrap(), &SPEC_COL3_MOUSE, "col03") {
+                Ok(mut h3) => {
+                    match query_matching(&mut h3, &mouse_power_request(), 3, QUERY_BUDGET, true) {
+                        Ok(Some(raw)) => println!(
+                            "mouse_power raw[..16]=[{}] decoded={:?}",
+                            fmt_hex_16(&raw, false),
+                            decode_mouse_power(&raw)
+                        ),
+                        Ok(None) => println!("mouse_power: timeout/empty"),
+                        Err(e) => println!("mouse_power: error={e}"),
+                    }
+                    match query_matching(&mut h3, &mouse_profile_request(), 3, QUERY_BUDGET, true) {
+                        Ok(Some(raw)) => println!(
+                            "mouse_profile raw[..16]=[{}] decoded={:?}",
+                            fmt_hex_16(&raw, false),
+                            decode_mouse_active_dpi_profile(&raw)
+                        ),
+                        Ok(None) => println!("mouse_profile: timeout/empty"),
+                        Err(e) => println!("mouse_profile: error={e}"),
+                    }
+                    let booster = match query_matching(
+                        &mut h3,
+                        &mouse_booster_request(),
+                        2,
+                        QUERY_BUDGET,
+                        true,
+                    ) {
+                        Ok(Some(raw)) => {
+                            let d = decode_mouse_booster(&raw);
+                            println!(
+                                "mouse_booster raw[..16]=[{}] decoded={d:?}",
+                                fmt_hex_16(&raw, false)
+                            );
+                            d
+                        }
+                        Ok(None) => {
+                            println!("mouse_booster: timeout/empty");
+                            None
+                        }
+                        Err(e) => {
+                            println!("mouse_booster: error={e}");
+                            None
+                        }
+                    };
+                    match query_matching(
+                        &mut h3,
+                        &mouse_polling_rate_request(),
+                        4,
+                        QUERY_BUDGET,
+                        true,
+                    ) {
+                        Ok(Some(raw)) => println!(
+                            "mouse_polling raw[..16]=[{}] decoded={:?}",
+                            fmt_hex_16(&raw, false),
+                            decode_mouse_polling_rate(&raw, booster)
+                        ),
+                        Ok(None) => println!("mouse_polling: timeout/empty"),
+                        Err(e) => println!("mouse_polling: error={e}"),
+                    }
+                    match query_matching(&mut h3, &mouse_dpi_request(), 4, QUERY_BUDGET, true) {
+                        Ok(Some(raw)) => println!(
+                            "mouse_dpi raw[..16]=[{}] decoded={:?}",
+                            fmt_hex_16(&raw, false),
+                            decode_mouse_dpi_profiles(&raw)
+                        ),
+                        Ok(None) => println!("mouse_dpi: timeout/empty"),
+                        Err(e) => println!("mouse_dpi: error={e}"),
+                    }
+                }
+                Err(e) => println!("col03 open error={e}"),
+            }
+        } else {
+            println!("mouse_queries: skipped (Keris II Ace not in pair list)");
+        }
     }
 }
