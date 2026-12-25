@@ -41,6 +41,39 @@ const SYSTEM: &str = "S-1-5-18";
 const ADMINISTRATORS: &str = "S-1-5-32-544";
 /// P: no inheritance from ProgramData. SY and BA full; BU read and execute, for the UI to read the preview.
 const LOCKED: &str = "D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)";
+/// Explicit Administrators owner (`O:BA`) for folders created by the elevated core so policy defaults cannot drift.
+const LOCKED_NEW: &str = "O:BAD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)";
+const QUARANTINE_MARKER: &str = "quarantined.txt";
+/// Only trust violations inside `root` may trigger quarantine; IO/disk/limit errors never do.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum TrustError {
+    Untrusted(String),
+    Other(String),
+}
+
+impl TrustError {
+    fn message(self) -> String {
+        match self {
+            Self::Untrusted(m) | Self::Other(m) => m,
+        }
+    }
+}
+
+fn is_trusted_sid(sid: &str) -> bool {
+    matches!(sid, SYSTEM | ADMINISTRATORS)
+}
+
+/// Exact format `SysVane.untrusted-yyyyMMdd-HHmmss`.
+fn valid_quarantine_name(name: &str) -> bool {
+    let Some(rest) = name.strip_prefix("SysVane.untrusted-") else {
+        return false;
+    };
+    let b = rest.as_bytes();
+    b.len() == 15
+        && b[8] == b'-'
+        && b[..8].iter().all(u8::is_ascii_digit)
+        && b[9..].iter().all(u8::is_ascii_digit)
+}
 /// The folders under `SysVane` the core uses, parents first.
 pub const FOLDERS: [&str; 7] = [
     "config",
@@ -114,26 +147,85 @@ pub fn data_dir() -> PathBuf {
 
 /// Makes the whole data folder trusted, quarantining an untrusted `%ProgramData%\SysVane` once when
 /// elevated, or keeps why not in `refusal`. Called before the log or any settings are opened.
+/// Consumes any persisted quarantine marker left by `--register-task`.
 pub fn prepare_data() {
+    prepare_data_with_marker(true);
+}
+
+/// Same as `prepare_data`, but keeps the persisted quarantine marker so the core displays it once
+/// after `--register-task` exits (used by the installer / repair flow).
+pub fn prepare_data_keep_marker() {
+    prepare_data_with_marker(false);
+}
+
+fn write_quarantine_marker(root: &Path, name: &str) {
+    use std::io::Write;
+    if !valid_quarantine_name(name) {
+        return;
+    }
+    let path = root.join("config").join(QUARANTINE_MARKER);
+    let _ = std::fs::remove_file(&path);
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)
+    {
+        let _ = f.write_all(name.as_bytes());
+    }
+}
+
+fn consume_quarantine_marker(root: &Path, trusted: impl Fn(&Path) -> bool) -> Option<String> {
+    let path = root.join("config").join(QUARANTINE_MARKER);
+    if !trusted(&path) {
+        return None;
+    }
+    let text = std::fs::read_to_string(&path).ok()?;
+    let _ = std::fs::remove_file(&path);
+    let trimmed = text.trim();
+    valid_quarantine_name(trimmed).then(|| trimmed.to_owned())
+}
+
+fn prepare_data_with_marker(consume_marker: bool) {
     let elevated = is_elevated();
-    let result = if elevated {
+    let (root_for_marker, result) = if elevated {
         match program_data_dir() {
             Ok(pd) => {
                 let root = pd.join("SysVane");
                 let stamp = stamp_compact(SystemTime::now());
-                prepare_with_quarantine(&root, &FOLDERS, true, &QUARANTINE_TRIED, &stamp, Some(&pd))
+                let res = prepare_with_quarantine(
+                    &root,
+                    &FOLDERS,
+                    true,
+                    &QUARANTINE_TRIED,
+                    &stamp,
+                    Some(&pd),
+                );
+                (Some(root), res)
             }
-            Err(e) => Err(e),
+            Err(e) => (None, Err(e)),
         }
     } else {
-        prepare_for(&data_dir(), &FOLDERS, false).map(|()| None)
+        (
+            None,
+            prepare_for(&data_dir(), &FOLDERS, false).map(|()| None),
+        )
     };
     match result {
         Ok(moved) => {
             if let Ok(mut r) = REFUSAL.lock() {
                 *r = None;
             }
-            if let Some(name) = moved
+            let shown = if let Some(name) = moved {
+                if !consume_marker && let Some(root) = &root_for_marker {
+                    write_quarantine_marker(root, &name);
+                }
+                Some(name)
+            } else if consume_marker && let Some(root) = &root_for_marker {
+                consume_quarantine_marker(root, trusted_file)
+            } else {
+                None
+            };
+            if let Some(name) = shown
                 && let Ok(mut q) = QUARANTINED.lock()
             {
                 *q = Some(name);
@@ -173,8 +265,11 @@ fn rename_no_replace(src: &Path, dst: &Path) -> Result<(), String> {
     let dst_utf16: Vec<u16> = dst.to_string_lossy().encode_utf16().collect();
     let name_offset = std::mem::offset_of!(FILE_RENAME_INFO, FileName);
     let name_bytes = dst_utf16.len() * 2;
-    let total_bytes = (name_offset + name_bytes).max(size_of::<FILE_RENAME_INFO>());
-    // 8-byte aligned buffer for `FILE_RENAME_INFO`; zero-initialized so ReplaceIfExists = FALSE and RootDirectory = NULL.
+    // Always include room for a trailing UTF-16 NUL: without it, when `name_offset + name_bytes`
+    // is a multiple of 8, Win32 `FileRenameInfo` can read adjacent heap bytes into the new name.
+    let total_bytes = (name_offset + name_bytes + 2).max(size_of::<FILE_RENAME_INFO>());
+    // 8-byte aligned buffer for `FILE_RENAME_INFO`; zero-initialized so ReplaceIfExists = FALSE,
+    // RootDirectory = NULL, and the trailing UTF-16 NUL is guaranteed to be zero.
     let mut aligned = vec![0u64; total_bytes.div_ceil(8)];
     let info = aligned.as_mut_ptr().cast::<FILE_RENAME_INFO>();
     let ok = unsafe {
@@ -220,7 +315,7 @@ fn prepare_with_quarantine(
         tried,
         stamp,
         expected_parent,
-        |p| matches!(owner(p).as_deref(), Some(SYSTEM | ADMINISTRATORS)),
+        is_trusted_sid,
         &create_locked,
         || {},
     )
@@ -234,13 +329,16 @@ fn prepare_with_quarantine_inner(
     tried: &AtomicBool,
     stamp: &str,
     expected_parent: Option<&Path>,
-    owner_ok: impl Fn(&Path) -> bool,
+    owner_ok: impl Fn(&str) -> bool,
     create_dir: &dyn Fn(&Path) -> Result<(), String>,
     after_rename: impl FnOnce(),
 ) -> Result<Option<String>, String> {
+    // Only trust violations (link, non-folder, or untrusted owner inside `root`) may trigger quarantine.
+    // IO, disk full, permission, parent, and depth/entry-limit errors default to refusing in place.
     let first = match prepare_for_with(root, folders, elevated, &owner_ok, create_dir) {
         Ok(()) => return Ok(None),
-        Err(e) => e,
+        Err(TrustError::Other(e)) => return Err(e),
+        Err(TrustError::Untrusted(e)) => e,
     };
     if !elevated || tried.swap(true, Ordering::SeqCst) {
         return Err(first);
@@ -275,7 +373,7 @@ fn prepare_with_quarantine_inner(
     create_dir(root).map_err(|e| format!("{first} ({e})"))?;
     // Re-verify the fresh folder and create its locked subfolders from scratch.
     prepare_for_with(root, folders, elevated, &owner_ok, create_dir)
-        .map_err(|e| format!("{first} ({e})"))?;
+        .map_err(|e| format!("{first} ({})", e.message()))?;
     Ok(Some(backup_name))
 }
 
@@ -287,24 +385,22 @@ pub fn prepare(root: &Path, folders: &[&str]) -> Result<(), String> {
 }
 
 pub fn prepare_for(root: &Path, folders: &[&str], elevated: bool) -> Result<(), String> {
-    prepare_for_with(
-        root,
-        folders,
-        elevated,
-        |p| matches!(owner(p).as_deref(), Some(SYSTEM | ADMINISTRATORS)),
-        &create_locked,
-    )
+    prepare_for_with(root, folders, elevated, is_trusted_sid, &create_locked)
+        .map_err(TrustError::message)
 }
 
 fn prepare_for_with(
     root: &Path,
     folders: &[&str],
     elevated: bool,
-    owner_ok: impl Fn(&Path) -> bool,
+    owner_ok: impl Fn(&str) -> bool,
     create_dir: &dyn Fn(&Path) -> Result<(), String>,
-) -> Result<(), String> {
-    let parent = root.parent().ok_or("the data folder has no parent")?;
-    check_for_with(parent, elevated, &owner_ok)?;
+) -> Result<(), TrustError> {
+    let parent = root
+        .parent()
+        .ok_or_else(|| TrustError::Other("the data folder has no parent".into()))?;
+    // A bad parent is never quarantined.
+    check_for_with(parent, elevated, &owner_ok).map_err(|e| TrustError::Other(e.message()))?;
     ensure_for_with(root, elevated, &owner_ok, create_dir)?;
     for f in folders {
         let p = root.join(f);
@@ -319,18 +415,19 @@ fn prepare_for_with(
 fn ensure_for_with(
     path: &Path,
     elevated: bool,
-    owner_ok: impl Fn(&Path) -> bool,
+    owner_ok: impl Fn(&str) -> bool,
     create_dir: &dyn Fn(&Path) -> Result<(), String>,
-) -> Result<(), String> {
+) -> Result<(), TrustError> {
     match std::fs::symlink_metadata(path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             if elevated {
-                create_dir(path)?;
+                create_dir(path).map_err(TrustError::Other)?;
             } else {
-                std::fs::create_dir(path).map_err(|e| format!("{}: {e}", path.display()))?;
+                std::fs::create_dir(path)
+                    .map_err(|e| TrustError::Other(format!("{}: {e}", path.display())))?;
             }
         }
-        Err(e) => return Err(format!("{}: {e}", path.display())),
+        Err(e) => return Err(TrustError::Other(format!("{}: {e}", path.display()))),
         Ok(_) => {}
     }
     check_for_with(path, elevated, owner_ok)
@@ -340,15 +437,19 @@ fn ensure_for_with(
 fn check_for_with(
     path: &Path,
     elevated: bool,
-    owner_ok: impl Fn(&Path) -> bool,
-) -> Result<(), String> {
-    let m = std::fs::symlink_metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    owner_ok: impl Fn(&str) -> bool,
+) -> Result<(), TrustError> {
+    let m = std::fs::symlink_metadata(path)
+        .map_err(|e| TrustError::Other(format!("{}: {e}", path.display())))?;
     if !m.is_dir() || m.file_attributes() & REPARSE_POINT != 0 {
-        return Err(format!("{} is a link or not a folder", path.display()));
+        return Err(TrustError::Untrusted(format!(
+            "{} is a link or not a folder",
+            path.display()
+        )));
     }
     // Unelevated (a dev run) there is no privilege boundary to defend, so only links are refused.
-    if elevated && !owner_ok(path) {
-        return Err(ownership_error(path));
+    if elevated && !owner(path).as_deref().is_some_and(owner_ok) {
+        return Err(TrustError::Untrusted(ownership_error(path)));
     }
     Ok(())
 }
@@ -359,24 +460,34 @@ fn walk_with(
     elevated: bool,
     depth: u32,
     seen: &mut usize,
-    owner_ok: &dyn Fn(&Path) -> bool,
-) -> Result<(), String> {
+    owner_ok: &dyn Fn(&str) -> bool,
+) -> Result<(), TrustError> {
     if depth > MAX_DEPTH {
-        return Err(format!("{} is nested too deep", dir.display()));
+        return Err(TrustError::Other(format!(
+            "{} is nested too deep",
+            dir.display()
+        )));
     }
-    if elevated && !relock_with(dir, owner_ok)? {
-        return Err(ownership_error(dir));
+    if elevated {
+        relock_with(dir, owner_ok)?;
     }
-    let entries = std::fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let entries =
+        std::fs::read_dir(dir).map_err(|e| TrustError::Other(format!("{}: {e}", dir.display())))?;
     for e in entries {
-        let path = e.map_err(|e| e.to_string())?.path();
+        let path = e.map_err(|e| TrustError::Other(e.to_string()))?.path();
         *seen += 1;
         if *seen > MAX_ENTRIES {
-            return Err("the data folder holds too many entries".into());
+            return Err(TrustError::Other(
+                "the data folder holds too many entries".into(),
+            ));
         }
-        let m = std::fs::symlink_metadata(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let m = std::fs::symlink_metadata(&path)
+            .map_err(|e| TrustError::Other(format!("{}: {e}", path.display())))?;
         if m.file_attributes() & REPARSE_POINT != 0 {
-            return Err(format!("{} is a link", path.display()));
+            return Err(TrustError::Untrusted(format!(
+                "{} is a link",
+                path.display()
+            )));
         }
         if m.is_dir() {
             walk_with(&path, elevated, depth + 1, seen, owner_ok)?;
@@ -386,8 +497,8 @@ fn walk_with(
 }
 
 /// The locked descriptor, to be freed with `LocalFree`.
-fn locked_descriptor() -> Result<PSECURITY_DESCRIPTOR, String> {
-    let sddl = wide(LOCKED);
+fn locked_descriptor_sddl(sddl: &str) -> Result<PSECURITY_DESCRIPTOR, String> {
+    let sddl = wide(sddl);
     let mut descriptor: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
     // SAFETY: `sddl` is NUL-terminated; the caller frees the descriptor.
     let ok = unsafe {
@@ -405,7 +516,9 @@ fn locked_descriptor() -> Result<PSECURITY_DESCRIPTOR, String> {
 }
 
 fn create_locked(path: &Path) -> Result<(), String> {
-    let descriptor = locked_descriptor()?;
+    // Only set explicit `O:BA` owner when elevated; unelevated tokens cannot assign Administrators as owner.
+    let sddl = if is_elevated() { LOCKED_NEW } else { LOCKED };
+    let descriptor = locked_descriptor_sddl(sddl)?;
     let attributes = SECURITY_ATTRIBUTES {
         nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
         lpSecurityDescriptor: descriptor,
@@ -415,7 +528,7 @@ fn create_locked(path: &Path) -> Result<(), String> {
     // SAFETY: `wide_path` is NUL-terminated; the descriptor is freed right after the call.
     let ok = unsafe { CreateDirectoryW(wide_path.as_ptr(), &attributes) != 0 };
     let err = std::io::Error::last_os_error();
-    // SAFETY: the descriptor came from `locked_descriptor` and is freed once.
+    // SAFETY: the descriptor came from `locked_descriptor_sddl` and is freed once.
     unsafe { LocalFree(descriptor) };
     if ok {
         Ok(())
@@ -426,7 +539,7 @@ fn create_locked(path: &Path) -> Result<(), String> {
 
 /// Sets the locked ACL on this folder alone, through a handle to the folder itself (a link is not followed), after
 /// checking through that handle that it is a folder and owned by SYSTEM or an administrator.
-fn relock_with(path: &Path, owner_ok: &dyn Fn(&Path) -> bool) -> Result<bool, String> {
+fn relock_with(path: &Path, owner_ok: &dyn Fn(&str) -> bool) -> Result<(), TrustError> {
     let name = wide(&path.to_string_lossy());
     // SAFETY: `name` is NUL-terminated; the handle is closed on every path.
     let h = unsafe {
@@ -441,11 +554,11 @@ fn relock_with(path: &Path, owner_ok: &dyn Fn(&Path) -> bool) -> Result<bool, St
         )
     };
     if h == INVALID_HANDLE_VALUE {
-        return Err(format!(
+        return Err(TrustError::Other(format!(
             "{}: {}",
             path.display(),
             std::io::Error::last_os_error()
-        ));
+        )));
     }
     let result = relock_handle(h, path, owner_ok);
     // SAFETY: `h` is the handle opened above.
@@ -453,21 +566,28 @@ fn relock_with(path: &Path, owner_ok: &dyn Fn(&Path) -> bool) -> Result<bool, St
     result
 }
 
-fn relock_handle(h: HANDLE, path: &Path, owner_ok: &dyn Fn(&Path) -> bool) -> Result<bool, String> {
+fn relock_handle(
+    h: HANDLE,
+    path: &Path,
+    owner_ok: &dyn Fn(&str) -> bool,
+) -> Result<(), TrustError> {
     // SAFETY: plain Win32 calls on a handle we own; every out parameter is a local.
     unsafe {
         let mut info: BY_HANDLE_FILE_INFORMATION = std::mem::zeroed();
         if GetFileInformationByHandle(h, &mut info) == 0 {
-            return Err(format!(
+            return Err(TrustError::Other(format!(
                 "{}: {}",
                 path.display(),
                 std::io::Error::last_os_error()
-            ));
+            )));
         }
         if info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY == 0
             || info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
         {
-            return Err(format!("{} is a link or not a folder", path.display()));
+            return Err(TrustError::Untrusted(format!(
+                "{} is a link or not a folder",
+                path.display()
+            )));
         }
         let mut sid: PSID = std::ptr::null_mut();
         let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
@@ -482,14 +602,18 @@ fn relock_handle(h: HANDLE, path: &Path, owner_ok: &dyn Fn(&Path) -> bool) -> Re
             &mut sd,
         );
         if rc != 0 {
-            return Err(format!("{}: cannot read its owner ({rc})", path.display()));
+            return Err(TrustError::Other(format!(
+                "{}: cannot read its owner ({rc})",
+                path.display()
+            )));
         }
         let who = sid_text(sid);
         LocalFree(sd);
-        if !matches!(who.as_deref(), Some(SYSTEM | ADMINISTRATORS)) && !owner_ok(path) {
-            return Ok(false);
+        // Trust strictly the owner SID read from the open handle — never re-query by path.
+        if !who.as_deref().is_some_and(owner_ok) {
+            return Err(TrustError::Untrusted(ownership_error(path)));
         }
-        let descriptor = locked_descriptor()?;
+        let descriptor = locked_descriptor_sddl(LOCKED).map_err(TrustError::Other)?;
         let ok = SetKernelObjectSecurity(
             h,
             DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
@@ -498,10 +622,13 @@ fn relock_handle(h: HANDLE, path: &Path, owner_ok: &dyn Fn(&Path) -> bool) -> Re
         let err = std::io::Error::last_os_error();
         LocalFree(descriptor);
         if ok == 0 {
-            return Err(format!("cannot lock {}: {err}", path.display()));
+            return Err(TrustError::Other(format!(
+                "cannot lock {}: {err}",
+                path.display()
+            )));
         }
     }
-    Ok(true)
+    Ok(())
 }
 
 /// A SID as text. SAFETY: `sid` is valid for the call.
@@ -724,6 +851,15 @@ mod tests {
         let _ = std::fs::remove_dir_all(r);
     }
 
+    fn cleanup_test_root(r: &Path) {
+        // Only reset ACLs on the folder this test created (never while a junction exists inside).
+        let _ = Command::new("icacls")
+            .arg(r)
+            .args(["/reset", "/T", "/C", "/Q"])
+            .output();
+        let _ = std::fs::remove_dir_all(r);
+    }
+
     #[test]
     fn quarantine_moves_untrusted_dir_aside_and_creates_fresh_locked_dir() {
         let r = root("quarantine-ok");
@@ -731,7 +867,7 @@ mod tests {
         std::fs::create_dir_all(&data).unwrap();
         std::fs::write(data.join("old.txt"), "old-user-data").unwrap();
         let tried = AtomicBool::new(false);
-        let rejected_once = AtomicBool::new(false);
+        let calls = std::sync::atomic::AtomicUsize::new(0);
         let moved = prepare_with_quarantine_inner(
             &data,
             &FOLDERS,
@@ -739,15 +875,11 @@ mod tests {
             &tried,
             "20261226-003500",
             Some(&r),
-            |p| {
-                if p == data && !rejected_once.swap(true, Ordering::SeqCst) {
-                    return false;
-                }
-                true
+            |_sid| {
+                // Call 0 checks parent (trusted); call 1 checks old `root` (untrusted); later calls trust fresh folder.
+                calls.fetch_add(1, Ordering::SeqCst) != 1
             },
             &|p| {
-                // When running unelevated, a locked folder denies subfolder creation to our own token;
-                // `create_locked` is verified separately in `the_locked_acl_is_users_read_only_with_inheritance_cut`.
                 if is_elevated() {
                     create_locked(p)
                 } else {
@@ -766,7 +898,7 @@ mod tests {
         assert!(!data.join("old.txt").exists(), "old data is not copied");
         assert!(data.join("logs").is_dir());
         assert!(tried.load(Ordering::SeqCst));
-        let _ = std::fs::remove_dir_all(r);
+        cleanup_test_root(&r);
     }
 
     #[test]
@@ -815,7 +947,7 @@ mod tests {
             0
         );
         unlink(&backup);
-        let _ = std::fs::remove_dir_all(r);
+        cleanup_test_root(&r);
     }
 
     #[test]
@@ -827,6 +959,7 @@ mod tests {
         std::fs::create_dir_all(&backup).unwrap();
         std::fs::write(backup.join("existing.txt"), "do-not-overwrite").unwrap();
         let tried = AtomicBool::new(false);
+        let calls = std::sync::atomic::AtomicUsize::new(0);
         let err = prepare_with_quarantine_inner(
             &data,
             &FOLDERS,
@@ -834,7 +967,7 @@ mod tests {
             &tried,
             "20261226-003502",
             Some(&r),
-            |p| p != data,
+            |_| calls.fetch_add(1, Ordering::SeqCst) != 1,
             &create_locked,
             || {},
         )
@@ -845,7 +978,7 @@ mod tests {
             "do-not-overwrite"
         );
         assert!(data.exists());
-        let _ = std::fs::remove_dir_all(r);
+        cleanup_test_root(&r);
     }
 
     #[test]
@@ -854,6 +987,7 @@ mod tests {
         let data = r.join("SysVane");
         std::fs::create_dir_all(&data).unwrap();
         let tried = AtomicBool::new(false);
+        let calls = std::sync::atomic::AtomicUsize::new(0);
         let err = prepare_with_quarantine_inner(
             &data,
             &FOLDERS,
@@ -861,7 +995,7 @@ mod tests {
             &tried,
             "20261226-003503",
             Some(&r),
-            |p| p != data,
+            |_| calls.fetch_add(1, Ordering::SeqCst) != 1,
             &create_locked,
             || {
                 std::fs::create_dir(&data).unwrap();
@@ -870,7 +1004,73 @@ mod tests {
         .unwrap_err();
         assert!(err.contains("cannot create"), "{err}");
         assert!(r.join("SysVane.untrusted-20261226-003503").is_dir());
-        let _ = std::fs::remove_dir_all(r);
+        cleanup_test_root(&r);
+    }
+
+    #[test]
+    fn transient_io_error_never_quarantines_good_folder() {
+        let r = root("quarantine-io");
+        let data = r.join("SysVane");
+        std::fs::create_dir_all(data.join("config")).unwrap();
+        std::fs::write(data.join("config/rgb.toml"), "ok = true").unwrap();
+        let tried = AtomicBool::new(false);
+        let failed_once = AtomicBool::new(false);
+        let err = prepare_with_quarantine_inner(
+            &data,
+            &FOLDERS,
+            true,
+            &tried,
+            "20261226-003506",
+            Some(&r),
+            |_| true,
+            &|p| {
+                if p.ends_with("rgb") && !failed_once.swap(true, Ordering::SeqCst) {
+                    return Err("simulated disk full".into());
+                }
+                std::fs::create_dir(p).map_err(|e| e.to_string())
+            },
+            || {},
+        )
+        .unwrap_err();
+        assert!(err.contains("simulated disk full"), "{err}");
+        assert!(!tried.load(Ordering::SeqCst));
+        assert!(!r.join("SysVane.untrusted-20261226-003506").exists());
+        assert_eq!(
+            std::fs::read_to_string(data.join("config/rgb.toml")).unwrap(),
+            "ok = true"
+        );
+        cleanup_test_root(&r);
+    }
+
+    #[test]
+    fn quarantine_marker_validates_pattern_and_is_consumed_once() {
+        assert!(valid_quarantine_name("SysVane.untrusted-20261226-003500"));
+        assert!(!valid_quarantine_name("SysVane.untrusted-20261226"));
+        assert!(!valid_quarantine_name(
+            "../SysVane.untrusted-20261226-003500"
+        ));
+        assert!(!valid_quarantine_name("SysVane.untrusted-20261226-00350a"));
+        assert!(!valid_quarantine_name("anything-else"));
+
+        let r = root("quarantine-marker");
+        let cfg = r.join("config");
+        std::fs::create_dir_all(&cfg).unwrap();
+        write_quarantine_marker(&r, "SysVane.untrusted-20261226-003509");
+        assert_eq!(
+            consume_quarantine_marker(&r, |_| true).as_deref(),
+            Some("SysVane.untrusted-20261226-003509")
+        );
+        assert_eq!(consume_quarantine_marker(&r, |_| true), None);
+
+        // Invalid content is rejected and removed.
+        std::fs::write(cfg.join(QUARANTINE_MARKER), "bad name").unwrap();
+        assert_eq!(consume_quarantine_marker(&r, |_| true), None);
+        assert!(!cfg.join(QUARANTINE_MARKER).exists());
+
+        // Untrusted marker is ignored.
+        write_quarantine_marker(&r, "SysVane.untrusted-20261226-003510");
+        assert_eq!(consume_quarantine_marker(&r, |_| false), None);
+        cleanup_test_root(&r);
     }
 
     #[test]
@@ -922,6 +1122,25 @@ mod tests {
         );
 
         unlink(&data.join("logs"));
-        let _ = std::fs::remove_dir_all(r);
+        cleanup_test_root(&r);
+    }
+
+    #[test]
+    fn rename_no_replace_keeps_exact_name_when_length_is_multiple_of_eight() {
+        let r = root("rename-align");
+        let src = r.join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        let name_offset = std::mem::offset_of!(FILE_RENAME_INFO, FileName);
+        // Pick a destination whose `name_offset + utf16_bytes` is divisible by 8.
+        let mut dst = r.join("dst-0000");
+        let mut n = 0usize;
+        while !(name_offset + dst.to_string_lossy().encode_utf16().count() * 2).is_multiple_of(8) {
+            n += 1;
+            dst = r.join(format!("dst-{}", "a".repeat(n)));
+        }
+        rename_no_replace(&src, &dst).unwrap();
+        assert!(dst.is_dir(), "exact target name exists: {}", dst.display());
+        assert!(!src.exists());
+        cleanup_test_root(&r);
     }
 }

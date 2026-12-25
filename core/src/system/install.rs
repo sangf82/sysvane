@@ -194,7 +194,8 @@ fn register_checked(autostart: bool) -> Result<(), RegisterError> {
     let exe = std::env::current_exe().map_err(|e| RegisterError::Other(e.to_string()))?;
     let pf = program_files_dir().map_err(RegisterError::UnsafeExe)?;
     validate_register_exe(&exe, &pf, crate::system::trust::trusted_file)?;
-    crate::system::trust::prepare_data();
+    // Preserve the quarantine marker so the core process can show the one-time notice after install/repair.
+    crate::system::trust::prepare_data_keep_marker();
     if let Some(why) = crate::system::trust::refusal() {
         return Err(RegisterError::DataDir(why));
     }
@@ -261,14 +262,17 @@ pub fn run_register() {
 }
 
 /// Entry point of `Mode::UnregisterTask`, run elevated by the uninstaller.
+/// Never initializes the log, so uninstalling never quarantines or recreates `%ProgramData%\SysVane`.
 pub fn run_unregister() {
-    let result = unregister().map_err(RegisterError::Other);
-    report_exit("remove the core task", &result);
+    if let Err(e) = unregister() {
+        eprintln!("remove the core task: {e}");
+        std::process::exit(REGISTER_EXIT_ERROR);
+    }
 }
 
 /// The installer and elevated launcher read the exit code; the log keeps the reason when trusted.
 fn report_exit(what: &str, result: &Result<(), RegisterError>) {
-    crate::system::log::init();
+    crate::system::log::init_keep_marker();
     match result {
         Ok(()) => crate::system::log::info(&format!("{what}: done")),
         Err(e) => {

@@ -27,6 +27,12 @@ pub fn init() {
     *LOG.lock().unwrap() = open(&dir());
 }
 
+/// Same as `init`, without consuming the persisted quarantine marker (used by `--register-task`).
+pub fn init_keep_marker() {
+    super::trust::prepare_data_keep_marker();
+    *LOG.lock().unwrap() = open(&dir());
+}
+
 pub fn info(message: &str) {
     write("INFO", message);
 }
