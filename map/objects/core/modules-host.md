@@ -17,13 +17,13 @@ One hung USB/HID/DDC/CLI call must never stall the IPC pipe, tray icon, or other
 
 ## Shape
 
-- `core/src/modules/mod.rs` — `DeviceDriver` trait (`id`, `stable_id`, `is_stable`, `declared_capabilities`, `connection_state`, `start`, `controls`, `snapshot_caps`, `children`, `busy`, `clear_error`, `wake`, `tick`, `set`, `set_target`, `reapply`) and `Host` (`DEADLINE = 5 s`, `QUEUE = 4`, `stopping`, `exited`, `owns`, `devices`).
-- `core/src/modules/device.rs` — re-exports `wire::StableId`; `CapabilityKind`, `ConnectionState`, `LogicalDevice` (with `extras`/`controls`), flat `CapabilitySnapshot`.
-- `core/src/modules/safety.rs` — `guard_command()` (enforces D-8 read-only fans including ambiguous combo controls + `ControlId::Setting` validation against declared `Extra`), `sanitize_fans()`, `sanitize_batteries()`, `sanitize_lighting()` (clamps brightness to 100).
-- `core/src/modules/registry.rs` — dynamic HID-only `Registry` (`MatchRule::Hid`, `DeviceSpec`, `DriverEntry::spawn(&[HidDeviceInfo], &DeviceSpec)`).
-- `core/src/modules/hid.rs` — `GuardedHid` + `HidAllowlist` (separates `query` vs `send`), overlapped Win32 HID (`CancelIoEx` + `GetOverlappedResult`, `IOCTL_HID_*`, two-step `SetupDi`, reused event), and `FakeHid` enforcing `hidclass.sys` report-length rules.
-- `core/src/system/hotplug.rs` — startup filtered HID scan + dedicated hidden `HWND_MESSAGE` `WM_DEVICECHANGE` listener with 250 ms debounce (skips HID entirely when `Registry` is empty).
-- `core/src/modules/fake_receiver.rs` (`#[cfg(test)]`) — multi-capability receiver using `GuardedHid`, PID-keyed paired children, `DeviceId::Id`, `ControlId::Setting("dpi")`, sleep, unpair, hotplug, and hang isolation.
+- `core/src/modules/mod.rs` — `DeviceDriver` trait (mandatory `is_stable()`, `set_target()` refuses unknown targets by default) and `Host` (`DEADLINE = 5 s`, `QUEUE = 4`, `stopping`, `ExitGuard`, `child_errors`, `owns`, `devices`).
+- `core/src/modules/device.rs` — re-exports `wire::{StableId, DeviceCapability, ConnectionState}`; `LogicalDevice` (with `extras`, `controls`, `rgb_devices`), flat `CapabilitySnapshot`.
+- `core/src/modules/safety.rs` — `guard_command()` (refuses `ControlId::Setting` on any target with `Fan` + validates `Extra` using `abs_diff`), `sanitize_fans()`, `sanitize_batteries()`, `sanitize_lighting()`.
+- `core/src/modules/registry.rs` — dynamic HID-only `Registry` (`MatchRule::Hid`, `DeviceSpec` carrying `allowlist`, `DriverEntry::spawn(&[HidDeviceInfo], &DeviceSpec)`).
+- `core/src/modules/hid.rs` — `WinHid` (`Clone + Copy`), `GuardedHid` opened via `open(info, spec)` with multi-byte `prefix` + `source`, `ContainerId` grouping for serial-less composite devices, overlapped Win32 HID (`CancelIoEx`, `ERROR_OPERATION_ABORTED` on `WAIT_OBJECT_0`), and `FakeHid`.
+- `core/src/system/hotplug.rs` — startup filtered HID scan + dedicated hidden `HWND_MESSAGE` `WM_DEVICECHANGE` listener with 250 ms debounce capped at `MAX_WAIT = 2 s`, 500 ms queue retry, clean cleanup (`DestroyWindow` / `UnregisterDeviceNotification`).
+- `core/src/modules/fake_receiver.rs` (`#[cfg(test)]`) — multi-capability receiver using `GuardedHid`, PID-keyed paired children with `rgb_devices`, per-child error isolation, `DeviceId::Id`, `ControlId::Setting("dpi")`, sleep, unpair, hotplug, and hang isolation.
 
 ## Connected to
 
