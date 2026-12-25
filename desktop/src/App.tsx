@@ -8,6 +8,7 @@ import { Splitter, usePersisted } from "./components/Splitter";
 import { type CoreStart, coreStartStatus, isFlyout, restartCoreElevated, startCore } from "./lib/host";
 import { type Msg, resolved, t, useLang } from "./lib/i18n";
 import { RES, cpuTemp } from "./lib/metrics";
+import { type ElevateError, type NoticeKind, selectNotice } from "./lib/notice";
 import { Overview } from "./pages/Overview";
 import { Performance } from "./pages/Performance";
 import { Devices } from "./pages/Devices";
@@ -22,20 +23,23 @@ import { Icon, type IconName } from "./components/layout";
 import "./styles.css";
 
 type Page = "overview" | "performance" | "processes" | "devices" | "settings";
-type ElevateError = { status: "cancelled" | "task_failed" | "start_failed" | "not_elevated"; detail: string | null };
 
-const BANNER_DISMISS_KEY = "sysvane.adminBanner.dismissed";
-const readBannerDismissed = () => {
+const BANNER_DISMISS_KEY = "sysvane.banner.dismissed";
+const NOTICE_KINDS: NoticeKind[] = ["admin", "trust", "pawnio", "notemp"];
+const readDismissedKinds = (): Set<NoticeKind> => {
   try {
-    return sessionStorage.getItem(BANNER_DISMISS_KEY) === "1";
+    const raw = sessionStorage.getItem(BANNER_DISMISS_KEY);
+    if (!raw) return new Set();
+    const list: unknown = JSON.parse(raw);
+    if (!Array.isArray(list)) return new Set();
+    return new Set(list.filter((k): k is NoticeKind => NOTICE_KINDS.includes(k as NoticeKind)));
   } catch {
-    return false;
+    return new Set();
   }
 };
-const writeBannerDismissed = (dismissed: boolean) => {
+const writeDismissedKinds = (kinds: ReadonlySet<NoticeKind>) => {
   try {
-    if (dismissed) sessionStorage.setItem(BANNER_DISMISS_KEY, "1");
-    else sessionStorage.removeItem(BANNER_DISMISS_KEY);
+    sessionStorage.setItem(BANNER_DISMISS_KEY, JSON.stringify([...kinds]));
   } catch {}
 };
 
@@ -98,12 +102,25 @@ export default function App() {
   const [resource, setResource] = useState(RES.cpu);
   const [update, recheck] = useUpdate();
   const [coreProblem, setCoreProblem] = useState<CoreStart>("ok");
-  const [bannerDismissed, setBannerDismissed] = useState(readBannerDismissed);
+  const [dismissedKinds, setDismissedKinds] = useState<Set<NoticeKind>>(readDismissedKinds);
   const [elevating, setElevating] = useState(false);
   const [elevateError, setElevateError] = useState<ElevateError | null>(null);
-  const dismissBanner = () => {
-    setBannerDismissed(true);
-    writeBannerDismissed(true);
+  const dismissKind = (kind: NoticeKind) => {
+    setDismissedKinds((prev) => {
+      const next = new Set(prev);
+      next.add(kind);
+      writeDismissedKinds(next);
+      return next;
+    });
+  };
+  const clearDismissedKind = (kind: NoticeKind) => {
+    setDismissedKinds((prev) => {
+      if (!prev.has(kind)) return prev;
+      const next = new Set(prev);
+      next.delete(kind);
+      writeDismissedKinds(next);
+      return next;
+    });
   };
   const restarted = (r: CoreStart) => {
     setCoreProblem(r);
@@ -125,16 +142,18 @@ export default function App() {
   const [revealed, setRevealed] = useState(false);
   const [noTemp, setNoTemp] = useState(false);
   const hasSnap = !!st.snap;
+  const isAdmin = !!st.snap?.host.admin;
   const latest = useRef(st.snap);
   latest.current = st.snap;
   useEffect(() => {
-    setNoTemp(false); // a restarted core reconnects: judge it again
+    setNoTemp(false); // a restarted core reconnects or gains admin: judge temperature again
+    if (isAdmin) setElevateError(null); // clear stale elevation errors once admin is active
     if (!hasSnap) return;
     const show = setTimeout(() => setRevealed(true), 900);
     // The temperature worker needs a few ticks to report, so judge the latest snapshot after 5 s, not the first.
     const judge = setTimeout(() => setNoTemp(!!latest.current && !cpuTemp(latest.current)), 5000);
     return () => (clearTimeout(show), clearTimeout(judge));
-  }, [hasSnap]);
+  }, [hasSnap, isAdmin]);
   useEffect(() => {
     document.documentElement.lang = resolved();
   }, [lang]);
@@ -156,59 +175,18 @@ export default function App() {
   const elevate = async () => {
     setElevating(true);
     setElevateError(null);
-    setBannerDismissed(false);
-    writeBannerDismissed(false);
+    clearDismissedKind("admin");
     const r = await restartCoreElevated();
     if (r.status !== "ok") {
       setElevating(false);
-      setElevateError({ status: r.status, detail: r.detail });
+      setElevateError({ status: r.status, code: r.code, detail: r.detail });
       return;
     }
     for (let i = 0; i < 20 && !hasAdmin(); i++) await new Promise((ok) => setTimeout(ok, 1000));
     setElevating(false);
-    if (!hasAdmin()) setElevateError({ status: "not_elevated", detail: null });
+    if (hasAdmin()) setElevateError(null);
+    else setElevateError({ status: "not_elevated", code: null, detail: null });
   };
-  const needsAdmin = st.snap ? !st.snap.host.admin : coreProblem === "unelevated";
-  const coreError = st.snap?.devices.find((d) => d.id === "core")?.error ?? null;
-  const trustError = st.snap?.host.admin && coreError?.includes("not owned by an administrator or SYSTEM") ? coreError : null;
-  const missingPawnio = !!st.snap && st.snap.host.admin && !st.snap.host.pawnio;
-  const noTempBanner = noTemp && !!st.snap && !cpuTemp(st.snap);
-  const adminMessage = (() => {
-    if (elevating) return t("Restarting with administrator rights…");
-    if (elevateError?.status === "cancelled") return t("Administrator prompt was cancelled. Click Restart as administrator and choose Yes to continue.");
-    if (elevateError?.status === "task_failed") {
-      return elevateError.detail
-        ? t("Could not register the SysVane Core task: {why}", { why: elevateError.detail })
-        : t("Could not register the SysVane Core task. Try again or reinstall SysVane.");
-    }
-    if (elevateError?.status === "start_failed") {
-      return elevateError.detail
-        ? t("Could not start sysvane-core with administrator rights: {why}", { why: elevateError.detail })
-        : t("Could not start sysvane-core with administrator rights. Check that sysvane-core.exe is present and try again.");
-    }
-    if (elevateError?.status === "not_elevated") return t("sysvane-core did not restart with administrator rights. Check the log folder or try again.");
-    if (needsAdmin) return t("Administrator rights are needed to read CPU temperature and control devices.");
-    if (trustError) return t("Data folder is not trusted: {why}", { why: trustError });
-    if (missingPawnio) return t("PawnIO is not installed. Reinstall SysVane to restore CPU temperature.");
-    if (noTempBanner) return t("CPU temperature unavailable");
-    return null;
-  })();
-  const showBanner = revealed && !bannerDismissed && (elevating || adminMessage !== null);
-  const bannerEl = showBanner && adminMessage && (
-    <div className="banner admin-banner" role="status">
-      <span className="admin-banner-text">{adminMessage}</span>
-      <div className="admin-banner-actions">
-        {(needsAdmin || elevating) && (
-          <button className="primary" disabled={elevating} onClick={elevate}>
-            {elevating ? t("Restarting…") : elevateError ? t("Try again") : t("Restart as administrator")}
-          </button>
-        )}
-        <button className="iconbtn" aria-label={t("Dismiss")} title={t("Dismiss")} disabled={elevating} onClick={dismissBanner}>
-          <Glyph name="x" size={14} />
-        </button>
-      </div>
-    </div>
-  );
   // Phases: no snapshot -> only the mark (or the calm disconnected message); first snapshot -> sidebar, content, then corner chips (CSS stagger).
   if (!s)
     return (
@@ -216,6 +194,60 @@ export default function App() {
         <Waiting connected={st.connected} failed={coreProblem === "failed"} onStart={restarted} />
       </main>
     );
+  const needsAdmin = !s.host.admin;
+  const dataDirError = s.host.data_dir_error;
+  const missingPawnio = s.host.admin && !s.host.pawnio;
+  const noTempBanner = noTemp && !cpuTemp(s);
+  const notice = revealed
+    ? selectNotice({
+        elevating,
+        needsAdmin,
+        elevateError,
+        dataDirError,
+        missingPawnio,
+        noTempBanner,
+        dismissed: dismissedKinds,
+      })
+    : null;
+  const adminMessage = (() => {
+    if (!notice) return null;
+    if (notice.kind === "trust") return t("Data folder is not trusted: {why}", { why: notice.detail });
+    if (notice.kind === "pawnio") return t("PawnIO is not installed. Reinstall SysVane to restore CPU temperature.");
+    if (notice.kind === "notemp") return t("CPU temperature unavailable");
+    if (elevating) return t("Restarting with administrator rights…");
+    const err = notice.error;
+    if (err?.status === "cancelled") return t("Administrator prompt was cancelled. Click Restart as administrator and choose Yes to continue.");
+    if (err?.status === "task_failed") {
+      if (err.code === 2) return t("Could not register the SysVane Core task because the data folder was rejected. Back up or rename %ProgramData%\\SysVane once as administrator, then try again.");
+      if (err.code === 3) return t("Could not register the SysVane Core task because sysvane-core.exe is not inside a trusted Program Files folder. Install SysVane to Program Files and try again.");
+      return t("Could not register the SysVane Core task. Try again or reinstall SysVane.");
+    }
+    if (err?.status === "kill_failed") {
+      return t("Could not stop the running sysvane-core process: {why}", { why: err.detail ?? "unknown error" });
+    }
+    if (err?.status === "start_failed") {
+      return err.detail
+        ? t("Could not start sysvane-core with administrator rights: {why}", { why: err.detail })
+        : t("Could not start sysvane-core with administrator rights. Check that sysvane-core.exe is present and try again.");
+    }
+    if (err?.status === "not_elevated") return t("sysvane-core did not restart with administrator rights. Check the log folder or try again.");
+    return t("Administrator rights are needed to read CPU temperature and control devices. Settings changed in normal mode are saved separately.");
+  })();
+  const bannerEl = notice && adminMessage && (
+    <div className="banner admin-banner" role="status">
+      <span className="admin-banner-text">{adminMessage}</span>
+      <div className="admin-banner-actions">
+        {notice.showAction && (
+          <button className="primary" disabled={elevating} onClick={elevate}>
+            {elevating ? t("Restarting…") : notice.error ? t("Try again") : t("Restart as administrator")}
+          </button>
+        )}
+        <button className="iconbtn" aria-label={t("Dismiss")} title={t("Dismiss")} disabled={elevating} onClick={() => dismissKind(notice.kind)}>
+          <Glyph name="x" size={14} />
+        </button>
+      </div>
+    </div>
+  );
   return (
     <div className={`shell${glide ? " glide" : ""}`} onTransitionEnd={(e) => e.target === e.currentTarget && setGlide(false)} style={{ gridTemplateColumns: `${rail ? 56 : sideW}px minmax(0, 1fr)` }}>
       <IconPathStyle />
@@ -255,7 +287,7 @@ export default function App() {
               <div className={st.connected ? "reveal" : "reveal stale"}>
                 <AnimatePresence mode="wait" initial={false}>
                   <motion.div key={page} initial={{ opacity: 0 }} animate={{ opacity: 1, transition: transition.panelIn }} exit={{ opacity: 0, transition: transition.panelOut }}>
-                    {page === "overview" ? <Overview s={s} h={st.hist} open={open} /> : page === "performance" ? <Performance s={s} h={st.hist} sel={resource} setSel={setResource} /> : page === "processes" ? <Processes list={s.processes} /> : page === "devices" ? <Devices devices={s.devices} admin={s.host.admin} /> : <Settings host={s.host} update={update} recheck={recheck} devices={s.devices} />}
+                    {page === "overview" ? <Overview s={s} h={st.hist} open={open} /> : page === "performance" ? <Performance s={s} h={st.hist} sel={resource} setSel={setResource} /> : page === "processes" ? <Processes list={s.processes} /> : page === "devices" ? <Devices devices={s.devices} admin={s.host.admin} /> : <Settings host={s.host} update={update} recheck={recheck} devices={s.devices} elevating={elevating} onElevate={elevate} />}
                   </motion.div>
                 </AnimatePresence>
               </div>

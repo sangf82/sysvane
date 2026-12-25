@@ -56,9 +56,16 @@
     Delete "$TEMP\OpenRGB.zip"
     RMDir /r "$TEMP\OpenRGB_extract"
   openrgb_done:
-  ; The scheduled task starts the core with administrator rights. "Start with Windows" stays off.
+  ; The scheduled task starts the core with administrator rights. Existing autostart state is kept.
   nsExec::ExecToLog '"$INSTDIR\sysvane-core.exe" --register-task'
   Pop $0
+  ${If} $0 = 2
+    MessageBox MB_OK|MB_ICONEXCLAMATION "SysVane could not register its elevated task because $%ProgramData%\SysVane is not trusted (often created by an earlier non-admin run).$\r$\n$\r$\nBack up or rename that folder once as administrator, then run the installer again." /SD IDOK
+  ${ElseIf} $0 = 3
+    MessageBox MB_OK|MB_ICONEXCLAMATION "SysVane could not register its elevated task because sysvane-core.exe is not inside a trusted Program Files folder.$\r$\n$\r$\nInstall SysVane to the default Program Files folder and try again." /SD IDOK
+  ${ElseIf} $0 != 0
+    MessageBox MB_OK|MB_ICONEXCLAMATION "SysVane could not register its elevated task (exit code $0).$\r$\n$\r$\nYou can still open SysVane and retry from the banner, or reinstall SysVane." /SD IDOK
+  ${EndIf}
   ; An update (the UI passes /UPDATE) brings the core back; a fresh install leaves it to the user.
   ${If} $UpdateMode = 1
     nsExec::Exec 'schtasks /run /tn "SysVane Core"'
@@ -85,7 +92,8 @@
 
 !macro NSIS_HOOK_POSTUNINSTALL
   DeleteRegKey HKLM "Software\SysVane"
-  MessageBox MB_YESNO|MB_ICONQUESTION "Also delete SysVane settings and logs?" /SD IDNO IDNO +3
+  MessageBox MB_YESNO|MB_ICONQUESTION "Also delete SysVane settings and logs?" /SD IDNO IDNO +4
     RMDir /r "$%ProgramData%\SysVane"
+    RMDir /r "$LOCALAPPDATA\SysVane"
     RMDir /r "$LOCALAPPDATA\com.sysvane.app"
 !macroend

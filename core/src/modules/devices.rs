@@ -218,12 +218,7 @@ impl Devices {
     }
 
     pub fn snapshot(&self) -> Vec<Device> {
-        let error = self
-            .error
-            .lock()
-            .unwrap()
-            .clone()
-            .or_else(crate::system::trust::refusal);
+        let error = self.error.lock().unwrap().clone();
         let core = Device {
             id: DeviceId::Core,
             name: String::new(),
