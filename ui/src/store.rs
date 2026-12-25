@@ -185,7 +185,7 @@ impl Store {
             queued?
                 .recv()
                 .await
-                .map_err(|_| "The command was dropped.".to_string())?
+                .map_err(|_| t("The command was dropped.").to_string())?
         }
     }
 
@@ -198,7 +198,10 @@ impl Store {
         if !self.online() {
             return Err(self.link.label());
         }
-        let commands = self.commands.as_ref().ok_or("No command pipe.")?;
+        let commands = self
+            .commands
+            .as_ref()
+            .ok_or_else(|| t("No command pipe."))?;
         commands.queue(&Command {
             protocol: PROTOCOL,
             device,

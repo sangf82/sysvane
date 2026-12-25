@@ -437,5 +437,14 @@
   "sysvane-core did not restart with administrator rights. Check the log folder or try again.": "sysvane-core chưa khởi động lại với quyền quản trị. Kiểm tra thư mục nhật ký hoặc thử lại.",
   "Restarting with administrator rights…": "Đang khởi động lại với quyền quản trị…",
   "Data folder is not trusted: {why}": "Thư mục dữ liệu không an toàn: {why}",
-  "Old data folder was moved to {name} to keep your files safe. SysVane started with default settings.": "Đã cất thư mục dữ liệu cũ sang {name} để giữ an toàn. SysVane đã khởi động với cài đặt mặc định."
+  "Old data folder was moved to {name} to keep your files safe. SysVane started with default settings.": "Đã cất thư mục dữ liệu cũ sang {name} để giữ an toàn. SysVane đã khởi động với cài đặt mặc định.",
+  "The command is over {n} bytes.": "Lệnh dài quá {n} byte.",
+  "Too many commands are waiting.": "Có quá nhiều lệnh đang chờ.",
+  "The core connection changed; the command was not sent.": "Kết nối tới core đã đổi; lệnh chưa được gửi.",
+  "The core is not taking commands.": "Core không nhận lệnh.",
+  "The command did not reach the core: {why}": "Lệnh không tới được core: {why}",
+  "the core did not take it in time": "core không nhận kịp",
+  "The command was dropped.": "Lệnh đã bị bỏ.",
+  "No command pipe.": "Không có kênh gửi lệnh.",
+  "The log folder is missing or is not a regular folder.": "Thư mục nhật ký không có hoặc không phải thư mục thường."
 }
