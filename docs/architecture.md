@@ -29,6 +29,8 @@ sysvane/
 │        ├─ rgb/                 M6 live: backend (OpenRGB CLI), config, conflicts (TakeControl/Restore)
 │        └─ fan/                 M7 Phase 2A (unwired): backend, config, curve, safety
 │
+├─ ui/src/                       sysvane-gpui (GPUI): link, store, shell, theme, widgets, pages/ (one module each)
+│
 ├─ wire/src/                     consts, command, snapshot, lib (mirror test)
 │
 ├─ desktop/                      sysvane-ui

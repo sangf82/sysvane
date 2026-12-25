@@ -16,7 +16,8 @@ Low-RAM, tray-first Windows app (Rust core + Tauri/React UI) replacing ASUS Armo
 
 ## Commands
 
-- Rust: `cargo fmt --all -- --check`, `cargo clippy -p sysvane-core -p sysvane-wire --all-targets -- -D warnings`, `cargo test -p sysvane-core -p sysvane-wire`
+- Rust: `cargo fmt --all -- --check`, `cargo clippy -p sysvane-core -p sysvane-wire -p sysvane-gpui --all-targets -- -D warnings`, `cargo test -p sysvane-core -p sysvane-wire -p sysvane-gpui`
+- GPUI UI: `cargo run -p sysvane-gpui`; without a core, run `cargo run -p sysvane-gpui --example fake_core` first. One module per page in `ui/src/pages/`.
 - UI: `cd desktop; npm run build` (`tsc && vite build`); `npm run tauri dev` (build core too).
 - Release: only when asked (`/release`, drafts `docs/releases/vX.Y.Z.md` before bumping/tagging).
 - Skills (`skills.sh`): canonical third-party skills live in `.agents/skills/` (tracked in `skills-lock.json`; `.claude/skills/` links via junctions).

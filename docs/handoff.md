@@ -24,7 +24,7 @@ Nhánh `main`, tag mới nhất `v0.0.6`, đã push lên `origin/main` (gồm `2
 ## Open questions
 - **RGB**: bản build `Direct` mới nhất đã đổi màu RAM và đủ mọi màu chưa; có muốn bấm **Apply** tự bật luôn công tắc Lighting không (khuyến nghị có); 3 service ASUS phụ (`AsusCertService`, `AsusFanControlService`, `ROG Live Service`) giữ nguyên không chặn?
 - **Fan**: AIO Pump cắm header nào; chốt sàn cứng (tạm: Pump 60%, CPU 20%, emergency 85°C/75°C); chỉ đọc RPM hay cần PWM theo GPU.
-- **Chung**: giữ ranh giới bảo mật với tiến trình Medium cùng user (khuyến nghị có); flyout Devices chỉ xem hay có điều khiển. (`LICENSE` đã chọn MIT qua nhánh `origin/chore/add-mit-license`.)
+- **Chung**: giữ ranh giới bảo mật với tiến trình Medium cùng user (khuyến nghị có); flyout Devices chỉ xem hay có điều khiển. (`LICENSE` đổi từ MIT sang AGPL-3.0 ngày 2026-12-25, D-2.)
 
 ## Not verified
 - Phản hồi trực tiếp của người dùng sau bản build RAM `Direct` cuối cùng (log `15:07–15:08Z` chạy sạch `Direct`/`Static`/`Breathing`/`Rainbow` không lỗi, nhưng chưa xác nhận bằng mắt).

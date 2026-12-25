@@ -3,6 +3,7 @@ name = "sysvane-core"
 version.workspace = true
 description = "SysVane headless background core"
 edition.workspace = true
+license.workspace = true
 
 [dependencies]
 fontdue = { version = "0.9.5", default-features = false }
