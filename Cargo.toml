@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["wire", "core", "desktop/logic", "desktop/src-tauri", "ui"]
+members = ["wire", "core", "desktop/logic", "desktop/src-tauri", "ui", "cli"]
 
 [workspace.package]
 version = "0.0.6"

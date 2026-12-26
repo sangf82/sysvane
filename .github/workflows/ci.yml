@@ -19,8 +19,8 @@ jobs:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --all -- --check
-      - run: cargo clippy -p sysvane-core -p sysvane-wire -p sysvane-ui-logic -p sysvane-gpui --all-targets -- -D warnings
-      - run: cargo test -p sysvane-core -p sysvane-wire -p sysvane-ui-logic -p sysvane-gpui
+      - run: cargo clippy -p sysvane-core -p sysvane-wire -p sysvane-ui-logic -p sysvane-gpui -p sysvane-cli --all-targets -- -D warnings
+      - run: cargo test -p sysvane-core -p sysvane-wire -p sysvane-ui-logic -p sysvane-gpui -p sysvane-cli
 
   ui:
     runs-on: windows-latest
