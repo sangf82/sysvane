@@ -374,11 +374,10 @@ impl DragSession {
         Some(self.held.release(value, now))
     }
 
-    /// Cancels any in-flight drag/held value when the control is locked or goes offline.
+    /// Cancels any in-flight drag/held value when the control is locked or goes offline (R5).
     fn cancel(&mut self) {
         self.active = false;
-        // Resetting `Held` discards the pending value; bump gesture so late replies are ignored.
-        self.held = Held::default();
+        self.held.cancel();
     }
 
     fn answered(&mut self, ticket: u64, ok: bool) -> bool {
@@ -387,6 +386,102 @@ impl DragSession {
 
     fn shown(&mut self, device: i64, now: std::time::Duration) -> i64 {
         self.held.shown(device, now)
+    }
+}
+
+/// Pure state transitions for `HeldSlider`, extracted so snapshot/offline/busy rules are
+/// directly unit-testable (R2, R6).
+struct SliderLogic {
+    min: i64,
+    max: i64,
+    step: i64,
+    enabled: bool,
+    busy: bool,
+    drag: DragSession,
+    /// Raw value from the latest snapshot (never snapped so off-grid readings show truthfully).
+    device_value: i64,
+}
+
+impl SliderLogic {
+    fn new(min: i64, max: i64, step: i64, first: i64) -> Self {
+        Self {
+            min,
+            max,
+            step: step.max(1),
+            enabled: true,
+            busy: false,
+            drag: DragSession::default(),
+            device_value: first,
+        }
+    }
+
+    fn interactive(&self, online: bool) -> bool {
+        online && self.enabled && !self.busy
+    }
+
+    fn on_store_update(&mut self, online: bool, visible: bool, read_value: Option<i64>) -> bool {
+        if !online {
+            self.drag.cancel();
+            return true;
+        }
+        if !visible {
+            return false;
+        }
+        if let Some(value) = read_value {
+            // C4: keep raw device value without snapping.
+            self.device_value = value;
+        }
+        true
+    }
+
+    fn on_change(&mut self, raw: f32, online: bool) -> bool {
+        if !self.interactive(online) {
+            return false;
+        }
+        let snapped = snap_step(raw.round() as i64, self.min, self.max, self.step);
+        self.drag.drag(snapped);
+        true
+    }
+
+    fn on_release(
+        &mut self,
+        raw: f32,
+        online: bool,
+        now: std::time::Duration,
+    ) -> Option<(u64, i64)> {
+        if !self.interactive(online) {
+            if !online || !self.enabled {
+                self.drag.cancel();
+            }
+            return None;
+        }
+        let value = snap_step(raw.round() as i64, self.min, self.max, self.step);
+        let ticket = self.drag.release(value, now)?;
+        Some((ticket, value))
+    }
+
+    fn set_enabled(&mut self, enabled: bool) -> bool {
+        if self.enabled == enabled {
+            return false;
+        }
+        self.enabled = enabled;
+        if !enabled {
+            self.drag.cancel();
+        }
+        true
+    }
+
+    /// R2: `busy` locks user input without discarding a held value sent moments earlier.
+    fn set_busy(&mut self, busy: bool) -> bool {
+        if self.busy == busy {
+            return false;
+        }
+        self.busy = busy;
+        true
+    }
+
+    fn shown(&mut self, now: std::time::Duration) -> i64 {
+        self.drag.shown(self.device_value, now)
     }
 }
 
@@ -410,13 +505,9 @@ pub struct HeldSlider {
     label: SharedString,
     min: i64,
     max: i64,
-    step: i64,
     unit: Option<SharedString>,
-    enabled: bool,
-    drag: DragSession,
+    logic: SliderLogic,
     epoch: Instant,
-    /// Raw value from the latest snapshot (never snapped so off-grid device readings show truthfully).
-    device_value: i64,
     error: Option<String>,
 }
 
@@ -459,21 +550,17 @@ impl HeldSlider {
             window,
             move |this: &mut Self, _, event, window, cx| match event {
                 SliderEvent::Change(v) => {
-                    if !this.enabled || !this.store.read(cx).online() {
-                        return;
+                    let online = this.store.read(cx).online();
+                    if this.logic.on_change(v.end(), online) {
+                        cx.notify();
                     }
-                    let snapped = snap_step(v.end().round() as i64, min, max, step);
-                    this.drag.drag(snapped);
-                    cx.notify();
                 }
                 SliderEvent::Release(v) => {
-                    if !this.enabled || !this.store.read(cx).online() {
-                        this.drag.cancel();
+                    let online = this.store.read(cx).online();
+                    let Some((ticket, value)) =
+                        this.logic.on_release(v.end(), online, this.epoch.elapsed())
+                    else {
                         this.sync(window, cx);
-                        return;
-                    }
-                    let value = snap_step(v.end().round() as i64, min, max, step);
-                    let Some(ticket) = this.drag.release(value, this.epoch.elapsed()) else {
                         return;
                     };
                     this.error = None;
@@ -485,7 +572,7 @@ impl HeldSlider {
                     cx.spawn_in(window, async move |this, cx| {
                         let result = reply.await;
                         let _ = this.update_in(cx, |this, window, cx| {
-                            if this.drag.answered(ticket, result.is_ok()) {
+                            if this.logic.drag.answered(ticket, result.is_ok()) {
                                 this.error = result.err();
                                 this.sync(window, cx);
                             }
@@ -498,18 +585,13 @@ impl HeldSlider {
         .detach();
         cx.observe_in(&store, window, move |this, store, window, cx| {
             let store = store.read(cx);
-            if !store.online() {
-                this.drag.cancel();
+            let read_value = store.snap.as_deref().and_then(&read);
+            if this
+                .logic
+                .on_store_update(store.online(), pages::shown(store, page), read_value)
+            {
                 this.sync(window, cx);
-                return;
             }
-            if !pages::shown(store, page) {
-                return;
-            }
-            if let Some(value) = store.snap.as_deref().and_then(&read) {
-                this.device_value = value;
-            }
-            this.sync(window, cx);
         })
         .detach();
         Self {
@@ -519,22 +601,17 @@ impl HeldSlider {
             label,
             min,
             max,
-            step,
             unit,
-            enabled: true,
-            drag: DragSession::default(),
+            logic: SliderLogic::new(min, max, step, first),
             epoch: Instant::now(),
-            device_value: first,
             error: None,
         }
     }
 
-    /// Optional extra lock (e.g. when a device is sleeping, disconnected, or busy). Defaults to `true`.
+    /// Optional extra lock (e.g. when a device is sleeping or disconnected). Cancels drags when `false`.
     pub fn set_enabled(&mut self, enabled: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if self.enabled != enabled {
-            self.enabled = enabled;
+        if self.logic.set_enabled(enabled) {
             if !enabled {
-                self.drag.cancel();
                 self.sync(window, cx);
             } else {
                 cx.notify();
@@ -542,9 +619,16 @@ impl HeldSlider {
         }
     }
 
+    /// Locks input while the device is busy writing, preserving any held value (R2).
+    pub fn set_busy(&mut self, busy: bool, cx: &mut Context<Self>) {
+        if self.logic.set_busy(busy) {
+            cx.notify();
+        }
+    }
+
     /// Puts the thumb where `held` says without snapping raw device values.
     fn sync(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let shown = self.drag.shown(self.device_value, self.epoch.elapsed());
+        let shown = self.logic.shown(self.epoch.elapsed());
         let thumb = shown.clamp(self.min, self.max) as f32;
         self.state.update(cx, |state, cx| {
             if (state.value().end() - thumb).abs() >= 0.5 {
@@ -557,8 +641,8 @@ impl HeldSlider {
 
 impl Render for HeldSlider {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let online = self.store.read(cx).online() && self.enabled;
-        let value = self.drag.shown(self.device_value, self.epoch.elapsed());
+        let interactive = self.logic.interactive(self.store.read(cx).online());
+        let value = self.logic.shown(self.epoch.elapsed());
         let label = t_str(&self.label).to_string();
         let shown = format_slider_value(value, self.unit.as_deref());
         div()
@@ -578,7 +662,7 @@ impl Render for HeldSlider {
             .child(
                 Slider::new(&self.state)
                     .accessibility_label(label)
-                    .disabled(!online),
+                    .disabled(!interactive),
             )
             .children(
                 self.error
@@ -617,6 +701,7 @@ pub struct HeldToggle {
     /// 0 is off, 1 is on.
     held: Held,
     enabled: bool,
+    busy: bool,
     epoch: Instant,
     device_on: bool,
     error: Option<String>,
@@ -633,6 +718,11 @@ impl HeldToggle {
     ) -> Self {
         cx.observe(&store, move |this, store, cx| {
             let store = store.read(cx);
+            if !store.online() {
+                this.held.cancel();
+                cx.notify();
+                return;
+            }
             if pages::shown(store, page) {
                 this.read(store);
                 cx.notify();
@@ -646,6 +736,7 @@ impl HeldToggle {
             label: label.into(),
             held: Held::default(),
             enabled: true,
+            busy: false,
             epoch: Instant::now(),
             device_on: false,
             error: None,
@@ -654,10 +745,21 @@ impl HeldToggle {
         this
     }
 
-    /// Optional extra lock (e.g. when a device is sleeping, disconnected, or busy). Defaults to `true`.
+    /// Optional extra lock (e.g. when a device is sleeping or disconnected). Cancels held state when `false`.
     pub fn set_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
         if self.enabled != enabled {
             self.enabled = enabled;
+            if !enabled {
+                self.held.cancel();
+            }
+            cx.notify();
+        }
+    }
+
+    /// Locks input while the device is busy writing, preserving any held value (R2).
+    pub fn set_busy(&mut self, busy: bool, cx: &mut Context<Self>) {
+        if self.busy != busy {
+            self.busy = busy;
             cx.notify();
         }
     }
@@ -673,7 +775,7 @@ impl HeldToggle {
     }
 
     fn set(&mut self, on: bool, cx: &mut Context<Self>) {
-        if !self.enabled || !self.store.read(cx).online() {
+        if !self.enabled || self.busy || !self.store.read(cx).online() {
             return;
         }
         let ticket = self.held.release(on.into(), self.epoch.elapsed());
@@ -699,7 +801,7 @@ impl HeldToggle {
 
 impl Render for HeldToggle {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let online = self.store.read(cx).online() && self.enabled;
+        let interactive = self.store.read(cx).online() && self.enabled && !self.busy;
         let on = self.held.shown(self.device_on.into(), self.epoch.elapsed()) != 0;
         let id = SharedString::from(format!("toggle-{:?}-{:?}", self.device, self.control));
         let label = t_str(&self.label).to_string();
@@ -712,7 +814,7 @@ impl Render for HeldToggle {
                     div().flex_1().min_w_0().truncate().child(label.clone()),
                     Switch::new(id.clone())
                         .checked(on)
-                        .disabled(!online)
+                        .disabled(!interactive)
                         .accessibility_label(label)
                         .on_click(cx.listener(|this, on: &bool, _, cx| this.set(*on, cx))),
                 )
@@ -728,7 +830,7 @@ impl Render for HeldToggle {
 
 #[cfg(test)]
 mod tests {
-    use super::{DragSession, format_slider_value, snap_step};
+    use super::{SliderLogic, format_slider_value, snap_step};
     use std::time::Duration;
 
     #[test]
@@ -742,28 +844,72 @@ mod tests {
         assert_eq!(snap_step(1, 0, 1, 7), 1);
         assert_eq!(snap_step(0, 0, 1, 7), 0);
         assert_eq!(snap_step(5, 10, 100, 0), 10);
-        // C4: off-grid readings format truthfully without snapping.
-        assert_eq!(format_slider_value(825, Some("DPI")), "825 DPI");
-        assert_eq!(format_slider_value(15, Some("%")), "15%");
         assert_eq!(format_slider_value(60, Some("%")), "60%");
         assert_eq!(format_slider_value(1600, Some("DPI")), "1600 DPI");
         assert_eq!(format_slider_value(20, None), "20");
     }
 
     #[test]
-    fn drag_cancelled_offline_ignores_later_release() {
-        let mut s = DragSession::default();
-        s.drag(40);
-        assert_eq!(s.shown(10, Duration::from_secs(0)), 40);
-        // Core drops mid-drag -> cancel clears held value and drag flag.
-        s.cancel();
-        assert_eq!(s.shown(10, Duration::from_secs(1)), 10);
+    fn device_value_stays_raw_without_snapping() {
+        // C4/R6: exercises the real `on_store_update` -> `shown` path, not just string formatting.
+        let mut logic = SliderLogic::new(100, 42000, 50, 825);
+        assert_eq!(logic.shown(Duration::from_secs(0)), 825);
+        assert!(logic.on_store_update(true, true, Some(825)));
+        assert_eq!(logic.shown(Duration::from_secs(1)), 825);
+        assert_eq!(
+            format_slider_value(logic.shown(Duration::from_secs(1)), Some("DPI")),
+            "825 DPI"
+        );
+
+        let mut pct = SliderLogic::new(0, 100, 10, 15);
+        assert_eq!(pct.shown(Duration::from_secs(0)), 15);
+        assert!(pct.on_store_update(true, true, Some(15)));
+        assert_eq!(pct.shown(Duration::from_secs(1)), 15);
+    }
+
+    #[test]
+    fn offline_update_cancels_drag_and_blocks_later_release() {
+        // C2/R6: exercises the real `on_store_update(false, ...)` path.
+        let mut logic = SliderLogic::new(0, 100, 1, 10);
+        assert!(logic.on_change(40.0, true));
+        assert_eq!(logic.shown(Duration::from_secs(0)), 40);
+        // Core drops mid-drag.
+        assert!(logic.on_store_update(false, true, None));
+        assert_eq!(logic.shown(Duration::from_secs(1)), 10);
         // Core returns and a stray Release fires without a new Change -> no command sent.
-        assert_eq!(s.release(40, Duration::from_secs(2)), None);
-        assert_eq!(s.shown(10, Duration::from_secs(2)), 10);
+        assert!(logic.on_store_update(true, true, Some(10)));
+        assert_eq!(logic.on_release(40.0, true, Duration::from_secs(2)), None);
+        assert_eq!(logic.shown(Duration::from_secs(2)), 10);
         // Fresh drag + release in the new session works normally.
-        s.drag(60);
-        assert!(s.release(60, Duration::from_secs(3)).is_some());
-        assert_eq!(s.shown(10, Duration::from_secs(3)), 60);
+        assert!(logic.on_change(60.0, true));
+        assert!(
+            logic
+                .on_release(60.0, true, Duration::from_secs(3))
+                .is_some()
+        );
+        assert_eq!(logic.shown(Duration::from_secs(3)), 60);
+    }
+
+    #[test]
+    fn busy_locks_input_without_dropping_held_value() {
+        // R2: releasing a slider then receiving `busy: true` keeps the chosen value shown.
+        let mut logic = SliderLogic::new(0, 100, 1, 20);
+        assert!(logic.on_change(75.0, true));
+        assert!(
+            logic
+                .on_release(75.0, true, Duration::from_secs(0))
+                .is_some()
+        );
+        assert!(logic.set_busy(true));
+        assert!(!logic.interactive(true));
+        assert!(logic.on_store_update(true, true, Some(20)));
+        assert_eq!(logic.shown(Duration::from_secs(1)), 75);
+        // New user input is ignored while busy.
+        assert!(!logic.on_change(10.0, true));
+        assert_eq!(logic.on_release(10.0, true, Duration::from_secs(1)), None);
+        // Once the write finishes, busy clears and the device's new value shows.
+        assert!(logic.set_busy(false));
+        assert!(logic.on_store_update(true, true, Some(75)));
+        assert_eq!(logic.shown(Duration::from_secs(2)), 75);
     }
 }

@@ -50,10 +50,16 @@ impl CachedControl {
         }
     }
 
-    fn set_enabled(&self, enabled: bool, window: &mut Window, cx: &mut App) {
+    fn set_state(&self, enabled: bool, busy: bool, window: &mut Window, cx: &mut App) {
         match self {
-            Self::Slider(e) => e.update(cx, |s, cx| s.set_enabled(enabled, window, cx)),
-            Self::Toggle(e) => e.update(cx, |t, cx| t.set_enabled(enabled, cx)),
+            Self::Slider(e) => e.update(cx, |s, cx| {
+                s.set_enabled(enabled, window, cx);
+                s.set_busy(busy, cx);
+            }),
+            Self::Toggle(e) => e.update(cx, |t, cx| {
+                t.set_enabled(enabled, cx);
+                t.set_busy(busy, cx);
+            }),
         }
     }
 }
@@ -482,7 +488,8 @@ impl Devices {
         let online = self.store.read(cx).online();
         let mut live = HashSet::new();
         for d in hardware_devices(snap) {
-            let dev_enabled = online && d.connection == ConnectionState::Online && !d.busy;
+            let dev_online = online && d.connection == ConnectionState::Online;
+            let dev_busy = d.busy;
             // Standalone Level / Brightness controls (e.g. fake device, receiver) without an Extra descriptor.
             let has_extra = |cid: &ControlId| {
                 d.extras
@@ -529,7 +536,7 @@ impl Devices {
                         .insert(key.clone(), (spec_key, CachedControl::Slider(entity)));
                 }
                 if let Some((_, ctl)) = self.controls.get(&key) {
-                    ctl.set_enabled(dev_enabled, window, cx);
+                    ctl.set_state(dev_online, dev_busy, window, cx);
                 }
             }
             // Only show inline Brightness on devices that don't have a dedicated Monitor/LCD page.
@@ -578,7 +585,7 @@ impl Devices {
                         .insert(key.clone(), (spec_key, CachedControl::Slider(entity)));
                 }
                 if let Some((_, ctl)) = self.controls.get(&key) {
-                    ctl.set_enabled(dev_enabled, window, cx);
+                    ctl.set_state(dev_online, dev_busy, window, cx);
                 }
             }
 
@@ -647,7 +654,7 @@ impl Devices {
                                 .insert(key.clone(), (spec_key, CachedControl::Slider(entity)));
                         }
                         if let Some((_, ctl)) = self.controls.get(&key) {
-                            ctl.set_enabled(dev_enabled, window, cx);
+                            ctl.set_state(dev_online, dev_busy, window, cx);
                         }
                     }
                     ExtraKind::Toggle => {
@@ -681,7 +688,7 @@ impl Devices {
                                 .insert(key.clone(), (spec_key, CachedControl::Toggle(entity)));
                         }
                         if let Some((_, ctl)) = self.controls.get(&key) {
-                            ctl.set_enabled(dev_enabled, window, cx);
+                            ctl.set_state(dev_online, dev_busy, window, cx);
                         }
                     }
                     ExtraKind::List => {}

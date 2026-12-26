@@ -14,6 +14,7 @@ use std::collections::{HashMap, HashSet};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use sysvane_ui_logic::metrics;
@@ -141,6 +142,11 @@ impl Banner {
     }
 }
 
+struct ElevationWaiter {
+    senders: Mutex<Vec<async_channel::Sender<()>>>,
+    expired: AtomicBool,
+}
+
 /// Shared elevation state so `Shell` and `Settings` stay in sync without touching `pages/mod.rs`.
 #[derive(Default)]
 pub struct Elevation {
@@ -149,7 +155,7 @@ pub struct Elevation {
     /// True after 5 s connected with admin + PawnIO and still no CPU temperature reading.
     no_temp: bool,
     /// Signals when the active `restart_elevated` thread returns, so app shutdown can wait.
-    in_flight: Option<Arc<Mutex<Vec<async_channel::Sender<()>>>>>,
+    in_flight: Option<Arc<ElevationWaiter>>,
     dismissed: HashSet<NoticeKind>,
 }
 
@@ -162,16 +168,20 @@ pub fn elevation_entity(cx: &App) -> Option<Entity<Elevation>> {
 }
 
 /// When `restart_elevated` is running, returns a receiver that fires when it finishes or after 35 s.
+/// On timeout, marks `expired` (so the worker will not kill the core afterward) and calls
+/// `fallback_start_core()` before unblocking exit.
 pub fn elevation_done_rx(cx: &App) -> Option<async_channel::Receiver<()>> {
-    let waiters = elevation_entity(cx)?.read(cx).in_flight.clone()?;
+    let waiter = elevation_entity(cx)?.read(cx).in_flight.clone()?;
     let (tx, rx) = async_channel::bounded(1);
-    if let Ok(mut list) = waiters.lock() {
+    if let Ok(mut list) = waiter.senders.lock() {
         list.push(tx.clone());
     } else {
         return None;
     }
     std::thread::spawn(move || {
         std::thread::sleep(Duration::from_secs(35));
+        waiter.expired.store(true, Ordering::SeqCst);
+        fallback_start_core();
         let _ = tx.try_send(());
     });
     Some(rx)
@@ -187,20 +197,23 @@ pub fn request_elevate(store: Entity<Store>, window: &mut Window, cx: &mut App) 
     if elev.read(cx).busy {
         return;
     }
-    let waiters: Arc<Mutex<Vec<async_channel::Sender<()>>>> = Arc::default();
+    let waiter = Arc::new(ElevationWaiter {
+        senders: Mutex::new(Vec::new()),
+        expired: AtomicBool::new(false),
+    });
     elev.update(cx, |e, cx| {
         e.busy = true;
         e.error = None;
-        e.in_flight = Some(waiters.clone());
+        e.in_flight = Some(waiter.clone());
         e.dismissed.remove(&NoticeKind::Admin);
         cx.notify();
     });
     let hwnd = window_hwnd(window);
     let (tx, rx) = async_channel::bounded(1);
-    let waiters_done = waiters.clone();
+    let waiter_bg = waiter.clone();
     std::thread::spawn(move || {
-        let result = restart_elevated(hwnd);
-        if let Ok(mut list) = waiters_done.lock() {
+        let result = restart_elevated(hwnd, &waiter_bg.expired);
+        if let Ok(mut list) = waiter_bg.senders.lock() {
             for w in list.drain(..) {
                 let _ = w.try_send(());
             }
@@ -217,6 +230,11 @@ pub fn request_elevate(store: Entity<Store>, window: &mut Window, cx: &mut App) 
             e.in_flight = None;
         });
         if let Err(err) = result {
+            // R3: if the user retried while offline and cancelled/failed, restore the core.
+            let online = store.read_with(cx, |s, _| s.online());
+            if !online {
+                std::thread::spawn(fallback_start_core);
+            }
             elev_bg.update(cx, |e, cx| {
                 e.busy = false;
                 e.error = Some(err);
@@ -445,6 +463,7 @@ fn interpret_debug_launch(res: Result<Option<i32>, (u32, String)>) -> Result<(),
 fn restart_elevated_with(
     is_debug: bool,
     core_exe: Option<&Path>,
+    expired: &AtomicBool,
     run_elevated: impl FnOnce(
         &Path,
         Option<&str>,
@@ -466,6 +485,9 @@ fn restart_elevated_with(
         ))));
     }
     if is_debug {
+        if expired.load(Ordering::SeqCst) {
+            return Err(ElevateError::Cancelled);
+        }
         if let Err(e) = kill_core() {
             fallback_start();
             return Err(ElevateError::KillFailed(e));
@@ -481,6 +503,10 @@ fn restart_elevated_with(
         Some("--register-task"),
         Some(REGISTER_TIMEOUT),
     ))?;
+    // R1: do not kill the running core after the shutdown wait deadline already expired.
+    if expired.load(Ordering::SeqCst) {
+        return Err(ElevateError::Cancelled);
+    }
     if let Err(e) = kill_core() {
         fallback_start();
         return Err(ElevateError::KillFailed(e));
@@ -495,11 +521,12 @@ fn restart_elevated_with(
     }
 }
 
-fn restart_elevated(hwnd: isize) -> Result<(), ElevateError> {
+fn restart_elevated(hwnd: isize, expired: &AtomicBool) -> Result<(), ElevateError> {
     let core = core_exe_path();
     restart_elevated_with(
         cfg!(debug_assertions),
         core.as_deref(),
+        expired,
         |exe, args, timeout| shell_execute_runas(hwnd, exe, args, timeout),
         kill_core_process,
         run_task,
@@ -523,11 +550,15 @@ fn select_banner(
         });
     }
     if !online {
-        // C1: if elevation failed and the core did not come back up, keep the error and Retry button visible.
-        if !host.admin && elevation.error.is_some() {
+        // C1/R4: keep retryable elevation error visible when offline, unless dismissed or cancelled.
+        if !host.admin
+            && !elevation.dismissed.contains(&NoticeKind::Admin)
+            && let Some(err) = &elevation.error
+            && *err != ElevateError::Cancelled
+        {
             return Some(Banner::Admin {
                 elevating: false,
-                error: elevation.error.clone(),
+                error: Some(err.clone()),
             });
         }
         return Some(Banner::Offline(link_label.to_string()));
@@ -1023,6 +1054,31 @@ mod tests {
                 error: Some(ElevateError::NotElevated)
             })
         );
+        // R4: dismissed or cancelled admin error while offline yields to the offline banner.
+        let mut failed_dismissed = Elevation {
+            error: Some(ElevateError::NotElevated),
+            ..Elevation::default()
+        };
+        failed_dismissed.dismissed.insert(NoticeKind::Admin);
+        assert!(matches!(
+            select_banner(
+                false,
+                "lost",
+                &host(false, false),
+                false,
+                &failed_dismissed,
+                None
+            ),
+            Some(Banner::Offline(_))
+        ));
+        let cancelled = Elevation {
+            error: Some(ElevateError::Cancelled),
+            ..Elevation::default()
+        };
+        assert!(matches!(
+            select_banner(false, "lost", &host(false, false), false, &cancelled, None),
+            Some(Banner::Offline(_))
+        ));
         assert!(matches!(
             select_banner(false, "lost", &host(false, false), false, &e, None),
             Some(Banner::Offline(_))
@@ -1098,9 +1154,11 @@ mod tests {
         let killed = Cell::new(false);
         let restored = Cell::new(false);
         // Cancel during release --register-task must not kill the running core.
+        let expired = std::sync::atomic::AtomicBool::new(false);
         let r = restart_elevated_with(
             false,
             Some(&tmp),
+            &expired,
             |_, args, wait| {
                 assert_eq!(args, Some("--register-task"));
                 assert!(wait.is_some());
@@ -1113,9 +1171,30 @@ mod tests {
             || Ok(()),
             || restored.set(true),
         );
-        let _ = std::fs::remove_file(&tmp);
         assert_eq!(r, Err(ElevateError::Cancelled));
         assert!(!killed.get());
         assert!(!restored.get());
+
+        // R1: expired deadline during release registration must not kill the running core.
+        let killed_exp = Cell::new(false);
+        let expired_late = std::sync::atomic::AtomicBool::new(false);
+        let r2 = restart_elevated_with(
+            false,
+            Some(&tmp),
+            &expired_late,
+            |_, _, _| {
+                expired_late.store(true, std::sync::atomic::Ordering::SeqCst);
+                Ok(Some(0))
+            },
+            || {
+                killed_exp.set(true);
+                Ok(())
+            },
+            || Ok(()),
+            || {},
+        );
+        let _ = std::fs::remove_file(&tmp);
+        assert_eq!(r2, Err(ElevateError::Cancelled));
+        assert!(!killed_exp.get());
     }
 }
