@@ -470,7 +470,7 @@ mod tests {
         pub(super) refuses: Option<u16>,
         index: u8,
         bank: u8,
-        in_config: bool,
+        pub(super) in_config: bool,
         /// Writes of the data port that did not select a bank: a fan setting changed.
         pub(super) forbidden: Vec<(u16, u64)>,
         pub(super) config_writes: Vec<(u64, u64)>,

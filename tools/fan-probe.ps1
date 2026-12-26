@@ -98,6 +98,14 @@ function Invoke-Watchdog([int]$Parent, [int]$Seconds) {
             # Without a parent the reader touches nothing more, so it ends with its current register.
             Wait-Process -Id $reader.ProcessId -Timeout $SettleLimit -ErrorAction SilentlyContinue
             if (Get-Process -Id $reader.ProcessId -ErrorAction SilentlyContinue) {
+                # The parent that would warn is gone. Written first; a failure here must not delay the start.
+                if ($Unlock) {
+                    try {
+                        Set-Content -LiteralPath (Join-Path $OutDir 'WARNING-chip-may-be-unlocked.txt') `
+                            "$(Get-Date -Format o) The reader had to be killed while -Unlock was in use. The fan chip may still be UNLOCKED. Shut the PC down (not Restart), wait a few seconds, then start it."
+                    }
+                    catch { Write-Warning "warning file: $_" }
+                }
                 Stop-Process -Id $reader.ProcessId -Force -ErrorAction SilentlyContinue
                 Start-Sleep $HangGrace
             }
@@ -160,9 +168,15 @@ function Start-Probe([string]$Folder, [string]$Fake) {
 }
 
 # A hidden process with its own console, so closing our window does not take it down.
+function Get-WatchdogArguments([string[]]$Extra = @()) {
+    $arguments = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $PSCommandPath,
+        '-Role', 'Watchdog', '-ParentPid', "$PID", '-OutDir', $OutDir) + $Extra
+    if ($Unlock) { $arguments += '-Unlock' }
+    ConvertTo-Arguments $arguments
+}
+
 function Start-Watchdog([string[]]$Extra = @()) {
-    $arguments = ConvertTo-Arguments (@('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $PSCommandPath,
-        '-Role', 'Watchdog', '-ParentPid', "$PID") + $Extra)
+    $arguments = Get-WatchdogArguments $Extra
     Start-Process -FilePath (Get-Process -Id $PID).Path -ArgumentList $arguments -WindowStyle Hidden | Out-Null
 }
 
@@ -251,7 +265,8 @@ function Show-Plan {
     if ($Unlock) {
         '-Unlock: if, and only if, everything else passes and CR 0x28 bit 4 is set, write CR 0x28 with that bit cleared,'
         '   read it back, read the fans, then write the value found before and read it back (also after an error,'
-        '   a time limit, the service starting or this script dying). A killed reader leaves it unlocked.'
+        '   a time limit, the service starting or this script dying). A killed reader leaves it unlocked; if the watchdog'
+        '   killed it, a WARNING file is written in the result folder.'
     }
     else { 'Without -Unlock a locked monitor (CR 0x28 bit 4) is recorded and not opened.' }
     '6. Three passes. Ports: index 0x295, data 0x296; bank register 0x4E. Each pass notes the index and bank'
@@ -399,7 +414,23 @@ function Invoke-SelfTest {
         $p = Read-Probe
         Check '-Unlock, service started by another program: stops and locks again' ($p.status -like 'stopped*' -and $p.unlock.relocked -eq $true -and
             [array]::IndexOf((Get-Log), 'relock') -gt [array]::IndexOf((Get-Log), 'START'))
+        $warning = Join-Path $folder 'WARNING-chip-may-be-unlocked.txt'
+        Check '-Unlock: the watchdog is told the result folder and the flag' ((Get-WatchdogArguments) -match '-OutDir .*fan selftest.* -Unlock$')
+        # This process stands in for the parent, so the watchdog finds the reader that is its child.
+        Reset-Service 'Stopped'
+        $reader = Start-Probe $folder 'hang-locked'
+        Wait-Log 'begin' 1
+        Invoke-Watchdog $PID 1
+        Check '-Unlock, watchdog kills a stuck reader: warning file written, service started' ($reader.HasExited -and (Test-Path -LiteralPath $warning) -and
+            (Read-Probe).unlock.relocked -eq $false -and (& $script:SvcStatus) -eq 'Running')
+        Remove-Item -LiteralPath $warning -ErrorAction SilentlyContinue
+
         $Unlock = $false
+        Reset-Service 'Stopped'
+        $reader = Start-Probe $folder 'hang'
+        Wait-Log 'begin' 1
+        Invoke-Watchdog $PID 1
+        Check 'without -Unlock a killed reader leaves no warning file' ($reader.HasExited -and -not (Test-Path -LiteralPath $warning))
 
         Reset-Service
         $r = Invoke-PausedRead { Invoke-Probe $folder 30 'zero' { $null } } {}
@@ -445,7 +476,7 @@ if ($Role -eq 'TestParent') {
     # Self-test only: the parent that gets killed.
     Use-FileService
     & $script:SvcStop
-    Start-Watchdog @('-OutDir', $OutDir, '-FileService')
+    Start-Watchdog @('-FileService')
     Invoke-Probe $OutDir 30 $(if ($Unlock) { 'slow-locked' } else { 'slow' }) { $null } | Out-Null
     exit 0
 }

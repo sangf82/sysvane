@@ -89,7 +89,7 @@ impl Port for Slow {
         }
         log("begin");
         std::thread::sleep(match self.1.as_str() {
-            "hang" => Duration::from_secs(60),
+            "hang" | "hang-locked" => Duration::from_secs(60),
             "slow" | "slow-locked" => Duration::from_millis(100),
             _ => Duration::ZERO,
         });
@@ -108,7 +108,15 @@ fn port(attempt: u32) -> Result<Box<dyn Port>, String> {
                 fake.hwm
                     .extend([(tach, 0), (tach + 1, 0), (duty, 0), (mode, 0)]);
             }
-            if ["locked", "slow-locked", "stuck-lock", "relock-fails"].contains(&kind.as_str()) {
+            if [
+                "locked",
+                "slow-locked",
+                "hang-locked",
+                "stuck-lock",
+                "relock-fails",
+            ]
+            .contains(&kind.as_str())
+            {
                 // Bits besides the lock, which must come through unchanged.
                 fake.config.insert(LOCK_REGISTER, 0x13);
             }
@@ -255,6 +263,13 @@ fn passes(
         let Some(was) = Locked::new(value).filter(|_| unlock) else {
             return refused("The fan chip's monitor is locked");
         };
+        // This value is what gets written back, so one bad read of it must not be believed.
+        let again = read(port, CONFIG_IN, LOCK_REGISTER)?;
+        if value == 0xFF || again != u16::from(value) {
+            return refused(&format!(
+                "CR 0x28 read {value:#04x} then {again:#04x}: not written"
+            ));
+        }
         if !quiet() {
             return Err(ChipError::Busy);
         }
@@ -393,6 +408,7 @@ mod tests {
         assert_eq!(lock_writes(&fake), [0x03, 0x13]);
         assert_eq!(fake.config[&LOCK_REGISTER], 0x13);
         assert_eq!(fake.forbidden, []);
+        assert!(!fake.in_config);
         assert_eq!(report["passes"][0]["headers"][1]["rpm"], 1000);
         assert_eq!(
             report["unlock"],
@@ -411,12 +427,14 @@ mod tests {
         let (outcome, report) = look(&mut fake, free, false);
         assert!(matches!(outcome, Err(ChipError::Failed(why)) if why.ends_with("is locked")));
         assert!(lock_writes(&fake).is_empty() && report["unlock"].is_null());
+        assert!(!fake.in_config);
 
         let mut fake = locked();
         fake.config.insert(LOCK_REGISTER, 0x03);
         let (outcome, report) = look(&mut fake, free, true);
         assert_eq!(outcome, Ok(()));
         assert!(lock_writes(&fake).is_empty() && report["unlock"].is_null());
+        assert!(!fake.in_config);
     }
 
     /// Fails every read of the monitor's data port after the first few.
@@ -441,14 +459,68 @@ mod tests {
         assert!(matches!(outcome, Err(ChipError::Failed(_))));
         assert_eq!(report["unlock"]["relocked"], true);
         assert_eq!(broken.0.config[&LOCK_REGISTER], 0x13);
+        assert!(!broken.0.in_config);
 
         // Stopped at each point in turn, from before the unlock to the last register.
-        for allowed in 0..90 {
+        FREE_FOR.set(u32::MAX);
+        look(&mut locked(), counted, true).0.unwrap();
+        let asked = u32::MAX - FREE_FOR.get();
+        for allowed in 0..=asked {
             let mut fake = locked();
             FREE_FOR.set(allowed);
             let (_, report) = look(&mut fake, counted, true);
             assert_eq!(fake.config[&LOCK_REGISTER], 0x13, "stopped after {allowed}");
             assert_ne!(report["unlock"]["relocked"], false);
+            assert!(!fake.in_config, "stopped after {allowed}");
+        }
+    }
+
+    /// Panics on one read of the monitor's data port, after the first few.
+    struct Panics(Fake, u32);
+
+    impl Port for Panics {
+        fn call(&mut self, name: &CStr, input: &[u64], out: &mut [u64]) -> Result<(), i32> {
+            if name == PIO_IN {
+                self.1 = self.1.wrapping_sub(1);
+                assert!(self.1 != 0, "the chip fake panics here");
+            }
+            self.0.call(name, input, out)
+        }
+    }
+
+    #[test]
+    fn a_panic_midway_still_locks_again() {
+        let mut fake = Panics(locked(), 6);
+        let caught = catch_unwind(AssertUnwindSafe(|| look(&mut fake, free, true).0));
+        assert!(caught.is_err());
+        assert_eq!(fake.0.config[&LOCK_REGISTER], 0x13);
+        assert!(!fake.0.in_config);
+    }
+
+    /// Answers the first read of CR 0x28 wrongly.
+    struct Misreads(Fake, Option<u16>);
+
+    impl Port for Misreads {
+        fn call(&mut self, name: &CStr, input: &[u64], out: &mut [u64]) -> Result<(), i32> {
+            self.0.call(name, input, out)?;
+            if name == CONFIG_IN
+                && input[0] == LOCK_REGISTER
+                && let Some(wrong) = self.1.take()
+            {
+                out[0] = wrong.into();
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn one_bad_read_of_the_lock_register_is_never_written_back() {
+        for wrong in [0xFF, 0x52] {
+            let mut fake = Misreads(locked(), Some(wrong));
+            let (outcome, report) = look(&mut fake, free, true);
+            assert!(matches!(outcome, Err(ChipError::Failed(why)) if why.ends_with("not written")));
+            assert!(lock_writes(&fake.0).is_empty() && report["unlock"].is_null());
+            assert!(!fake.0.in_config);
         }
     }
 
@@ -460,6 +532,7 @@ mod tests {
         assert!(matches!(outcome, Err(ChipError::Failed(why)) if why.ends_with("did not unlock")));
         assert_eq!(report["passes"], json!([]));
         assert_eq!(report["unlock"]["relocked"], true);
+        assert!(!fake.in_config);
     }
 
     #[test]
@@ -470,5 +543,6 @@ mod tests {
         assert!(matches!(outcome, Err(ChipError::Failed(why)) if why.contains("NOT locked again")));
         assert_eq!(report["unlock"]["relocked"], false);
         assert_eq!(lock_writes(&fake), [0x03, 0x13, 0x13, 0x13]);
+        assert!(!fake.in_config);
     }
 }
