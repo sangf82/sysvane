@@ -18,6 +18,61 @@ Historical inputs (not re-verified here): `docs/research/2026-11-08-universal-pc
 
 Unrelated but noted: `AMD SMBUS` present (the same bus M6 RGB will need).
 
+### 1a. First real reads on this PC (2026-12-26)
+
+Read with a one-off script (since removed), BIOS 0327, `AsusFanControlService` stopped for about 1.5 s and started again each time.
+
+| Read | Answer |
+|---|---|
+| `ASUSManagement.asio_hw_fun21` (ACPI `RHWM`, ports 0x295/0x296), 15 calls: identity bytes and CPU_FAN's tachometer, duty and mode, 3 passes | All 0, no error. CPU_FAN's mode was written as 0x40 by ASUS's service and its duty is never 0, so **this register path does not work on this board**. It was removed |
+| `GetFanPolicy` `FanType` 0..=3 | `ErrorCode` 0, `Mode` `AUTO`, `Profile` `STANDARD`, `LowLimit` 200 (unit unknown, not shown), `Source` null for 0 and `CPU` for 1..=3. Under 8 ms |
+| `GetFanPolicy` `FanType` 4 | `ErrorCode` 3: this BIOS has no policy for the AIO pump header. Not asked again |
+
+From this PC's ACPI tables: `RHWM` unlocks the monitor's I/O space (CR 0x28 bit 4) around each access, writes the bank to index 0x4E and reads at 0x295/0x296, under the mutex `ASMX`. `GetFanPolicy` and `GetManualFanCurve` are SMIs under `WMTX`.
+
+From `AsusFanControlService`'s log: the chip is an NCT6701D; five fans (CPU, Chassis 1 to 3, AIO pump) on chip channels 1, 0, 2, 3 and 6; curves are written at service start, and nothing is logged while it idles.
+
+### 1b. Reading speeds through PawnIO (2026-12-26, written and tested with a fake chip; not yet run here)
+
+`LpcIO.bin` from the official `namazso/PawnIO.Modules` release 0.2.12 (LGPL-2.1), SHA-256 `b3896a1cab0d808fca31fe2ebcae045d59dac690da87b17c858bb8da357eb45e`, is in `core/assets/pawnio/`. It lets its caller write any Super I/O register, so `core/src/modules/fan/lpc.rs` holds the write allow-list. NCT6701D (chip id 0xD806 per LibreHardwareMonitor c1b6a53): monitor at logical device 0x0B, base 0x290, index 0x295, data 0x296, bank register 0x4E. The driver does not unlock or enable the monitor. `tools/fan-probe.ps1` is the one-off real read, with ASUS's service paused; four bytes all 0x00 or all 0xFF count as unreadable.
+
+### 1c. First PawnIO read on this PC (2026-12-26 13:56): the monitor is locked
+
+`tools/fan-probe.ps1` at `b0ea552`, BIOS 0327, AsusFanControlService paused for 0.8 s:
+
+| Register | Value |
+|---|---|
+| chip id (0x20) | 0xD806 |
+| monitor enable (LDN 0x0B, 0x30) | 0x03 (on) |
+| base (0x60, read twice) | 0x0290 |
+| CR 0x64 (read twice) | 0x0A00 |
+| CR 0x28 | 0x10: hardware-monitor I/O space locked |
+
+No fan register was read. To read, bit 4 of CR 0x28 has to be cleared:
+
+- Linux `nct6775` (GPL-2.0, facts only), `nct6791_enable_io_mapping`: if bit 4 is set, writes the value without it, and leaves it so.
+- LibreHardwareMonitor (MPL-2.0, facts only), `NuvotonDisableIOSpaceLock`, used for NCT6701D too: the same, also left open.
+- This board's ACPI `RHWM` opens it and then restores it.
+- The 0x0A00 address at CR 0x64 is not a way round: `LpcIO.bin` opens ports only for the addresses at CR 0x60 and 0x62.
+
+`tools/fan-probe.ps1 -Unlock` does what `RHWM` does: clear the bit, read, write the old value back, each checked by reading. Only the probe (a test build) can; the driver cannot. A probe that is killed while the chip is open leaves bit 4 clear, expected until the machine is powered off (not verified). Not yet run here.
+
+### 1d. Unlocked read on this PC (2026-12-26 14:17), and reading from the Fan page (D-20)
+
+`tools/fan-probe.ps1 -Unlock`: CR 0x28 0x10 -> 0x00 -> 0x10, `relocked: true`.
+
+| Channel | Header | RPM | Duty |
+|---|---|---|---|
+| 1 | CPU_FAN | 1112 | 58% |
+| 6 | AIO_PUMP | 2947 | 88% |
+| 0, 2, 3 | CHA_FAN1..3 | 0 (tach 0xFF/0x1F) | 82% |
+| 4 | unknown header | 1491 | 60% |
+| 5 | unknown | no signal | |
+
+Channel 4 turns but is not tied to a header name yet, so the driver does not show it.
+
+Owner's decision D-20: SysVane may read the speeds from the chip only while the Fan page is on screen, also while AsusFanControlService runs (stopped or absent; or running, with its process and the machine awake for 60 s); each visit unlocks, reads and locks again under the ISA bus mutex. Fan writes stay forbidden (D-8). The BIOS methods (SMI) are still called only while the service is stopped.
+
 ## 2. PawnIO state
 
 - The PawnIO driver is in the DriverStore (`pawnio.inf_amd64_a72a2f969b8b7496\PawnIO.sys`). Its service `PawnIO` is **Stopped / Manual**.

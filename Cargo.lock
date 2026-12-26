@@ -8181,6 +8181,7 @@ dependencies = [
  "sysvane-wire",
  "toml 1.2.1+spec-1.1.0",
  "tray-icon 0.26.1",
+ "windows 0.62.2",
  "windows-sys 0.61.2",
 ]
 

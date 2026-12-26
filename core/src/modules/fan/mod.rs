@@ -3,10 +3,13 @@
 // shortcut: no caller until Phase 2B; remove this allow when one exists.
 #![allow(dead_code)]
 
+pub mod asus;
 pub mod backend;
 pub mod config;
 pub mod curve;
+pub mod lpc;
 pub mod safety;
+pub mod wmi;
 
 use backend::{FanMode, FanWriteBackend, FanWriteToken};
 use curve::{Curve, Follower};

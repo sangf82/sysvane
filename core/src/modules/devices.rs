@@ -341,7 +341,12 @@ impl Inner {
         if self.shutting_down.load(Ordering::Acquire) {
             return;
         }
-        if matches!(command.device, DeviceId::Fan(_))
+        // The Fan page's lease goes to the module; every other fan command is refused here.
+        let lease = matches!(
+            (&command.control, &command.value),
+            (ControlId::Preview, ControlValue::Bool(_))
+        );
+        if matches!(command.device, DeviceId::Fan(_)) && !lease
             || matches!(
                 command.control,
                 ControlId::FanMode | ControlId::FanCurve | ControlId::FanSpeed(_)
@@ -861,6 +866,15 @@ mod tests {
             !called.load(Ordering::SeqCst),
             "fan module set() must never be called"
         );
+        // Only the Fan page's lease reaches it, and it leaves the error on screen.
+        assert!(d.submit(Command {
+            protocol: PROTOCOL,
+            device: DeviceId::Fan(0),
+            control: ControlId::Preview,
+            value: ControlValue::Bool(true),
+        }));
+        wait("fan lease delivered", || called.load(Ordering::SeqCst));
+        assert!(d.snapshot()[0].error.is_some());
         d.shutdown();
     }
 

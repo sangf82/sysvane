@@ -43,6 +43,15 @@ pub fn guard_command(
         control,
         ControlId::FanMode | ControlId::FanCurve | ControlId::FanSpeed(_)
     );
+    // The Fan page's lease: it starts reading, and writes nothing.
+    if matches!(id, DeviceId::Fan(_))
+        && matches!(
+            (control, value),
+            (ControlId::Preview, ControlValue::Bool(_))
+        )
+    {
+        return Ok(());
+    }
     let has_fan = caps.contains(&CapabilityKind::Fan);
     let fan_only = caps == [CapabilityKind::Fan];
     if matches!(id, DeviceId::Fan(_)) || fan_only || fan_control {
@@ -267,6 +276,20 @@ mod tests {
             let err = guard_command(&id, caps, &[], &ctl, &val).unwrap_err();
             assert!(err.contains("read-only"), "{err}");
         }
+
+        // The Fan page's lease passes, as a `Bool` on a fan only.
+        let lease = |id, value| {
+            guard_command(
+                &id,
+                &[CapabilityKind::Fan],
+                &[],
+                &ControlId::Preview,
+                &value,
+            )
+        };
+        assert!(lease(DeviceId::Fan(0), ControlValue::Bool(true)).is_ok());
+        assert!(lease(DeviceId::Fan(0), ControlValue::Int(1)).is_err());
+        assert!(lease(DeviceId::Fake, ControlValue::Bool(true)).is_err());
 
         // Explicitly non-fan controls on a multi-capability device remain allowed.
         assert!(

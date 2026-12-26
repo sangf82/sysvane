@@ -6,6 +6,8 @@ pub enum Mode {
     GpuWorker,
     /// Child that reads the AMD CPU temperature through PawnIO. Elevated because its parent is.
     TempWorker,
+    /// Child that reads the ASUS fans through the BIOS, which can hang.
+    FanWorker,
     /// Elevated one-shot run by the installer: registers the scheduled task that starts the core.
     RegisterTask,
     UnregisterTask,
@@ -14,9 +16,10 @@ pub enum Mode {
 }
 
 impl Mode {
-    const ALL: [Mode; 5] = [
+    const ALL: [Mode; 6] = [
         Mode::GpuWorker,
         Mode::TempWorker,
+        Mode::FanWorker,
         Mode::RegisterTask,
         Mode::UnregisterTask,
         Mode::ProbeScaling,
@@ -26,6 +29,7 @@ impl Mode {
         match self {
             Mode::GpuWorker => "--gpu-worker",
             Mode::TempWorker => "--temp-worker",
+            Mode::FanWorker => "--fan-worker",
             Mode::RegisterTask => "--register-task",
             Mode::UnregisterTask => "--unregister-task",
             Mode::ProbeScaling => "--probe-scaling",

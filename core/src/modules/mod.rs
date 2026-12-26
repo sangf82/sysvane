@@ -226,7 +226,11 @@ impl Host {
                     Err(RecvTimeoutError::Timeout) => Job::Tick,
                     Err(RecvTimeoutError::Disconnected) => break,
                 };
-                let tick = matches!(job, Job::Tick);
+                // The Fan page's lease repeats like a tick: it must not clear an error or show as busy.
+                let tick = matches!(
+                    job,
+                    Job::Tick | Job::Set(DeviceId::Fan(_), ControlId::Preview, _)
+                );
                 let child_target: Option<StableId> = match &job {
                     Job::Set(target, _, _) if target != &worker_id => match target {
                         DeviceId::Id(cid) => Some(cid.clone()),
