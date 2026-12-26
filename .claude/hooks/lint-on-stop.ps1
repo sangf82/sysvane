@@ -158,7 +158,7 @@ $errors = @()
 if ($rust) {
     $out = cargo fmt --all -- --check 2>&1 | Out-String
     if ($LASTEXITCODE -ne 0) { $errors += "cargo fmt --check:`n$out" }
-    $out = cargo clippy -p sysvane-core -p sysvane-wire --all-targets -- -D warnings 2>&1 | Out-String
+    $out = cargo clippy -p sysvane-core -p sysvane-wire -p sysvane-ui-logic -p sysvane-gpui --all-targets -- -D warnings 2>&1 | Out-String
     if ($LASTEXITCODE -ne 0) { $errors += "cargo clippy:`n$out" }
 }
 if ($ts) {

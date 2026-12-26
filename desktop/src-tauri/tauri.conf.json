@@ -27,6 +27,8 @@
   },
   "bundle": {
     "active": true,
+    "license": "AGPL-3.0-only",
+    "copyright": "Copyright (c) 2026 sangf82",
     "targets": [
       "nsis"
     ],
@@ -35,6 +37,7 @@
       "../../target/release/sysvane-core.exe": "sysvane-core.exe",
       "../../LICENSE": "LICENSE",
       "../../THIRD-PARTY-NOTICES.md": "THIRD-PARTY-NOTICES.md",
+      "../../LICENSES-THIRD-PARTY.txt": "LICENSES-THIRD-PARTY.txt",
       "../../core/src/modules/steelseries/COPYING": "licenses/steelseries-COPYING",
       "../../core/assets/pawnio/COPYING": "licenses/pawnio-COPYING"
     },

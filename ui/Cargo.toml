@@ -1,0 +1,40 @@
+[package]
+name = "sysvane-gpui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+# Pinned: GPUI and the Kit change their API often.
+gpui-kit = { version = "=1.1.0", default-features = false, features = ["gpui-pre", "component", "assets"] }
+sysvane-wire = { path = "../wire" }
+sysvane-ui-logic = { path = "../desktop/logic" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+async-channel = "2"
+# The title bar follows the theme.
+raw-window-handle = "0.6"
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Globalization",
+    "Win32_Graphics_Dwm",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_Pipes",
+    "Win32_System_Threading",
+] }
+
+[build-dependencies]
+serde_json = "1"
+
+[dev-dependencies]
+sysvane-wire = { path = "../wire", features = ["sample"] }
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_Pipes",
+] }

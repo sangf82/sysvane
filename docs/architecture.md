@@ -33,6 +33,8 @@ sysvane/
 │        ├─ rgb/                 M6 live: backend (OpenRGB CLI), config, conflicts (STOP_PENDING wait, error codes)
 │        └─ fan/                 M7 Phase 2A (read-only): backend (FanWriteToken), config, curve, safety
 │
+├─ ui/src/                       sysvane-gpui (GPUI): link, store, shell, theme, widgets, pages/ (one module each)
+│
 ├─ wire/src/                     consts, id (StableId, SettingKey), command, snapshot, lib (mirror test)
 │
 ├─ desktop/                      sysvane-ui

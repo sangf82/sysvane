@@ -20,6 +20,9 @@ Every copied or derived piece keeps its copyright notice and gets a row here. Up
 
 | Component | Used for | Licence |
 |---|---|---|
+| [GPUI](https://github.com/zed-industries/zed) (`gpui`, `gpui_platform` 0.3.0) | GPUI UI | Apache-2.0, text in `LICENSES-THIRD-PARTY.txt` |
+| [GPUI Kit](https://github.com/longbridge/gpui-kit) | GPUI UI components | Apache-2.0, text in `LICENSES-THIRD-PARTY.txt` |
+| [Lucide](https://lucide.dev) icons, through GPUI Kit | GPUI UI icons | ISC (some icons MIT), text in `LICENSES-THIRD-PARTY.txt` |
 | PawnIO module `AMDFamily17.bin` (`core/assets/pawnio/`) | CPU temperature | LGPL-2.1, see `core/assets/pawnio/COPYING` in the source |
 | [PawnIO](https://github.com/namazso/PawnIO.Setup) setup, downloaded by the installer | CPU temperature | Driver: GPL-2.0-or-later with an exception for modules and programs that use only its IOCTL interface ([PawnIO](https://github.com/namazso/PawnIO)). Not redistributed by SysVane |
 | [OpenRGB](https://codeberg.org/OpenRGB/OpenRGB), downloaded by the installer, run as a separate program | RGB | GPL-2.0 |
