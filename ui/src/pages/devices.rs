@@ -713,9 +713,10 @@ impl Devices {
         snap: &Snapshot,
         parent_name: Option<String>,
         children: Vec<&Device>,
-        online: bool,
+        cols: u16,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
+        let online = self.store.read(cx).online();
         let title = device_title(d);
         let id_str = device_key_str(&d.id);
         let failed = d.status == DeviceStatus::Failed || d.error.is_some();
@@ -770,7 +771,7 @@ impl Devices {
                 let store = self.store.clone();
                 let target_label = t(label);
                 Button::new(SharedString::from(format!("jump-{id_str}-{page:?}")))
-                    .ghost()
+                    .outline()
                     .xsmall()
                     .label(target_label)
                     .accessibility_label(format!("{}: {target_label}", t("Open page")))
@@ -836,9 +837,10 @@ impl Devices {
         }
 
         // Child cards (paired peripherals behind a receiver/hub).
+        let has_children = !children.is_empty();
         let child_cards: Vec<Stateful<Div>> = children
             .into_iter()
-            .map(|c| self.device_card(c, snap, Some(title.clone()), Vec::new(), online, cx))
+            .map(|c| self.device_card(c, snap, Some(title.clone()), Vec::new(), cols, cx))
             .collect();
 
         let cap_icon = d
@@ -847,6 +849,7 @@ impl Devices {
             .map_or(IconName::Cpu, |&c| capability_icon(c));
 
         panel(SharedString::from(format!("dev-{id_str}")), cx)
+            .when(cols == 2 && has_children, |el| el.col_span(2))
             .child(row(
                 div()
                     .flex()
@@ -915,14 +918,16 @@ impl Devices {
                     .children(jump_buttons)
             }))
             .children((!child_cards.is_empty()).then(|| {
+                let grid = div().grid().gap_3().children(child_cards);
                 div()
-                    .flex()
-                    .flex_col()
-                    .gap_3()
                     .pt_2()
                     .border_t_1()
                     .border_color(cx.theme().border)
-                    .children(child_cards)
+                    .child(if cols == 2 {
+                        grid.grid_cols(2)
+                    } else {
+                        grid.grid_cols(1)
+                    })
             }))
     }
 }
@@ -967,7 +972,7 @@ impl Render for Devices {
                 roots.push(d);
             }
         }
-        let filtered_roots: Vec<&Device> = roots
+        let mut filtered_roots: Vec<&Device> = roots
             .into_iter()
             .filter(|d| match active_filter {
                 None => true,
@@ -979,6 +984,8 @@ impl Render for Devices {
                 }
             })
             .collect();
+        // Standalone cards pair cleanly in 2 columns before full-width parent+children groups.
+        filtered_roots.sort_by_key(|d| children_by_parent.contains_key(&d.id));
 
         let battery_cards: Vec<Stateful<Div>> = snap
             .batteries
@@ -990,7 +997,7 @@ impl Render for Devices {
             .into_iter()
             .map(|d| {
                 let kids = children_by_parent.remove(&d.id).unwrap_or_default();
-                self.device_card(d, &snap, None, kids, online, cx)
+                self.device_card(d, &snap, None, kids, cols, cx)
             })
             .collect();
 
