@@ -4,7 +4,7 @@ use super::{PageId, follow};
 use crate::i18n::{t, tf};
 use crate::store::Store;
 use crate::theme::{PRIMARY_DEEP, heat, strong_border};
-use crate::widgets::{Scroll, chart, graph, muted, row, said};
+use crate::widgets::{Scroll, bar, chart, graph, muted, panel, row, said};
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::{ActiveTheme, Selectable, Sizable};
 use gpui_kit::prelude::FluentBuilder;
@@ -12,7 +12,7 @@ use gpui_kit::*;
 use sysvane_ui_logic::format;
 use sysvane_ui_logic::metrics::{self, percent_of, res};
 use sysvane_ui_logic::series::{History, key};
-use sysvane_wire::{Disk, Gpu, Net, Snapshot};
+use sysvane_wire::{Disk, Gpu, Net, Snapshot, TempKind};
 
 /// Content width where the resource list switches from left sidebar to top strip.
 /// At an 800 px window with a 188 px sidebar, the page gets 612 px.
@@ -422,6 +422,36 @@ fn nav_items<'a>(s: &Snapshot, h: &'a History) -> Vec<NavItem<'a>> {
     list
 }
 
+/// The sensors that are not the CPU's (drives, board); `None` without any.
+fn sensors(s: &Snapshot, cx: &App) -> Option<Stateful<Div>> {
+    let rest: Vec<_> = s
+        .temps
+        .iter()
+        .filter(|t| t.kind == TempKind::Sensor)
+        .collect();
+    (!rest.is_empty()).then(|| {
+        panel(t("Other sensors"), cx)
+            .child(
+                div()
+                    .font_weight(FontWeight::MEDIUM)
+                    .child(t("Other sensors")),
+            )
+            .children(rest.into_iter().enumerate().map(|(i, t)| {
+                let value = f64::from(t.celsius);
+                div()
+                    .id(("sensor", i))
+                    .role(Role::Meter)
+                    .aria_label(format!("{}: {}", t.label, temp(t.celsius)))
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .child(div().w(px(120.)).truncate().child(t.label.clone()))
+                    .child(div().flex_1().child(bar(value, heat(value, 75., 90.), cx)))
+                    .child(temp(t.celsius))
+            }))
+    })
+}
+
 fn resource_aria(title: &str, sub: &str, value: &str, active: bool) -> String {
     let base = [title, sub, value]
         .into_iter()
@@ -628,6 +658,17 @@ impl Performance {
                 details.push((tp.label.clone().into(), temp(tp.celsius)));
             }
         }
+        let busiest = s.cpu.cores.iter().enumerate();
+        if let Some((n, &load)) = busiest.max_by(|a, b| a.1.total_cmp(b.1)) {
+            let value = format!("{n} · {}", pct(load.into(), 0));
+            details.push((t("Busiest core").into(), value));
+        }
+        details.push((t("Computer").into(), s.host.name.clone()));
+        let windows = tf(
+            "{os} (build {build})",
+            &[("os", &s.host.os_version), ("build", &s.host.kernel)],
+        );
+        details.push((t("Windows version").into(), windows));
         div()
             .flex()
             .flex_col()
@@ -669,6 +710,7 @@ impl Performance {
                 ))
             })
             .child(stats_grid(details, detail_cols(detail_w), cx))
+            .children(sensors(s, cx))
     }
 
     fn mem_detail(&self, s: &Snapshot, h: &History, detail_w: f32, cx: &App) -> Div {
@@ -959,7 +1001,8 @@ impl Performance {
             ))
     }
 
-    fn net_detail(&self, n: &Net, h: &History, detail_w: f32, cx: &App) -> Div {
+    fn net_detail(&self, s: &Snapshot, n: &Net, h: &History, detail_w: f32, cx: &App) -> Div {
+        let all = (s.nets.len() > 1).then(|| metrics::net_totals(&s.nets));
         let rx = series(h, &key::net(&n.name, "rx"));
         let tx = series(h, &key::net(&n.name, "tx"));
         let top = rx.iter().chain(tx).copied().fold(100. * 1024., f64::max);
@@ -1023,6 +1066,16 @@ impl Performance {
                 detail_cols(detail_w),
                 cx,
             ))
+            .children(all.map(|(rx, tx)| {
+                stats_grid(
+                    vec![
+                        (t("All adapters, receive"), rate(rx)),
+                        (t("All adapters, send"), rate(tx)),
+                    ],
+                    detail_cols(detail_w),
+                    cx,
+                )
+            }))
     }
 }
 
@@ -1078,7 +1131,7 @@ impl Render for Performance {
         } else if let Some(d) = s.disks.iter().find(|d| res::disk(&d.mount) == active_key) {
             self.disk_detail(d, h, detail_w, cx)
         } else if let Some(n) = s.nets.iter().find(|n| res::net(&n.name) == active_key) {
-            self.net_detail(n, h, detail_w, cx)
+            self.net_detail(&s, n, h, detail_w, cx)
         } else {
             self.cpu_detail(&s, h, detail_w, on_overall, on_cores, cx)
         };
