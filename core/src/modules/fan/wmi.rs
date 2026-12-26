@@ -8,7 +8,7 @@ use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
     CoSetProxyBlanket, EOAC_NONE, RPC_C_AUTHN_LEVEL_CALL, RPC_C_IMP_LEVEL_IMPERSONATE,
 };
-use windows::Win32::System::Variant::{VARIANT, VT_BSTR};
+use windows::Win32::System::Variant::{VARIANT, VT_BSTR, VT_EMPTY, VT_NULL};
 use windows::Win32::System::Wmi::{
     IWbemClassObject, IWbemLocator, IWbemServices, WBEM_E_ACCESS_DENIED, WBEM_E_INVALID_CLASS,
     WBEM_E_NOT_FOUND, WBEM_FLAG_FORWARD_ONLY, WBEM_FLAG_RETURN_IMMEDIATELY, WBEM_GENERIC_FLAG_TYPE,
@@ -18,11 +18,8 @@ use windows::core::{BSTR, HSTRING};
 
 pub const GET_FAN_POLICY: &str = "GetFanPolicy";
 pub const GET_FAN_CURVE: &str = "GetManualFanCurve";
-/// Reads one hardware-monitor register (the ACPI method `RHWM`).
-pub const READ_REGISTER: &str = "asio_hw_fun21";
-
 /// Every method SysVane can call. Never add one that changes anything.
-pub const READ_METHODS: [&str; 3] = [GET_FAN_POLICY, GET_FAN_CURVE, READ_REGISTER];
+pub const READ_METHODS: [&str; 2] = [GET_FAN_POLICY, GET_FAN_CURVE];
 
 const CLASS: &str = "ASUSManagement";
 
@@ -162,10 +159,15 @@ fn get(object: &IWbemClassObject, name: &str) -> Result<Value, WmiError> {
     let mut value = VARIANT::default();
     // SAFETY: `value` is a live, empty VARIANT that frees itself.
     unsafe { object.Get(&HSTRING::from(name), 0, &mut value, None, None) }.map_err(wmi_error)?;
-    if value.vt() == VT_BSTR {
-        BSTR::try_from(&value).map(|s| Value::Text(s.to_string()))
-    } else {
-        u32::try_from(&value).map(Value::Num)
+    value_of(&value)
+}
+
+fn value_of(value: &VARIANT) -> Result<Value, WmiError> {
+    match value.vt() {
+        // A string the BIOS left unset, such as `Source` of the CPU header on the real board.
+        VT_NULL | VT_EMPTY => return Ok(Value::Text(String::new())),
+        VT_BSTR => BSTR::try_from(value).map(|s| Value::Text(s.to_string())),
+        _ => u32::try_from(value).map(Value::Num),
     }
     .map_err(wmi_error)
 }
@@ -222,6 +224,15 @@ impl Transport for Com {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_unset_output_is_empty_text_not_a_failure() {
+        assert_eq!(
+            value_of(&VARIANT::default()).ok(),
+            Some(Value::Text(String::new()))
+        );
+        assert_eq!(value_of(&VARIANT::from(3u32)).ok(), Some(Value::Num(3)));
+    }
 
     #[test]
     fn only_the_three_read_methods_can_be_named() {

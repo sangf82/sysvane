@@ -390,7 +390,7 @@ impl FanPage {
                 div()
                     .flex()
                     .flex_col()
-                    .child(muted(t("Sensor"), cx))
+                    .child(muted(t("BIOS sensor"), cx))
                     .child(div().text_sm().child(temp_source_label(header.temp_source))),
             )
             .when(header.profile.is_some(), |d| {
@@ -398,7 +398,7 @@ impl FanPage {
                     div()
                         .flex()
                         .flex_col()
-                        .child(muted(t("Profile"), cx))
+                        .child(muted(t("BIOS setting"), cx))
                         .child(div().text_sm().child(profile_label(header.profile))),
                 )
             }),

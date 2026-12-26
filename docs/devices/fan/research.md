@@ -18,6 +18,20 @@ Historical inputs (not re-verified here): `docs/research/2026-11-08-universal-pc
 
 Unrelated but noted: `AMD SMBUS` present (the same bus M6 RGB will need).
 
+### 1a. First real reads on this PC (2026-12-26)
+
+Read with a one-off script (since removed), BIOS 0327, `AsusFanControlService` stopped for about 1.5 s and started again each time.
+
+| Read | Answer |
+|---|---|
+| `ASUSManagement.asio_hw_fun21` (ACPI `RHWM`, ports 0x295/0x296), 15 calls: identity bytes and CPU_FAN's tachometer, duty and mode, 3 passes | All 0, no error. CPU_FAN's mode was written as 0x40 by ASUS's service and its duty is never 0, so **this register path does not work on this board**. It was removed |
+| `GetFanPolicy` `FanType` 0..=3 | `ErrorCode` 0, `Mode` `AUTO`, `Profile` `STANDARD`, `LowLimit` 200 (unit unknown, not shown), `Source` null for 0 and `CPU` for 1..=3. Under 8 ms |
+| `GetFanPolicy` `FanType` 4 | `ErrorCode` 3: this BIOS has no policy for the AIO pump header. Not asked again |
+
+From this PC's ACPI tables: `RHWM` unlocks the monitor's I/O space (CR 0x28 bit 4) around each access, writes the bank to index 0x4E and reads at 0x295/0x296, under the mutex `ASMX`. `GetFanPolicy` and `GetManualFanCurve` are SMIs under `WMTX`.
+
+From `AsusFanControlService`'s log: the chip is an NCT6701D; five fans (CPU, Chassis 1 to 3, AIO pump) on chip channels 1, 0, 2, 3 and 6; curves are written at service start, and nothing is logged while it idles.
+
 ## 2. PawnIO state
 
 - The PawnIO driver is in the DriverStore (`pawnio.inf_amd64_a72a2f969b8b7496\PawnIO.sys`). Its service `PawnIO` is **Stopped / Manual**.

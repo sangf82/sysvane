@@ -1,15 +1,12 @@
-//! Read-only fan driver for the ASUS TUF GAMING B850M-PLUS WIFI, through the BIOS's WMI class.
+//! Read-only fan driver for the ASUS TUF GAMING B850M-PLUS WIFI: what the BIOS has set for each
+//! header, through its WMI class. These are the BIOS's settings, not necessarily what is running now
+//! (ASUS's Fan Xpert loads its own curves into the chip).
 //!
 //! The WMI calls run in a `--fan-worker` child (a firmware call can hang and cannot be cancelled);
-//! the driver only takes its newest report. Register numbers are hardware facts from Linux
-//! `drivers/hwmon/nct6775-{core,platform}.c` (GPL-2.0-or-later, torvalds/linux a79543c) and
-//! LibreHardwareMonitor `Lpc/Nct677X.cs` (MPL-2.0, c1b6a53). No code was copied.
+//! the driver only takes its newest report.
 
-use super::backend::{FanMode, FanReadBackend};
 use super::safety::floor_pct;
-use super::wmi::{
-    Arg, Com, GET_FAN_CURVE, GET_FAN_POLICY, Method, READ_REGISTER, Transport, Value, WmiError,
-};
+use super::wmi::{Arg, Com, GET_FAN_CURVE, GET_FAN_POLICY, Method, Transport, Value, WmiError};
 use super::{READ_ONLY_REASON, reject_write};
 use crate::modules::DeviceDriver;
 use crate::modules::device::{CapabilityKind, CapabilitySnapshot, StableId};
@@ -30,36 +27,23 @@ const BOARD: &str = "TUF GAMING B850M-PLUS WIFI";
 
 const POLL: Duration = Duration::from_secs(2);
 const FIRST_REPORT: Duration = Duration::from_secs(5);
-/// Register reads happen every this many worker ticks, BIOS policy reads (an SMI) far less often.
-const REGISTERS_EVERY: u32 = 2;
+/// The policy read is an SMI, so it is rare.
 const POLICY_EVERY: u32 = 60;
 /// Worker ticks between a failure and the next connection.
 const RETRY_AFTER: u32 = 30;
 /// ASUS's service writes the same chip (at boot and resume), and neither side locks the other out.
 const ASUS_SERVICE: &str = "AsusFanControlService";
 
-/// `bank << 8 | index`.
-const VENDOR_HIGH: u16 = 0x804F;
-const VENDOR_LOW: u16 = 0x004F;
-const CHIP_ID: u16 = 0x0058;
-// The tables below are indexed by the chip's channel (NCT6701D has seven).
-/// 13-bit tachometer count, high byte then low.
-const TACH: [u16; 7] = [0x4B0, 0x4B2, 0x4B4, 0x4B6, 0x4B8, 0x4BA, 0x4CC];
-/// PWM output, 0..=255 (LibreHardwareMonitor's NCT6701D table).
-const DUTY: [u16; 7] = [0x001, 0x003, 0x011, 0x013, 0x015, 0x017, 0x029];
-const FAN_MODE: [u16; 7] = [0x102, 0x202, 0x302, 0x802, 0x902, 0xA02, 0xB02];
-const MAX_RPM: u32 = 10_000;
-
 struct Channel {
-    /// The chip's channel number, also the header id.
+    /// The fan chip's channel number, also the header id.
     channel: u8,
     name: &'static str,
     kind: FanKind,
-    /// `FanType` of the BIOS policy methods.
-    fan_type: u8,
+    /// `FanType` of the BIOS policy methods; `None` when this BIOS has none for the header.
+    fan_type: Option<u8>,
 }
 
-const fn channel(channel: u8, name: &'static str, kind: FanKind, fan_type: u8) -> Channel {
+const fn channel(channel: u8, name: &'static str, kind: FanKind, fan_type: Option<u8>) -> Channel {
     Channel {
         channel,
         name,
@@ -68,15 +52,14 @@ const fn channel(channel: u8, name: &'static str, kind: FanKind, fan_type: u8) -
     }
 }
 
-// Names and chip channels: this board's `AsusFanControlService` log (five fans; it writes their curves
-// to banks 2, 1, 3, 8 and 11). The `FanType` numbers are UNCONFIRMED: one third-party project
-// (MathisBrProton/opengear, `cooling.rs`), in the same order as the service's list.
+// Names and chip channels: this board's `AsusFanControlService` log. `FanType` 0..=3 answered on this
+// board on 2026-12-26; 4 was refused (ErrorCode 3), so the pump has no BIOS policy here.
 const CHANNELS: [Channel; 5] = [
-    channel(0, "CHA_FAN1", FanKind::ChassisFan, 1),
-    channel(1, "CPU_FAN", FanKind::CpuFan, 0),
-    channel(2, "CHA_FAN2", FanKind::ChassisFan, 2),
-    channel(3, "CHA_FAN3", FanKind::ChassisFan, 3),
-    channel(6, "AIO_PUMP", FanKind::Pump, 4),
+    channel(0, "CHA_FAN1", FanKind::ChassisFan, Some(1)),
+    channel(1, "CPU_FAN", FanKind::CpuFan, Some(0)),
+    channel(2, "CHA_FAN2", FanKind::ChassisFan, Some(2)),
+    channel(3, "CHA_FAN3", FanKind::ChassisFan, Some(3)),
+    channel(6, "AIO_PUMP", FanKind::Pump, None),
 ];
 
 /// One line from the worker.
@@ -124,50 +107,6 @@ fn byte(value: &Value) -> Option<u8> {
     match value {
         Value::Num(n) => u8::try_from(*n).ok(),
         Value::Text(_) => None,
-    }
-}
-
-fn register<T: Transport>(bios: &mut T, address: u16) -> Result<u8, WmiError> {
-    let [bank, index] = address.to_be_bytes();
-    let out = call(
-        bios,
-        READ_REGISTER,
-        &[("Bank", Arg::Byte(bank)), ("Index", Arg::Byte(index))],
-        &["Data"],
-    )?;
-    byte(&out[0]).ok_or_else(|| WmiError::Failed(format!("register {address:#05x} unreadable")))
-}
-
-/// The Super I/O hardware monitor as a `FanReadBackend`; `header` is the channel number.
-struct Chip<'a, T>(&'a mut T);
-
-impl<T: Transport> FanReadBackend for Chip<'_, T> {
-    fn read_mode(&mut self, header: u8) -> Result<FanMode, String> {
-        let address = FAN_MODE.get(usize::from(header)).ok_or("no such header")?;
-        let value = register(self.0, *address).map_err(|e| format!("{e:?}"))?;
-        // Linux nct6775 `reg_to_pwm_enable`: 0 is manual, 1..=4 are the chip's automatic modes.
-        match value >> 4 {
-            0 => Ok(FanMode::Manual),
-            1..=4 => Ok(FanMode::Bios),
-            other => Err(format!("unknown fan mode {other}")),
-        }
-    }
-
-    fn read_rpm(&mut self, header: u8) -> Result<u32, String> {
-        let address = TACH.get(usize::from(header)).ok_or("no such header")?;
-        let high = register(self.0, *address).map_err(|e| format!("{e:?}"))?;
-        let low = register(self.0, *address + 1).map_err(|e| format!("{e:?}"))?;
-        // The low byte holds five bits; anything above them is a bad read, not a stopped fan.
-        if low & 0xE0 != 0 {
-            return Err(format!("tachometer low byte {low:#04x}"));
-        }
-        let count = u32::from(high) << 5 | u32::from(low);
-        match count {
-            0x1FFF.. => Ok(0),
-            // Too fast to be a fan.
-            _ if count < 1_350_000 / MAX_RPM => Err(format!("tachometer count {count}")),
-            _ => Ok(1_350_000 / count),
-        }
     }
 }
 
@@ -292,7 +231,6 @@ struct Reader<T> {
     bios: Guarded<T>,
     ticks: u32,
     policies: [Policy; 5],
-    last: Option<Report>,
 }
 
 impl<T: Transport> Reader<T> {
@@ -305,81 +243,50 @@ impl<T: Transport> Reader<T> {
             },
             ticks: 0,
             policies: Default::default(),
-            last: None,
         }
     }
 
     fn tick(&mut self) -> Report {
         let n = self.ticks;
         self.ticks = self.ticks.wrapping_add(1);
-        if !n.is_multiple_of(REGISTERS_EVERY)
-            && let Some(last) = &self.last
+        if n.is_multiple_of(POLICY_EVERY)
+            && let Err(e) = self.read_policies()
         {
-            return last.clone();
+            return e.into();
         }
-        let report = self
-            .read(n.is_multiple_of(POLICY_EVERY))
-            .unwrap_or_else(Report::from);
-        self.last = Some(report.clone());
-        report
+        Report::Read {
+            headers: self.headers(),
+            note: None,
+        }
     }
 
-    fn read(&mut self, policies: bool) -> Result<Report, WmiError> {
-        // Recorded, not required: the NCT6701D need not answer Nuvoton's vendor id here
-        // (LibreHardwareMonitor skips that check). All zeros or all ones means nothing answered.
-        let identity = [
-            register(&mut self.bios, VENDOR_HIGH)?,
-            register(&mut self.bios, VENDOR_LOW)?,
-            register(&mut self.bios, CHIP_ID)?,
-        ];
-        let known = identity != [0; 3] && identity != [0xFF; 3];
-        if policies {
-            for (channel, policy) in CHANNELS.iter().zip(&mut self.policies) {
-                *policy = match read_policy(&mut self.bios, channel.fan_type) {
-                    Err(WmiError::Failed(_)) => Policy::default(),
-                    other => other?,
-                };
+    fn read_policies(&mut self) -> Result<(), WmiError> {
+        for (channel, policy) in CHANNELS.iter().zip(&mut self.policies) {
+            if let Some(fan_type) = channel.fan_type {
+                *policy = read_policy(&mut self.bios, fan_type)?;
             }
         }
-        let headers = CHANNELS
+        Ok(())
+    }
+
+    fn headers(&self) -> Vec<FanHeader> {
+        CHANNELS
             .iter()
             .zip(&self.policies)
-            .map(|(channel, policy)| {
-                let id = channel.channel;
-                let mut chip = Chip(&mut self.bios);
-                let rpm = known.then(|| chip.read_rpm(id).ok()).flatten();
-                let mode = known.then(|| chip.read_mode(id).ok()).flatten();
-                let duty_pct = DUTY
-                    .get(usize::from(id))
-                    .filter(|_| known)
-                    .and_then(|a| register(&mut self.bios, *a).ok())
-                    // A header whose other registers are unreadable has no duty either.
-                    .filter(|_| rpm.is_some() || mode.is_some())
-                    .map(|raw| ((u32::from(raw) * 100 + 127) / 255) as u8);
-                FanHeader {
-                    id,
-                    name: match &policy.drive {
-                        Some(drive) => format!("{} ({drive})", channel.name),
-                        None => channel.name.to_owned(),
-                    },
-                    kind: channel.kind,
-                    rpm,
-                    duty_pct,
-                    mode,
-                    temp_source: policy.source.unwrap_or(FanTempSource::Unknown),
-                    min_duty_pct: floor_pct(channel.kind),
-                    profile: policy.profile,
-                    curve: policy.curve.clone(),
-                    write_denied_reason: Some(READ_ONLY_REASON.to_owned()),
-                }
+            .map(|(channel, policy)| FanHeader {
+                id: channel.channel,
+                name: channel.name.to_owned(),
+                kind: channel.kind,
+                rpm: None,
+                duty_pct: None,
+                mode: None,
+                temp_source: policy.source.unwrap_or(FanTempSource::Unknown),
+                min_duty_pct: floor_pct(channel.kind),
+                profile: policy.profile,
+                curve: policy.curve.clone(),
+                write_denied_reason: Some(READ_ONLY_REASON.to_owned()),
             })
-            .collect();
-        // A call refused halfway is swallowed above; do not pass that off as a reading.
-        if std::mem::take(&mut self.bios.blocked) {
-            return Err(WmiError::Busy);
-        }
-        let note = (!known).then(|| "The fan chip does not answer: speeds are not read".to_owned());
-        Ok(Report::Read { headers, note })
+            .collect()
     }
 }
 
@@ -630,39 +537,29 @@ pub fn detect() -> Option<AsusFan> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::HashMap;
 
+    /// Answers as this board did on 2026-12-26.
     struct FakeBios {
-        registers: HashMap<u16, u32>,
         error_code: u32,
         profile: &'static str,
         drive: &'static str,
-        source: &'static str,
+        /// `None` is the real board: empty for the CPU header, `CPU` for the others.
+        source: Option<&'static str>,
         fail: Option<fn() -> WmiError>,
         calls: Vec<&'static str>,
+        fan_types: Vec<u8>,
     }
 
     impl Default for FakeBios {
         fn default() -> Self {
-            let mut registers =
-                HashMap::from([(VENDOR_HIGH, 0x5C), (VENDOR_LOW, 0xA3), (CHIP_ID, 0x12)]);
-            for i in 0..7 {
-                // 1350 counts = 1000 RPM.
-                registers.insert(TACH[i], 1350 >> 5);
-                registers.insert(TACH[i] + 1, 1350 & 0x1F);
-                registers.insert(FAN_MODE[i], 0x40);
-            }
-            for address in DUTY {
-                registers.insert(address, 128);
-            }
             Self {
-                registers,
                 error_code: 0,
-                profile: "Standard",
-                drive: "PWM",
-                source: "CPU",
+                profile: "STANDARD",
+                drive: "AUTO",
+                source: None,
                 fail: None,
                 calls: Vec::new(),
+                fan_types: Vec::new(),
             }
         }
     }
@@ -678,20 +575,21 @@ mod tests {
             if let Some(fail) = self.fail {
                 return Err(fail());
             }
-            if method.name() == READ_REGISTER {
-                let [(_, Arg::Byte(bank)), (_, Arg::Byte(index))] = args else {
-                    panic!("bad arguments");
-                };
-                let address = u16::from_be_bytes([*bank, *index]);
-                return Ok(vec![Value::Num(self.registers[&address])]);
-            }
+            let Some((_, Arg::Byte(fan_type))) = args.first() else {
+                panic!("bad arguments");
+            };
+            assert!(*fan_type < 4, "this BIOS refuses FanType 4: never asked");
+            self.fan_types.push(*fan_type);
+            let source = self
+                .source
+                .unwrap_or(if *fan_type == 0 { "" } else { "CPU" });
             Ok(out
                 .iter()
                 .map(|name| match *name {
                     "ErrorCode" => Value::Num(self.error_code),
                     "Mode" => Value::Text(self.drive.to_owned()),
                     "Profile" => Value::Text(self.profile.to_owned()),
-                    "Source" => Value::Text(self.source.to_owned()),
+                    "Source" => Value::Text(source.to_owned()),
                     "LowTemp" => Value::Num(30),
                     "LowDuty" => Value::Num(30),
                     "MidTemp" => Value::Num(60),
@@ -729,20 +627,21 @@ mod tests {
     }
 
     #[test]
-    fn normal_data_fills_every_header() {
+    fn the_real_answers_fill_cpu_and_chassis_and_leave_the_pump_empty() {
         let (headers, note) = headers(FakeBios::default());
         assert_eq!(note, None);
         assert_eq!(headers.len(), 5);
         let cpu = &headers[1];
-        assert_eq!(cpu.name, "CPU_FAN (PWM)");
-        assert_eq!((cpu.rpm, cpu.duty_pct), (Some(1000), Some(50)));
-        assert_eq!(cpu.mode, Some(FanMode::Bios));
+        assert_eq!(cpu.name, "CPU_FAN");
         assert_eq!(cpu.profile, Some(FanProfile::Standard));
-        assert_eq!(cpu.temp_source, FanTempSource::Cpu);
-        assert!(cpu.curve.is_empty(), "not the manual profile");
+        assert_eq!(cpu.temp_source, FanTempSource::Unknown);
+        assert_eq!((cpu.rpm, cpu.duty_pct, cpu.mode), (None, None, None));
+        for i in [0, 2, 3] {
+            assert_eq!(headers[i].profile, Some(FanProfile::Standard));
+            assert_eq!(headers[i].temp_source, FanTempSource::Cpu);
+        }
         let pump = &headers[4];
-        assert_eq!((pump.id, pump.kind), (6, FanKind::Pump), "seventh channel");
-        assert_eq!(pump.duty_pct, Some(50));
+        assert_eq!((pump.id, pump.kind, pump.profile), (6, FanKind::Pump, None));
         assert!(headers.iter().all(|h| h.write_denied_reason.is_some()));
     }
 
@@ -766,70 +665,16 @@ mod tests {
             FakeBios {
                 profile: "\u{202e}?",
                 drive: "<script>",
-                source: "",
+                source: Some(""),
                 ..Default::default()
             },
         ] {
             let (headers, _) = headers(bios);
-            let cpu = &headers[1];
-            assert_eq!(cpu.name, "CPU_FAN");
-            assert_eq!(cpu.profile, None);
-            assert_eq!(cpu.temp_source, FanTempSource::Unknown);
-            assert!(cpu.curve.is_empty());
-            assert_eq!(cpu.rpm, Some(1000), "registers do not depend on the policy");
+            let chassis = &headers[0];
+            assert_eq!(chassis.profile, None);
+            assert_eq!(chassis.temp_source, FanTempSource::Unknown);
+            assert!(chassis.curve.is_empty());
         }
-    }
-
-    #[test]
-    fn out_of_range_readings_are_empty_not_invented() {
-        let mut bios = FakeBios::default();
-        bios.registers.insert(TACH[0], 0);
-        bios.registers.insert(TACH[0] + 1, 1);
-        bios.registers.insert(TACH[1], 0xFF);
-        bios.registers.insert(TACH[1] + 1, 0x1F);
-        bios.registers.insert(DUTY[0], 0xFFFF_FFFF);
-        bios.registers.insert(FAN_MODE[0], 0xF0);
-        let (headers, _) = headers(bios);
-        let first = &headers[0];
-        assert_eq!((first.rpm, first.duty_pct, first.mode), (None, None, None));
-        assert_eq!(headers[1].rpm, Some(0), "stopped");
-    }
-
-    #[test]
-    fn a_silent_chip_gives_no_speeds_and_says_why() {
-        for silent in [0, 0xFF] {
-            let mut bios = FakeBios::default();
-            for address in [VENDOR_HIGH, VENDOR_LOW, CHIP_ID] {
-                bios.registers.insert(address, silent);
-            }
-            let (headers, note) = headers(bios);
-            assert!(
-                headers
-                    .iter()
-                    .all(|h| h.rpm.is_none() && h.duty_pct.is_none() && h.mode.is_none())
-            );
-            assert!(note.unwrap().contains("does not answer"));
-        }
-    }
-
-    #[test]
-    fn another_vendor_id_still_reads_speeds() {
-        let mut bios = FakeBios::default();
-        bios.registers.insert(VENDOR_HIGH, 0);
-        bios.registers.insert(VENDOR_LOW, 0);
-        let (headers, note) = headers(bios);
-        assert_eq!((note, headers[1].rpm), (None, Some(1000)));
-    }
-
-    #[test]
-    fn a_read_of_all_ones_is_blank_not_a_stopped_fan_at_full_duty() {
-        let mut bios = FakeBios::default();
-        for address in [TACH[1], TACH[1] + 1, DUTY[1], FAN_MODE[1]] {
-            bios.registers.insert(address, 0xFF);
-        }
-        let (headers, _) = headers(bios);
-        let cpu = &headers[1];
-        assert_eq!((cpu.rpm, cpu.duty_pct, cpu.mode), (None, None, None));
     }
 
     #[test]
@@ -846,10 +691,10 @@ mod tests {
 
     #[test]
     fn a_service_that_starts_between_two_calls_stops_the_read() {
-        FREE_FOR.set(5);
+        FREE_FOR.set(2);
         let mut reader = Reader::new(FakeBios::default(), counted);
         assert_eq!(reader.tick(), Report::Busy);
-        assert_eq!(reader.bios.bios.calls.len(), 5);
+        assert_eq!(reader.bios.bios.calls.len(), 2);
     }
 
     #[test]
@@ -870,10 +715,11 @@ mod tests {
         });
         assert!(matches!(report, Report::Read { .. }) && connects == 2);
 
-        // A failure of an open connection drops it too.
+        // A failure of an open connection drops it too, at the next policy read.
         link.reader.as_mut().unwrap().bios.bios.fail = Some(|| WmiError::Failed("lost".to_owned()));
-        link.tick(|| panic!("cached tick"));
-        link.tick(|| panic!("still connected"));
+        for _ in 0..POLICY_EVERY {
+            link.tick(|| panic!("still connected"));
+        }
         assert!(link.reader.is_none() && link.wait > 0);
     }
 
@@ -893,23 +739,17 @@ mod tests {
 
     #[test]
     fn the_reader_only_calls_read_methods_and_spaces_them_out() {
-        let bios = FakeBios {
-            profile: "Manual",
-            ..Default::default()
-        };
-        let mut reader = Reader::new(bios, free);
+        let mut reader = Reader::new(FakeBios::default(), free);
+        for _ in 0..POLICY_EVERY {
+            reader.tick();
+        }
+        assert_eq!(reader.bios.bios.fan_types, [1, 0, 2, 3], "one policy read");
         reader.tick();
-        let first = reader.bios.bios.calls.len();
-        reader.tick();
-        assert_eq!(reader.bios.bios.calls.len(), first, "cached tick");
-        reader.tick();
-        assert!(
-            !reader.bios.bios.calls[first..].contains(&GET_FAN_POLICY),
-            "no SMI between policy reads"
-        );
+        assert_eq!(reader.bios.bios.calls.len(), 8);
         assert!(
             call(&mut reader.bios, "SetFanPolicy", &[], &[]).is_err()
-                && !reader.bios.bios.calls.contains(&"SetFanPolicy")
+                && call(&mut reader.bios, "asio_hw_fun21", &[], &[]).is_err()
+                && reader.bios.bios.calls.len() == 8
         );
     }
 
