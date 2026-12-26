@@ -467,6 +467,11 @@ impl SliderLogic {
         online && self.enabled && !self.busy
     }
 
+    /// A value already released still goes out while the device is busy; the core queues it.
+    fn can_send(&self, online: bool) -> bool {
+        online && self.enabled
+    }
+
     fn on_store_update(&mut self, online: bool, visible: bool, read_value: Option<i64>) -> bool {
         if !online {
             self.drag.cancel();
@@ -633,7 +638,7 @@ impl HeldSlider {
                         let send_job = this.update_in(cx, |this, window, cx| {
                             let (ticket, value) = this.debounce.take_if_current(seq)?;
                             let st = this.store.read(cx);
-                            if !this.logic.interactive(st.online()) {
+                            if !this.logic.can_send(st.online()) {
                                 this.logic.drag.cancel();
                                 this.awaiting_core = false;
                                 this.sync(window, cx);
@@ -737,9 +742,6 @@ impl HeldSlider {
     /// Locks input while the device is busy writing, preserving any held value (R2).
     pub fn set_busy(&mut self, busy: bool, window: &mut Window, cx: &mut Context<Self>) {
         if self.logic.set_busy(busy) {
-            if busy && self.debounce.pending.is_some() {
-                self.debounce.cancel();
-            }
             self.sync(window, cx);
             cx.notify();
         }
@@ -1343,6 +1345,7 @@ mod tests {
         );
         assert!(logic.set_busy(true));
         assert!(!logic.interactive(true));
+        assert!(logic.can_send(true) && !logic.can_send(false));
         assert!(logic.on_store_update(true, true, Some(20)));
         assert_eq!(logic.shown(Duration::from_secs(1)), 75);
         // New user input is ignored while busy.
