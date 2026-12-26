@@ -81,6 +81,20 @@ pub struct Sample {
     pub rpm: Option<u32>,
     pub duty_pct: Option<u8>,
     pub mode: Option<FanMode>,
+    /// Tachometer high and low, duty, mode, as read.
+    pub raw: [u8; 4],
+}
+
+/// The configuration registers `open` saw, kept also when it refuses the chip.
+#[derive(Default, Debug, PartialEq)]
+pub struct Config {
+    pub id: Option<u16>,
+    /// Monitor device, register 0x30: bit 0 is enabled.
+    pub enable: Option<u16>,
+    /// CR 0x28: bit 4 is the I/O space lock.
+    pub lock: Option<u16>,
+    pub base: Option<u16>,
+    pub base_again: Option<u16>,
 }
 
 /// Everything SysVane can write. Nothing here reaches a fan setting.
@@ -136,41 +150,59 @@ pub struct Lpc<P> {
 }
 
 impl<P: Port> Lpc<P> {
-    /// Checks the chip is the one this board has, unlocked, enabled and where expected.
-    pub fn open(mut port: P, quiet: fn() -> bool) -> Result<Self, ChipError> {
+    /// Checks the chip is the one this board has, unlocked, enabled and where expected. Every
+    /// configuration value is read into `seen` before any of them is judged.
+    pub fn open(mut port: P, quiet: fn() -> bool, seen: &mut Config) -> Result<Self, ChipError> {
         if !quiet() {
             return Err(ChipError::Busy);
         }
         call(&mut port, SELECT_SLOT, &[0], &mut [])?;
         write(&mut port, Write::EnterConfig)?;
-        let checked = Self::check(&mut port);
+        let checked = Self::check(&mut port, seen);
         // Leave configuration mode whatever happened.
         write(&mut port, Write::ExitConfig)?;
         checked?;
         Ok(Self { port })
     }
 
-    fn check(port: &mut P) -> Result<(), ChipError> {
+    fn check(port: &mut P, seen: &mut Config) -> Result<(), ChipError> {
         let fail = |why: String| Err(ChipError::Failed(why));
         let id = read(port, CONFIG_IN_WORD, 0x20)?;
+        seen.id = Some(id);
+        write(port, Write::SelectMonitor)?;
+        let enable = read(port, CONFIG_IN, 0x30)?;
+        seen.enable = Some(enable);
+        let lock = read(port, CONFIG_IN, 0x28)?;
+        seen.lock = Some(lock);
+        let base = read(port, CONFIG_IN_WORD, 0x60)?;
+        seen.base = Some(base);
+        let again = read(port, CONFIG_IN_WORD, 0x60)?;
+        seen.base_again = Some(again);
         if id != CHIP_NCT6701D {
             return fail(format!("Unknown fan chip {id:#06x}"));
         }
-        call(port, FIND_BARS, &[], &mut [])?;
-        write(port, Write::SelectMonitor)?;
-        if read(port, CONFIG_IN, 0x30)? & 1 == 0 {
+        if enable & 1 == 0 {
             return fail("The fan chip's monitor is switched off".to_owned());
         }
-        if read(port, CONFIG_IN, 0x28)? as u8 & IO_LOCK != 0 {
+        if lock as u8 & IO_LOCK != 0 {
             return fail("The fan chip's monitor is locked".to_owned());
         }
-        let base = read(port, CONFIG_IN_WORD, 0x60)?;
-        if base != HWM_BASE || read(port, CONFIG_IN_WORD, 0x60)? != base {
+        if base != HWM_BASE || again != base {
             return fail(format!(
                 "The fan chip's monitor is at {base:#06x}, not {HWM_BASE:#06x}"
             ));
         }
-        Ok(())
+        // Lets the module reach the monitor's ports.
+        call(port, FIND_BARS, &[], &mut [])
+    }
+
+    /// The index port and the bank as they are now; the index is put back.
+    pub fn position(&mut self) -> Result<(u8, u8), ChipError> {
+        let index = read(&mut self.port, PIO_IN, INDEX_PORT)? as u8;
+        write(&mut self.port, Write::Index(BANK_SELECT))?;
+        let bank = read(&mut self.port, PIO_IN, DATA_PORT)? as u8;
+        write(&mut self.port, Write::Index(index))?;
+        Ok((index, bank))
     }
 
     fn register(&mut self, address: u16) -> Result<u8, ChipError> {
@@ -183,13 +215,19 @@ impl<P: Port> Lpc<P> {
     /// Reads every header, then puts the index and bank back as they were found. `quiet` is asked
     /// before each register; once it says no, nothing more is touched.
     pub fn read(&mut self, quiet: fn() -> bool) -> Result<Vec<Sample>, ChipError> {
+        self.read_table(quiet, &FANS)
+    }
+
+    fn read_table(
+        &mut self,
+        quiet: fn() -> bool,
+        table: &[(u8, u16, u16, u16)],
+    ) -> Result<Vec<Sample>, ChipError> {
         if !quiet() {
             return Err(ChipError::Busy);
         }
-        let index = read(&mut self.port, PIO_IN, INDEX_PORT)? as u8;
-        write(&mut self.port, Write::Index(BANK_SELECT))?;
-        let bank = read(&mut self.port, PIO_IN, DATA_PORT)? as u8;
-        let samples = self.samples(quiet);
+        let (index, bank) = self.position()?;
+        let samples = self.samples(quiet, table);
         if samples != Err(ChipError::Busy) && quiet() {
             write(&mut self.port, Write::Bank(bank))?;
             write(&mut self.port, Write::Index(index))?;
@@ -197,7 +235,11 @@ impl<P: Port> Lpc<P> {
         samples
     }
 
-    fn samples(&mut self, quiet: fn() -> bool) -> Result<Vec<Sample>, ChipError> {
+    fn samples(
+        &mut self,
+        quiet: fn() -> bool,
+        table: &[(u8, u16, u16, u16)],
+    ) -> Result<Vec<Sample>, ChipError> {
         let mut get = |address| {
             if quiet() {
                 self.register(address)
@@ -205,26 +247,50 @@ impl<P: Port> Lpc<P> {
                 Err(ChipError::Busy)
             }
         };
-        FANS.iter()
+        table
+            .iter()
             .map(|&(channel, tach, duty, mode)| {
-                let rpm = rpm(get(tach)?, get(tach + 1)?);
-                let duty = get(duty)?;
-                // As Linux `nct6775`: 0 is manual, 1..=4 are the chip's automatic modes.
-                let mode = match get(mode)? >> 4 {
-                    0 => Some(FanMode::Manual),
-                    1..=4 => Some(FanMode::Bios),
-                    _ => None,
-                };
-                Ok(Sample {
-                    channel,
-                    rpm,
-                    // A header whose other registers are unreadable has no duty either.
-                    duty_pct: (rpm.is_some() || mode.is_some())
-                        .then(|| ((u32::from(duty) * 100 + 127) / 255) as u8),
-                    mode,
-                })
+                let raw = [get(tach)?, get(tach + 1)?, get(duty)?, get(mode)?];
+                Ok(decode(channel, raw))
             })
             .collect()
+    }
+}
+
+fn decode(channel: u8, raw: [u8; 4]) -> Sample {
+    let [high, low, duty, mode] = raw;
+    // All zeros or all ones is a read that reached nothing, not a manual fan at 0%.
+    let blank = raw == [0; 4] || raw == [0xFF; 4];
+    let rpm = if blank { None } else { rpm(high, low) };
+    // As Linux `nct6775`: 0 is manual, 1..=4 are the chip's automatic modes.
+    let mode = match mode >> 4 {
+        _ if blank => None,
+        0 => Some(FanMode::Manual),
+        1..=4 => Some(FanMode::Bios),
+        _ => None,
+    };
+    Sample {
+        channel,
+        rpm,
+        // A header whose other registers are unreadable has no duty either.
+        duty_pct: (rpm.is_some() || mode.is_some())
+            .then(|| ((u32::from(duty) * 100 + 127) / 255) as u8),
+        mode,
+        raw,
+    }
+}
+
+/// An error when not one header could be read.
+fn answered(samples: Vec<Sample>) -> Result<Vec<Sample>, ChipError> {
+    if samples
+        .iter()
+        .all(|s| s.rpm.is_none() && s.duty_pct.is_none() && s.mode.is_none())
+    {
+        Err(ChipError::Failed(
+            "The fan chip does not answer: speeds are not read".to_owned(),
+        ))
+    } else {
+        Ok(samples)
     }
 }
 
@@ -307,19 +373,22 @@ pub fn hardware() -> impl FnMut(fn() -> bool) -> Result<Vec<Sample>, ChipError> 
             let port = verified(MODULE).and_then(PawnIo::open).ok_or_else(|| {
                 "Fan speeds need PawnIO, which is not installed or did not load".to_owned()
             });
-            chip = match port.map(|port| Lpc::open(port, quiet)) {
+            chip = match port.map(|port| Lpc::open(port, quiet, &mut Config::default())) {
                 Ok(Ok(lpc)) => Some(Ok(lpc)),
                 Ok(Err(ChipError::Busy)) => return Err(ChipError::Busy),
                 Ok(Err(ChipError::Failed(why))) | Err(why) => Some(Err(why)),
             };
         }
         match chip.as_mut() {
-            Some(Ok(lpc)) => lpc.read(quiet),
+            Some(Ok(lpc)) => lpc.read(quiet).and_then(answered),
             Some(Err(why)) => Err(ChipError::Failed(why.clone())),
             None => Err(ChipError::Busy),
         }
     }
 }
+
+#[cfg(test)]
+mod probe;
 
 #[cfg(test)]
 mod tests {
@@ -328,9 +397,9 @@ mod tests {
     use std::collections::HashMap;
 
     /// A Super I/O as the module shows it, recording every write.
-    struct Fake {
-        config: HashMap<u64, u16>,
-        hwm: HashMap<u16, u8>,
+    pub(super) struct Fake {
+        pub(super) config: HashMap<u64, u16>,
+        pub(super) hwm: HashMap<u16, u8>,
         index: u8,
         bank: u8,
         in_config: bool,
@@ -421,7 +490,7 @@ mod tests {
     #[test]
     fn a_read_writes_only_the_allowed_things_and_restores_the_chip() {
         let before = Fake::default().hwm;
-        let mut lpc = Lpc::open(Fake::default(), free).unwrap();
+        let mut lpc = Lpc::open(Fake::default(), free, &mut Config::default()).unwrap();
         let samples = lpc.read(free).unwrap();
         assert_eq!(samples.len(), 5);
         assert_eq!(
@@ -431,6 +500,7 @@ mod tests {
                 rpm: Some(1000),
                 duty_pct: Some(50),
                 mode: Some(FanMode::Bios),
+                raw: [42, 6, 128, 0x40],
             }
         );
         let fake = lpc.port;
@@ -455,16 +525,23 @@ mod tests {
         ] {
             let mut fake = Fake::default();
             fake.config.insert(register, value);
-            match Lpc::open(fake, free) {
+            let mut seen = Config::default();
+            match Lpc::open(fake, free, &mut seen) {
                 Err(ChipError::Failed(said)) => assert!(said.contains(why), "{said}"),
                 _ => panic!("{why}"),
             }
+            assert!(
+                [seen.id, seen.enable, seen.lock, seen.base, seen.base_again]
+                    .iter()
+                    .all(Option::is_some),
+                "every value is kept: {seen:?}"
+            );
         }
     }
 
     #[test]
     fn a_service_that_starts_mid_read_gets_no_further_access() {
-        let mut lpc = Lpc::open(Fake::default(), free).unwrap();
+        let mut lpc = Lpc::open(Fake::default(), free, &mut Config::default()).unwrap();
         FREE_FOR.set(3);
         assert_eq!(lpc.read(counted), Err(ChipError::Busy));
         // Saved state (3 calls) and two registers (4 calls each); no restore.
@@ -472,7 +549,35 @@ mod tests {
         FREE_FOR.set(0);
         assert_eq!(lpc.read(counted), Err(ChipError::Busy));
         assert_eq!(lpc.port.calls, after_open);
-        assert!(Lpc::open(Fake::default(), counted).is_err());
+        assert!(Lpc::open(Fake::default(), counted, &mut Config::default()).is_err());
+    }
+
+    #[test]
+    fn all_zeros_or_all_ones_is_unreadable_not_a_manual_fan() {
+        for byte in [0, 0xFF] {
+            let s = decode(1, [byte; 4]);
+            assert_eq!((s.rpm, s.duty_pct, s.mode), (None, None, None));
+        }
+        let manual = decode(1, [42, 6, 128, 0x00]);
+        assert_eq!(
+            (manual.rpm, manual.duty_pct, manual.mode),
+            (Some(1000), Some(50), Some(FanMode::Manual))
+        );
+    }
+
+    #[test]
+    fn a_chip_that_answers_nothing_gives_one_clear_reason() {
+        for byte in [0, 0xFF] {
+            let mut fake = Fake::default();
+            fake.hwm.values_mut().for_each(|v| *v = byte);
+            let mut lpc = Lpc::open(fake, free, &mut Config::default()).unwrap();
+            match lpc.read(free).and_then(answered) {
+                Err(ChipError::Failed(why)) => assert!(why.contains("does not answer")),
+                other => panic!("{other:?}"),
+            }
+        }
+        // One header answering is enough to keep the readings.
+        assert!(answered(vec![decode(0, [0; 4]), decode(1, [42, 6, 128, 0x40])]).is_ok());
     }
 
     #[test]

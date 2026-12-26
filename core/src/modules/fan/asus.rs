@@ -367,7 +367,7 @@ impl<T: Transport> Link<T> {
 
 /// True only when `AsusFanControlService` is stopped or not installed. Every other state, and any
 /// failure to ask, is false.
-fn chip_is_free() -> bool {
+pub(super) fn chip_is_free() -> bool {
     use windows_sys::Win32::Foundation::{ERROR_SERVICE_DOES_NOT_EXIST, GetLastError};
     use windows_sys::Win32::System::Services::{
         CloseServiceHandle, OpenSCManagerW, OpenServiceW, QueryServiceStatus, SC_MANAGER_CONNECT,
@@ -659,6 +659,7 @@ mod tests {
                 rpm: Some(2400),
                 duty_pct: Some(80),
                 mode: Some(super::super::backend::FanMode::Bios),
+                raw: [0; 4],
             }])
         });
         let Report::Read { headers, .. } = Reader::new(FakeBios::default(), free, pump).tick()

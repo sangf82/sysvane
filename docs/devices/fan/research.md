@@ -34,7 +34,7 @@ From `AsusFanControlService`'s log: the chip is an NCT6701D; five fans (CPU, Cha
 
 ### 1b. Reading speeds through PawnIO (2026-12-26, written and tested with a fake chip; not yet run here)
 
-`LpcIO.bin` from the official `namazso/PawnIO.Modules` release 0.2.12 (LGPL-2.1), SHA-256 `b3896a1cab0d808fca31fe2ebcae045d59dac690da87b17c858bb8da357eb45e`, is in `core/assets/pawnio/`. It lets its caller write any Super I/O register, so `core/src/modules/fan/lpc.rs` holds the write allow-list. NCT6701D (chip id 0xD806 per LibreHardwareMonitor c1b6a53): monitor at logical device 0x0B, base 0x290, index 0x295, data 0x296, bank register 0x4E. SysVane does not unlock or enable the monitor.
+`LpcIO.bin` from the official `namazso/PawnIO.Modules` release 0.2.12 (LGPL-2.1), SHA-256 `b3896a1cab0d808fca31fe2ebcae045d59dac690da87b17c858bb8da357eb45e`, is in `core/assets/pawnio/`. It lets its caller write any Super I/O register, so `core/src/modules/fan/lpc.rs` holds the write allow-list. NCT6701D (chip id 0xD806 per LibreHardwareMonitor c1b6a53): monitor at logical device 0x0B, base 0x290, index 0x295, data 0x296, bank register 0x4E. SysVane does not unlock or enable the monitor. `tools/fan-probe.ps1` is the one-off real read, with ASUS's service paused; four bytes all 0x00 or all 0xFF count as unreadable.
 
 ## 2. PawnIO state
 
