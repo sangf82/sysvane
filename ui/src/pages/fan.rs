@@ -2,11 +2,13 @@
 //! `FanHeader::write_denied_reason` is set; only headers the core explicitly permits show controls.
 
 use super::PageId;
-use super::rgb::{labeled_panel, selected_aria};
 use crate::i18n::{t, tf};
 use crate::store::Store;
 use crate::theme::strong_border;
-use crate::widgets::{HeldSlider, Scroll, SliderSpec, bar, error_line, muted, panel, row, said};
+use crate::widgets::{
+    HeldSlider, Scroll, SliderSpec, bar, error_line, labeled_panel, muted, panel, row, said,
+    selected_aria,
+};
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::{ActiveTheme, Disableable, Selectable, Sizable};
 use gpui_kit::prelude::FluentBuilder;

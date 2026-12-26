@@ -3,13 +3,13 @@
 //! core's 10 s preview lease (renewed every 4 s, ended on leave).
 
 use super::PageId;
-use super::rgb::{Choice, HeldSelect, selected_aria};
 use crate::host;
 use crate::i18n::{Lang, t, tf};
 use crate::store::Store;
 use crate::theme::strong_border;
 use crate::widgets::{
-    HeldSlider, HeldToggle, Scroll, SliderSpec, control, error_line, muted, panel, row,
+    Choice, HeldSelect, HeldSlider, HeldToggle, Scroll, SliderSpec, control, error_line, muted,
+    panel, row, selected_aria,
 };
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::checkbox::Checkbox;
@@ -49,18 +49,36 @@ const LEASE_RENEW: Duration = Duration::from_secs(4);
 const PREVIEW_POLL: Duration = Duration::from_millis(200);
 const PENDING_PATIENCE: Duration = Duration::from_secs(3);
 const STAGED_PREFIX: &str = "sysvane-lcd-bg-";
-/// Keep recently staged files so the core's async reader always has time to open them.
+/// Keep recently staged files while running so the core's async reader always has time to open them.
 const STAGED_MAX_AGE: Duration = Duration::from_secs(120);
+/// Shorter grace period on exit: deletes this session's files older than 5 s without creating `tmp`.
+const STAGED_EXIT_AGE: Duration = Duration::from_secs(5);
 const REPARSE_POINT: u32 = 0x400;
+
+static SESSION_STAGED: std::sync::Mutex<Vec<(PathBuf, Instant)>> =
+    std::sync::Mutex::new(Vec::new());
 
 /// User-private staging folder `%LOCALAPPDATA%\SysVane\tmp`, matching `core/src/modules/lcd/display.rs`
 /// (`validate_local_image_path` + `non_admin_can_read`) without touching shared `%TEMP%`.
-fn staging_dir() -> Result<PathBuf, String> {
+fn staging_dir_create() -> Result<PathBuf, String> {
     let base = sysvane_wire::data_dir(false);
     ensure_real_dir(&base)?;
     let tmp = base.join("tmp");
     ensure_real_dir(&tmp)?;
     Ok(tmp)
+}
+
+/// Returns `%LOCALAPPDATA%\SysVane\tmp` only if it already exists as a regular directory (never creates it).
+fn existing_staging_dir() -> Option<PathBuf> {
+    let base = sysvane_wire::data_dir(false);
+    let tmp = base.join("tmp");
+    let m1 = std::fs::symlink_metadata(&base).ok()?;
+    let m2 = std::fs::symlink_metadata(&tmp).ok()?;
+    (m1.is_dir()
+        && m1.file_attributes() & REPARSE_POINT == 0
+        && m2.is_dir()
+        && m2.file_attributes() & REPARSE_POINT == 0)
+        .then_some(tmp)
 }
 
 fn ensure_real_dir(path: &Path) -> Result<(), String> {
@@ -87,10 +105,9 @@ fn ensure_real_dir(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Removes staged background JPEGs older than `STAGED_MAX_AGE` so we never delete a file the core
-/// has not opened yet. Safe to call on upload, drop, and app exit.
+/// Removes staged background JPEGs older than `STAGED_MAX_AGE` without creating `tmp` if absent.
 pub fn cleanup_old_staged_bg() {
-    let Ok(dir) = staging_dir() else {
+    let Some(dir) = existing_staging_dir() else {
         return;
     };
     let Ok(entries) = std::fs::read_dir(dir) else {
@@ -113,6 +130,28 @@ pub fn cleanup_old_staged_bg() {
             let _ = std::fs::remove_file(entry.path());
         }
     }
+}
+
+/// Cleans up this session's staged files older than `STAGED_EXIT_AGE` on exit, plus any old leftovers.
+fn cleanup_session_staged_on_exit() {
+    if let Ok(mut list) = SESSION_STAGED.lock() {
+        list.retain(|(path, at)| {
+            if at.elapsed() >= STAGED_EXIT_AGE {
+                let _ = std::fs::remove_file(path);
+                false
+            } else {
+                true
+            }
+        });
+    }
+    cleanup_old_staged_bg();
+}
+
+fn forget_and_remove_staged(path: &Path) {
+    if let Ok(mut list) = SESSION_STAGED.lock() {
+        list.retain(|(p, _)| p != path);
+    }
+    let _ = std::fs::remove_file(path);
 }
 
 /// Swaps `(w, h)` for 90°/270° EXIF orientations so preview and export agree.
@@ -311,19 +350,18 @@ fn validate_gif_file(path: &Path) -> Result<(), String> {
 }
 
 fn encode_and_stage_bg(
-    path: &Path,
+    src: &image::RgbImage,
     cover: bool,
     zoom: f32,
     panel_dx: f32,
     panel_dy: f32,
 ) -> Result<String, String> {
-    let src = decode_oriented_rgb(path)?;
     let (src_w, src_h) = src.dimensions();
 
     let mut canvas = image::RgbImage::new(PANEL_W_U32, PANEL_H_U32);
     let placement = bg_placement(src_w, src_h, cover, zoom, panel_dx, panel_dy);
     if let Some(r) = visible_region(src_w, src_h, placement) {
-        let cropped = image::imageops::crop_imm(&src, r.sx, r.sy, r.sw, r.sh).to_image();
+        let cropped = image::imageops::crop_imm(src, r.sx, r.sy, r.sw, r.sh).to_image();
         let resized =
             image::imageops::resize(&cropped, r.dw, r.dh, image::imageops::FilterType::Triangle);
         image::imageops::overlay(&mut canvas, &resized, i64::from(r.dx), i64::from(r.dy));
@@ -339,7 +377,7 @@ fn encode_and_stage_bg(
     }
 
     cleanup_old_staged_bg();
-    let dir = staging_dir()?;
+    let dir = staging_dir_create()?;
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
@@ -361,6 +399,9 @@ fn encode_and_stage_bg(
             "Could not access the temp folder: {why}",
             &[("why", &e.to_string())],
         ));
+    }
+    if let Ok(mut list) = SESSION_STAGED.lock() {
+        list.push((staged.clone(), Instant::now()));
     }
     Ok(staged.to_string_lossy().into_owned())
 }
@@ -394,6 +435,8 @@ struct CardOver {
 
 struct BgFit {
     path: PathBuf,
+    /// Decoded oriented RGB pixels kept in memory so `apply_bg_fit` never decodes from disk twice.
+    decoded: Arc<image::RgbImage>,
     src_w: u32,
     src_h: u32,
     zoom: f32,
@@ -536,7 +579,14 @@ impl LcdPage {
                     return;
                 }
                 if let SelectEvent::Confirm(Some(v)) = event {
-                    let ticket = this.theme_select.pick(v.clone());
+                    let err_at = this
+                        .store
+                        .read(cx)
+                        .snap
+                        .as_deref()
+                        .and_then(lcd_device)
+                        .and_then(|d| d.error.as_deref());
+                    let ticket = this.theme_select.pick(v.clone(), err_at);
                     this.error = None;
                     let reply = this.store.read(cx).send(
                         DeviceId::Lcd,
@@ -650,7 +700,8 @@ impl LcdPage {
         };
 
         if let Some(snap) = store.read(cx).snap.clone() {
-            page.sync_from_snapshot(&snap, window, cx);
+            let online = store.read(cx).online();
+            page.sync_from_snapshot(&snap, online, window, cx);
         }
 
         page.start_preview(cx);
@@ -660,6 +711,7 @@ impl LcdPage {
         cx.observe_in(&store, window, move |this, _, window, cx| {
             let state = store_obs.read(cx);
             let now_visible = super::shown(state, PageId::Lcd);
+            let online = state.online();
             let lang = state.lang;
             let snap = state.snap.clone();
             if now_visible != this.visible {
@@ -684,7 +736,7 @@ impl LcdPage {
                 });
             }
             if let Some(snap) = snap {
-                this.sync_from_snapshot(&snap, window, cx);
+                this.sync_from_snapshot(&snap, online, window, cx);
             }
             cx.notify();
         })
@@ -789,10 +841,17 @@ impl LcdPage {
         }
     }
 
-    fn sync_from_snapshot(&mut self, snap: &Snapshot, window: &mut Window, cx: &mut Context<Self>) {
+    fn sync_from_snapshot(
+        &mut self,
+        snap: &Snapshot,
+        online: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(d) = lcd_device(snap) else {
             return;
         };
+        let dev_err = d.error.as_deref();
         let on = lcd_on(snap);
         if !on && (self.picking || self.fitting.is_some()) {
             self.bg_seq.invalidate();
@@ -832,11 +891,11 @@ impl LcdPage {
             })
             .collect();
         let current_theme = lcd_text(snap, &ControlId::Profile)
-            .filter(|t| d.profiles.iter().any(|p| p == t))
+            .filter(|t| d.profiles.iter().any(|p| p.eq_ignore_ascii_case(t)))
             .or_else(|| d.profiles.first().map(String::as_str))
             .unwrap_or("")
             .to_string();
-        if current_theme != self.last_theme {
+        if !current_theme.eq_ignore_ascii_case(&self.last_theme) {
             self.last_theme = current_theme.clone();
             self.drafts.clear();
             self.selected_card = 0;
@@ -844,11 +903,13 @@ impl LcdPage {
         self.theme_select.sync(
             items,
             (!current_theme.is_empty()).then_some(current_theme.as_str()),
+            dev_err,
+            online,
             window,
             cx,
         );
 
-        // Clear carousel_pending when snapshot matches or timed out.
+        // Clear pending carousel/secs immediately on disconnect, match, or timeout.
         let snap_carousel: Vec<String> = lcd_text(snap, &ControlId::CarouselThemes)
             .unwrap_or("")
             .split(',')
@@ -856,15 +917,14 @@ impl LcdPage {
             .map(str::to_string)
             .collect();
         if let Some((wanted, at)) = &self.carousel_pending
-            && (*wanted == snap_carousel || at.elapsed() >= PENDING_PATIENCE)
+            && (!online || *wanted == snap_carousel || at.elapsed() >= PENDING_PATIENCE)
         {
             self.carousel_pending = None;
         }
 
-        // Clear secs_pending when snapshot matches or timed out.
         let snap_secs = lcd_int(snap, &ControlId::Carousel).unwrap_or(0);
         if let Some((wanted, at)) = self.secs_pending
-            && (wanted == snap_secs || at.elapsed() >= PENDING_PATIENCE)
+            && (!online || wanted == snap_secs || at.elapsed() >= PENDING_PATIENCE)
         {
             self.secs_pending = None;
         }
@@ -1107,10 +1167,10 @@ impl LcdPage {
             let decode_path = path.clone();
             let decoded = cx
                 .background_executor()
-                .spawn(async move { decode_oriented_rgb(&decode_path).map(|img| img.dimensions()) })
+                .spawn(async move { decode_oriented_rgb(&decode_path).map(Arc::new) })
                 .await;
-            let (src_w, src_h) = match decoded {
-                Ok(dims) => dims,
+            let decoded = match decoded {
+                Ok(img) => img,
                 Err(err) => {
                     let _ = this.update(cx, |this, cx| {
                         if this.bg_seq.is_current(seq) {
@@ -1122,6 +1182,7 @@ impl LcdPage {
                     return;
                 }
             };
+            let (src_w, src_h) = decoded.dimensions();
             let _ = this.update_in(cx, |this, window, cx| {
                 if !this.bg_seq.is_current(seq) {
                     return;
@@ -1150,6 +1211,7 @@ impl LcdPage {
                 .detach();
                 this.fitting = Some(BgFit {
                     path,
+                    decoded,
                     src_w,
                     src_h,
                     zoom: 1.0,
@@ -1176,7 +1238,7 @@ impl LcdPage {
         let seq = self.bg_seq.next();
         fit.encoding = true;
         self.error = None;
-        let path = fit.path.clone();
+        let decoded = Arc::clone(&fit.decoded);
         let cover = fit.cover;
         let zoom = fit.zoom;
         let panel_dx = fit.panel_dx;
@@ -1185,7 +1247,7 @@ impl LcdPage {
 
         let encoded = cx
             .background_executor()
-            .spawn(async move { encode_and_stage_bg(&path, cover, zoom, panel_dx, panel_dy) });
+            .spawn(async move { encode_and_stage_bg(&decoded, cover, zoom, panel_dx, panel_dy) });
         cx.spawn(async move |this, cx| {
             let result = encoded.await;
             let _ = this.update(cx, |this, cx| {
@@ -1197,15 +1259,28 @@ impl LcdPage {
                 match result {
                     Ok(staged_path) => {
                         if !still_valid {
-                            let _ = std::fs::remove_file(&staged_path);
+                            forget_and_remove_staged(Path::new(&staged_path));
                             return;
                         }
                         this.fitting = None;
-                        this.send(
+                        this.error = None;
+                        let cleanup_path = PathBuf::from(&staged_path);
+                        let reply = this.store.read(cx).send(
+                            DeviceId::Lcd,
                             ControlId::ImportBackground,
                             ControlValue::Text(staged_path),
-                            cx,
                         );
+                        cx.spawn(async move |this, cx| {
+                            if let Err(e) = reply.await {
+                                forget_and_remove_staged(&cleanup_path);
+                                let _ = this.update(cx, |this, cx| {
+                                    this.error = Some(e);
+                                    cx.notify();
+                                });
+                            }
+                        })
+                        .detach();
+                        cx.notify();
                     }
                     Err(err) => {
                         if !this.bg_seq.is_current(seq) {
@@ -1648,8 +1723,13 @@ impl LcdPage {
                                 .disabled(!dirty)
                                 .accessibility_label(t("Reset"))
                                 .label(t("Reset"))
-                                .on_click(cx.listener(|this, _, _, cx| {
+                                .on_click(cx.listener(|this, _, window, cx| {
                                     this.drafts.clear();
+                                    if let Some(snap) = this.store.read(cx).snap.clone()
+                                        && let Some(d) = lcd_device(&snap)
+                                    {
+                                        this.sync_size_input(d, window, cx);
+                                    }
                                     cx.notify();
                                 })),
                         )
@@ -1675,7 +1755,7 @@ impl LcdPage {
 
 impl Drop for LcdPage {
     fn drop(&mut self) {
-        cleanup_old_staged_bg();
+        cleanup_session_staged_on_exit();
     }
 }
 
@@ -1768,6 +1848,9 @@ impl Render for LcdPage {
                 let focus = self.tab_focus[i].clone();
                 let btn = Button::new(SharedString::from(format!("lcd-tab-{tab_id:?}")))
                     .small()
+                    .role(Role::Tab)
+                    .track_focus(&self.tab_focus[i])
+                    .tab_stop(active && controls_ok)
                     .disabled(!controls_ok)
                     .selected(active)
                     .accessibility_label(selected_aria(tab_id.label(), active))
@@ -1777,11 +1860,7 @@ impl Render for LcdPage {
                         this.tab = tab_id;
                         cx.notify();
                     }));
-                div().track_focus(&self.tab_focus[i]).child(if active {
-                    btn.primary()
-                } else {
-                    btn.ghost()
-                })
+                if active { btn.primary() } else { btn.ghost() }
             }));
 
         let tab_body: AnyElement = match self.tab {

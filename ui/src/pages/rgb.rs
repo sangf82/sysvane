@@ -4,13 +4,16 @@ use super::PageId;
 use crate::i18n::{Lang, t, tf};
 use crate::store::Store;
 use crate::theme::strong_border;
-use crate::widgets::{HeldToggle, Scroll, control, error_line, muted, panel, row};
+use crate::widgets::{
+    Choice, HeldSelect, HeldToggle, Scroll, control, error_line, labeled_panel, muted, panel, row,
+    selected_aria,
+};
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::component::select::{Select, SelectEvent, SelectItem, SelectState};
+use gpui_kit::component::select::{Select, SelectEvent};
 use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
 use gpui_kit::component::spinner::Spinner;
-use gpui_kit::component::{ActiveTheme, Disableable, IndexPath, Selectable, Sizable, WindowExt};
+use gpui_kit::component::{ActiveTheme, Disableable, Selectable, Sizable, WindowExt};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use std::collections::HashMap;
@@ -120,226 +123,6 @@ impl Draft {
     }
 }
 
-#[derive(Clone, PartialEq, Eq)]
-pub(super) struct Choice {
-    pub(super) value: String,
-    pub(super) label: SharedString,
-}
-
-impl SelectItem for Choice {
-    type Value = String;
-
-    fn title(&self) -> SharedString {
-        self.label.clone()
-    }
-
-    fn value(&self) -> &Self::Value {
-        &self.value
-    }
-}
-
-pub(super) fn selected_aria(label: &str, active: bool) -> String {
-    let key = if active {
-        "{label}, selected"
-    } else {
-        "{label}, not selected"
-    };
-    tf(key, &[("label", label)])
-}
-
-/// Pure hold state for `Select`: keeps a user's choice across stale snapshots, clears on match or
-/// timeout, and tells the caller whether `set_selected_value` should actually be called (so open
-/// menus never jump or reset scroll every second).
-#[derive(Default)]
-struct SelectHold {
-    held: Option<(String, Instant)>,
-    shown: Option<String>,
-    device: Option<String>,
-    ticket: u64,
-    held_ticket: Option<u64>,
-}
-
-const SELECT_PATIENCE: Duration = Duration::from_secs(3);
-
-impl SelectHold {
-    fn pick(&mut self, value: String, now: Instant) -> u64 {
-        self.ticket += 1;
-        self.held = Some((value.clone(), now));
-        self.held_ticket = Some(self.ticket);
-        self.shown = Some(value);
-        self.ticket
-    }
-
-    /// Returns `Some(revert_value)` when the failed pick was still current and needs resetting.
-    fn answered(&mut self, ticket: u64, ok: bool) -> Option<Option<String>> {
-        if self.held_ticket != Some(ticket) {
-            return None;
-        }
-        if ok {
-            return None;
-        }
-        self.held = None;
-        self.held_ticket = None;
-        let revert = self.device.clone();
-        if self.shown != revert {
-            self.shown = revert.clone();
-            Some(revert)
-        } else {
-            None
-        }
-    }
-
-    /// Updates `device` and returns `Some(new_value)` only when `set_selected_value` must run.
-    fn sync(&mut self, device: Option<String>, now: Instant) -> Option<Option<String>> {
-        self.device = device.clone();
-        if let Some((held_val, at)) = &self.held
-            && (device.as_deref() == Some(held_val.as_str())
-                || now.saturating_duration_since(*at) >= SELECT_PATIENCE)
-        {
-            self.held = None;
-            self.held_ticket = None;
-        }
-        let target = self.held.as_ref().map(|(v, _)| v.clone()).or(device);
-        if target != self.shown {
-            self.shown = target.clone();
-            Some(target)
-        } else {
-            None
-        }
-    }
-
-    /// Forces the dropdown back to the device value immediately (e.g. when a snapshot reports an error).
-    fn release(&mut self) -> Option<Option<String>> {
-        self.held = None;
-        self.held_ticket = None;
-        let target = self.device.clone();
-        if target != self.shown {
-            self.shown = target.clone();
-            Some(target)
-        } else {
-            None
-        }
-    }
-}
-
-/// Shared `Select` wrapper used by RGB, Monitor, and LCD pages so all three behave identically.
-pub(super) struct HeldSelect {
-    pub(super) state: Entity<SelectState<Vec<Choice>>>,
-    hold: SelectHold,
-    items_cache: Vec<(String, String)>,
-    pub(super) syncing: bool,
-}
-
-impl HeldSelect {
-    pub(super) fn new(
-        items: Vec<Choice>,
-        initial: Option<&str>,
-        window: &mut Window,
-        cx: &mut App,
-    ) -> Self {
-        let sel = initial.and_then(|v| selected_pos(&items, v));
-        let items_cache: Vec<(String, String)> = items
-            .iter()
-            .map(|c| (c.value.clone(), c.label.to_string()))
-            .collect();
-        let state = cx.new(|cx| SelectState::new(items, sel, window, cx));
-        let hold = SelectHold {
-            device: initial.map(str::to_string),
-            shown: initial.map(str::to_string),
-            ..Default::default()
-        };
-        Self {
-            state,
-            hold,
-            items_cache,
-            syncing: false,
-        }
-    }
-
-    pub(super) fn pick(&mut self, value: String) -> u64 {
-        self.hold.pick(value, Instant::now())
-    }
-
-    pub(super) fn answered(&mut self, ticket: u64, ok: bool, window: &mut Window, cx: &mut App) {
-        if let Some(target) = self.hold.answered(ticket, ok) {
-            self.apply_selected(target.as_deref(), window, cx);
-        }
-    }
-
-    #[allow(dead_code)]
-    pub(super) fn release(&mut self, window: &mut Window, cx: &mut App) {
-        if let Some(target) = self.hold.release() {
-            self.apply_selected(target.as_deref(), window, cx);
-        }
-    }
-
-    pub(super) fn sync(
-        &mut self,
-        items: Vec<Choice>,
-        device_value: Option<&str>,
-        window: &mut Window,
-        cx: &mut App,
-    ) {
-        let next_cache: Vec<(String, String)> = items
-            .iter()
-            .map(|c| (c.value.clone(), c.label.to_string()))
-            .collect();
-        let items_changed = next_cache != self.items_cache;
-        if items_changed {
-            self.items_cache = next_cache;
-            self.syncing = true;
-            self.state
-                .update(cx, |s, cx| s.set_items(items, window, cx));
-            self.syncing = false;
-        }
-        let target = self
-            .hold
-            .sync(device_value.map(str::to_string), Instant::now());
-        if let Some(val) = target {
-            self.apply_selected(val.as_deref(), window, cx);
-        } else if items_changed {
-            // Restore selected index after replacing items (e.g. language switch) without jumping.
-            let keep = self.hold.shown.clone();
-            self.apply_selected(keep.as_deref(), window, cx);
-        }
-    }
-
-    fn apply_selected(&mut self, value: Option<&str>, window: &mut Window, cx: &mut App) {
-        self.syncing = true;
-        match value {
-            Some(v) => {
-                let owned = v.to_string();
-                self.state
-                    .update(cx, |s, cx| s.set_selected_value(&owned, window, cx));
-            }
-            None => {
-                self.state
-                    .update(cx, |s, cx| s.set_selected_index(None, window, cx));
-            }
-        }
-        self.syncing = false;
-    }
-}
-
-pub(super) fn labeled_panel(
-    id: impl Into<ElementId>,
-    aria_label: impl Into<SharedString>,
-    cx: &App,
-) -> Stateful<Div> {
-    div()
-        .id(id)
-        .role(Role::Group)
-        .aria_label(aria_label)
-        .flex()
-        .flex_col()
-        .gap_3()
-        .min_w_0()
-        .p_4()
-        .border_1()
-        .border_color(cx.theme().border)
-        .rounded(cx.theme().radius_lg)
-}
-
 fn to_hex(s: &str) -> String {
     s.trim_start_matches('#').to_ascii_uppercase()
 }
@@ -373,6 +156,8 @@ fn is_colorless(mode: &str) -> bool {
     COLORLESS_MODES.iter().any(|m| *m == lower)
 }
 
+const SCOPE_PATIENCE: Duration = Duration::from_secs(3);
+
 /// The core's `"mode,RRGGBB,brightness"`; a missing part falls back to static, the accent green, 100.
 fn parse_all(s: &str) -> Draft {
     let mut parts = s.split(',');
@@ -380,7 +165,7 @@ fn parse_all(s: &str) -> Draft {
         .next()
         .filter(|m| !m.is_empty())
         .unwrap_or("static")
-        .to_string();
+        .to_ascii_lowercase();
     let hex = parts
         .next()
         .map(to_hex)
@@ -445,7 +230,6 @@ struct RgbPage {
     dev_drafts: HashMap<u8, Draft>,
     dev_controls: HashMap<u8, (Vec<String>, DraftControls)>,
     syncing: bool,
-    epoch: Instant,
     visible: bool,
     last_lang: Lang,
 }
@@ -492,13 +276,6 @@ fn profile_choices(profiles: &[String]) -> Vec<Choice> {
             label: SharedString::from(p.clone()),
         })
         .collect()
-}
-
-fn selected_pos(items: &[Choice], value: &str) -> Option<IndexPath> {
-    items
-        .iter()
-        .position(|c| c.value == value || c.value.eq_ignore_ascii_case(value))
-        .map(|row| IndexPath::default().row(row))
 }
 
 impl RgbPage {
@@ -554,7 +331,14 @@ impl RgbPage {
                     return;
                 }
                 if let SelectEvent::Confirm(Some(value)) = event {
-                    let ticket = this.profile_select.pick(value.clone());
+                    let err_at_send = this
+                        .store
+                        .read(cx)
+                        .snap
+                        .as_deref()
+                        .and_then(rgb_device)
+                        .and_then(|d| d.error.as_deref());
+                    let ticket = this.profile_select.pick(value.clone(), err_at_send);
                     let val = value.clone();
                     this.error = None;
                     let reply = this.store.read(cx).send(
@@ -608,13 +392,13 @@ impl RgbPage {
             dev_drafts: HashMap::new(),
             dev_controls: HashMap::new(),
             syncing: false,
-            epoch: Instant::now(),
             visible: true,
             last_lang,
         };
 
         if let Some(s) = snap.as_deref() {
-            page.sync_from_snapshot(s, window, cx);
+            let online = store.read(cx).online();
+            page.sync_from_snapshot(s, online, window, cx);
         }
 
         // Single observer combining visibility tracking and snapshot sync.
@@ -633,16 +417,23 @@ impl RgbPage {
                 return;
             }
             let lang = state.lang;
+            let online = state.online();
             let Some(snap) = state.snap.clone() else {
                 return;
             };
             if lang != this.last_lang {
                 this.last_lang = lang;
-                this.all_controls
-                    .mode
-                    .sync(mode_choices(), Some(&this.all_draft.mode), window, cx);
+                let dev_err = rgb_device(&snap).and_then(|d| d.error.as_deref());
+                this.all_controls.mode.sync(
+                    mode_choices(),
+                    Some(&this.all_draft.mode),
+                    dev_err,
+                    online,
+                    window,
+                    cx,
+                );
             }
-            this.sync_from_snapshot(&snap, window, cx);
+            this.sync_from_snapshot(&snap, online, window, cx);
             cx.notify();
         })
         .detach();
@@ -672,7 +463,7 @@ impl RgbPage {
                 if let SelectEvent::Confirm(Some(value)) = event {
                     let v = value.clone();
                     if let Some(ctrl) = this.controls_mut(dev_index) {
-                        ctrl.mode.pick(v.clone());
+                        ctrl.mode.pick_draft(v.clone());
                     }
                     this.update_draft(dev_index, |d| d.mode = v, cx);
                 }
@@ -817,17 +608,24 @@ impl RgbPage {
         self.syncing = false;
     }
 
-    fn sync_from_snapshot(&mut self, snap: &Snapshot, window: &mut Window, cx: &mut Context<Self>) {
+    fn sync_from_snapshot(
+        &mut self,
+        snap: &Snapshot,
+        online: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.syncing = true;
+        let dev_err = rgb_device(snap).and_then(|d| d.error.as_deref());
 
-        // Scope follows the core when changed elsewhere or when a pending scope change timed out / failed.
+        // Scope follows the core when changed elsewhere, offline, or when a pending change timed out.
         let core_scope = rgb_text(snap, &ControlId::RgbScope).map_or(Scope::All, Scope::from_str);
-        if core_scope != self.core_scope {
+        if core_scope != self.core_scope || !online {
             self.core_scope = core_scope;
             self.scope = core_scope;
             self.scope_pending = None;
         } else if let Some((wanted, at)) = self.scope_pending
-            && (wanted == core_scope || at.elapsed() >= SELECT_PATIENCE)
+            && (wanted == core_scope || at.elapsed() >= SCOPE_PATIENCE)
         {
             self.scope = core_scope;
             self.scope_pending = None;
@@ -839,9 +637,14 @@ impl RgbPage {
             self.all_raw = all_raw.to_string();
             let draft = parse_all(all_raw);
             self.all_draft = draft.clone();
-            self.all_controls
-                .mode
-                .sync(mode_choices(), Some(&draft.mode), window, cx);
+            self.all_controls.mode.sync(
+                mode_choices(),
+                Some(&draft.mode),
+                dev_err,
+                online,
+                window,
+                cx,
+            );
             if !self.all_controls.typing_hex {
                 self.all_controls.hex.update(cx, |s, cx| {
                     s.set_value(draft.hex.clone(), window, cx);
@@ -857,9 +660,10 @@ impl RgbPage {
             self.profiles_cache = dev.profiles.clone();
             let items = profile_choices(&dev.profiles);
             let saved_profile = rgb_text(snap, &ControlId::Profile)
-                .filter(|p| dev.profiles.iter().any(|x| x == p))
+                .filter(|p| dev.profiles.iter().any(|x| x.eq_ignore_ascii_case(p)))
                 .or_else(|| dev.profiles.first().map(String::as_str));
-            self.profile_select.sync(items, saved_profile, window, cx);
+            self.profile_select
+                .sync(items, saved_profile, dev_err, online, window, cx);
 
             // Per-device drafts: drop entries once the core matches them.
             self.dev_drafts.retain(|idx, draft| {
@@ -889,8 +693,14 @@ impl RgbPage {
                         *modes_cache = rd.modes.clone();
                     }
                     if !has_draft {
-                        ctrl.mode
-                            .sync(dev_mode_choices(rd), Some(&draft.mode), window, cx);
+                        ctrl.mode.sync(
+                            dev_mode_choices(rd),
+                            Some(&draft.mode),
+                            dev_err,
+                            online,
+                            window,
+                            cx,
+                        );
                         if !ctrl.typing_hex {
                             ctrl.hex.update(cx, |s, cx| {
                                 s.set_value(draft.hex.clone(), window, cx);
@@ -900,8 +710,14 @@ impl RgbPage {
                             s.set_value(draft.brightness as f32, window, cx);
                         });
                     } else if modes_changed {
-                        ctrl.mode
-                            .sync(dev_mode_choices(rd), Some(&draft.mode), window, cx);
+                        ctrl.mode.sync(
+                            dev_mode_choices(rd),
+                            Some(&draft.mode),
+                            dev_err,
+                            online,
+                            window,
+                            cx,
+                        );
                     }
                 } else {
                     let ctrl = Self::make_controls(
@@ -1288,6 +1104,9 @@ impl RgbPage {
                 let focus = self.tab_focus[i].clone();
                 let btn = Button::new(SharedString::from(format!("rgb-tab-{}", scope.as_str())))
                     .small()
+                    .role(Role::Tab)
+                    .track_focus(&self.tab_focus[i])
+                    .tab_stop(active && online)
                     .disabled(!online)
                     .selected(active)
                     .accessibility_label(selected_aria(scope.label(), active))
@@ -1296,18 +1115,13 @@ impl RgbPage {
                         window.focus(&focus, cx);
                         this.pick_scope(scope, cx);
                     }));
-                div().track_focus(&self.tab_focus[i]).child(if active {
-                    btn.primary()
-                } else {
-                    btn.ghost()
-                })
+                if active { btn.primary() } else { btn.ghost() }
             }))
     }
 }
 
 impl Render for RgbPage {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let _ = self.epoch;
         let store = self.store.read(cx);
         let online = store.online();
         let Some(snap) = store.snap.clone() else {
@@ -1785,24 +1599,5 @@ mod tests {
         assert_eq!(sanitize_hex("#3ecf8e!!"), "3ECF8E");
         assert_eq!(parse_rgb_u32("3ECF8E"), Some(0x3ECF8E));
         assert_eq!(parse_rgb_u32("3ECF"), None);
-    }
-
-    #[test]
-    fn select_hold_avoids_reset_holds_stale_and_reverts_on_error() {
-        use std::time::{Duration, Instant};
-        let t0 = Instant::now();
-        let mut h = super::SelectHold::default();
-        assert_eq!(h.sync(Some("A".into()), t0), Some(Some("A".into())));
-        // Same snapshot value: must NOT emit a reset/scroll call.
-        assert_eq!(h.sync(Some("A".into()), t0 + Duration::from_secs(1)), None);
-        // User picks B: stale A must not overwrite B before timeout.
-        let ticket = h.pick("B".into(), t0 + Duration::from_secs(1));
-        assert_eq!(h.sync(Some("A".into()), t0 + Duration::from_secs(2)), None);
-        // Error immediately reverts to device value A.
-        assert_eq!(h.answered(ticket, false), Some(Some("A".into())));
-        // Matching snapshot clears hold cleanly.
-        let t2 = h.pick("C".into(), t0 + Duration::from_secs(3));
-        assert_eq!(h.sync(Some("C".into()), t0 + Duration::from_secs(4)), None);
-        assert_eq!(h.answered(t2, false), None);
     }
 }

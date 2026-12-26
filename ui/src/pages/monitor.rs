@@ -3,11 +3,13 @@
 //! Sends no DDC code directly; every change goes through `Store::send`.
 
 use super::PageId;
-use super::rgb::{Choice, HeldSelect, labeled_panel, selected_aria};
 use crate::i18n::{Lang, t, tf};
 use crate::store::Store;
 use crate::theme::strong_border;
-use crate::widgets::{HeldSlider, Scroll, SliderSpec, error_line, muted, panel, row};
+use crate::widgets::{
+    Choice, HeldSelect, HeldSlider, Scroll, SliderSpec, error_line, labeled_panel, muted, panel,
+    row, selected_aria,
+};
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::select::{Select, SelectEvent};
@@ -350,7 +352,7 @@ impl MonitorPage {
                 }
                 if let SelectEvent::Confirm(Some(v)) = event {
                     this.picked_profile = v.clone();
-                    this.profile_select.pick(v.clone());
+                    this.profile_select.pick_draft(v.clone());
                 }
             },
         )
@@ -374,7 +376,14 @@ impl MonitorPage {
                         .find(|m| parse_mode(m).is_some_and(|(s, _)| s == size))
                         .cloned()
                 {
-                    let ticket = this.size_select.pick(size.clone());
+                    let err_at = this
+                        .store
+                        .read(cx)
+                        .snap
+                        .as_deref()
+                        .and_then(|s| find_monitor(s, idx))
+                        .and_then(|d| d.error.as_deref());
+                    let ticket = this.size_select.pick(size.clone(), err_at);
                     this.send_select(
                         DeviceId::Monitor(idx),
                         ControlId::DisplayMode,
@@ -383,6 +392,7 @@ impl MonitorPage {
                         window,
                         cx,
                     );
+                    window.focus(&this.keep_focus, cx);
                 }
             },
         )
@@ -399,7 +409,14 @@ impl MonitorPage {
                 if let SelectEvent::Confirm(Some(mode)) = event
                     && let Some(idx) = this.active_idx
                 {
-                    let ticket = this.rate_select.pick(mode.clone());
+                    let err_at = this
+                        .store
+                        .read(cx)
+                        .snap
+                        .as_deref()
+                        .and_then(|s| find_monitor(s, idx))
+                        .and_then(|d| d.error.as_deref());
+                    let ticket = this.rate_select.pick(mode.clone(), err_at);
                     this.send_select(
                         DeviceId::Monitor(idx),
                         ControlId::DisplayMode,
@@ -408,6 +425,7 @@ impl MonitorPage {
                         window,
                         cx,
                     );
+                    window.focus(&this.keep_focus, cx);
                 }
             },
         )
@@ -425,7 +443,14 @@ impl MonitorPage {
                     && let Ok(n) = v.parse::<i64>()
                     && let Some(idx) = this.active_idx
                 {
-                    let ticket = this.turn_select.pick(v.clone());
+                    let err_at = this
+                        .store
+                        .read(cx)
+                        .snap
+                        .as_deref()
+                        .and_then(|s| find_monitor(s, idx))
+                        .and_then(|d| d.error.as_deref());
+                    let ticket = this.turn_select.pick(v.clone(), err_at);
                     this.send_select(
                         DeviceId::Monitor(idx),
                         ControlId::Orientation,
@@ -434,6 +459,7 @@ impl MonitorPage {
                         window,
                         cx,
                     );
+                    window.focus(&this.keep_focus, cx);
                 }
             },
         )
@@ -451,7 +477,14 @@ impl MonitorPage {
                     && let Ok(n) = v.parse::<i64>()
                     && let Some(idx) = this.active_idx
                 {
-                    let ticket = this.preset_select.pick(v.clone());
+                    let err_at = this
+                        .store
+                        .read(cx)
+                        .snap
+                        .as_deref()
+                        .and_then(|s| find_monitor(s, idx))
+                        .and_then(|d| d.error.as_deref());
+                    let ticket = this.preset_select.pick(v.clone(), err_at);
                     this.send_select(
                         DeviceId::Monitor(idx),
                         ControlId::ColorPreset,
@@ -497,16 +530,25 @@ impl MonitorPage {
         };
 
         if let Some(snap) = store.read(cx).snap.clone() {
-            page.sync_from_snapshot(&snap, window, cx);
+            let online = store.read(cx).online();
+            page.sync_from_snapshot(&snap, online, window, cx);
         }
 
         // Single observer (no duplicate `follow`).
         let store_obs = store.clone();
         cx.observe_in(&store, window, move |this, _, window, cx| {
             let state = store_obs.read(cx);
-            if !super::shown(state, PageId::Monitor) {
+            let shown = super::shown(state, PageId::Monitor);
+            if !shown {
+                this.keep_was_open = false;
+                if !state.online()
+                    && let Some(snap) = state.snap.clone()
+                {
+                    this.sync_from_snapshot(&snap, false, window, cx);
+                }
                 return;
             }
+            let online = state.online();
             let lang = state.lang;
             let snap = state.snap.clone();
             if lang != this.last_lang {
@@ -516,7 +558,7 @@ impl MonitorPage {
                 });
             }
             if let Some(snap) = snap {
-                this.sync_from_snapshot(&snap, window, cx);
+                this.sync_from_snapshot(&snap, online, window, cx);
             }
             cx.notify();
         })
@@ -587,7 +629,13 @@ impl MonitorPage {
         });
     }
 
-    fn sync_from_snapshot(&mut self, snap: &Snapshot, window: &mut Window, cx: &mut Context<Self>) {
+    fn sync_from_snapshot(
+        &mut self,
+        snap: &Snapshot,
+        online: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let list = monitors(snap);
         let live_idxs: Vec<u8> = list.iter().map(|(i, _)| *i).collect();
         self.sliders.retain(|(i, _), _| live_idxs.contains(i));
@@ -607,7 +655,15 @@ impl MonitorPage {
             self.selected = Some(idx);
             self.colour_source = None;
             self.presets_cache.clear();
+            // Cancel any hold carried over from the previously selected monitor.
+            self.profile_select.cancel(window, cx);
+            self.size_select.cancel(window, cx);
+            self.rate_select.cancel(window, cx);
+            self.turn_select.cancel(window, cx);
+            self.preset_select.cancel(window, cx);
+            self.keep_was_open = false;
         }
+        let dev_err = d.error.as_deref();
 
         // Move keyboard focus into the KeepDisplayMode alert banner as soon as it opens so Escape reverts immediately.
         let keep_open = dev_num(d, &ControlId::KeepDisplayMode).is_some();
@@ -643,6 +699,8 @@ impl MonitorPage {
         self.profile_select.sync(
             profile_items,
             (!profile.is_empty()).then_some(profile.as_str()),
+            dev_err,
+            online,
             window,
             cx,
         );
@@ -665,7 +723,8 @@ impl MonitorPage {
                 label: SharedString::from(size_label(s)),
             })
             .collect();
-        self.size_select.sync(size_items, now_size, window, cx);
+        self.size_select
+            .sync(size_items, now_size, dev_err, online, window, cx);
 
         let rate_items: Vec<Choice> = d
             .modes
@@ -679,12 +738,19 @@ impl MonitorPage {
                 }
             })
             .collect();
-        self.rate_select.sync(rate_items, now_mode, window, cx);
+        self.rate_select
+            .sync(rate_items, now_mode, dev_err, online, window, cx);
 
         // Orientation (rebuilt automatically when language changes).
         let turn_str = dev_num(d, &ControlId::Orientation).map(|v| v.to_string());
-        self.turn_select
-            .sync(turn_choices(), turn_str.as_deref(), window, cx);
+        self.turn_select.sync(
+            turn_choices(),
+            turn_str.as_deref(),
+            dev_err,
+            online,
+            window,
+            cx,
+        );
 
         // Colour preset.
         let current_preset =
@@ -701,8 +767,14 @@ impl MonitorPage {
             })
             .collect();
         let preset_str = current_preset.map(|p| p.to_string());
-        self.preset_select
-            .sync(preset_items, preset_str.as_deref(), window, cx);
+        self.preset_select.sync(
+            preset_items,
+            preset_str.as_deref(),
+            dev_err,
+            online,
+            window,
+            cx,
+        );
 
         // Create HeldSliders ONLY for controls the core declared, and retain only live ones.
         let mut live_slider_keys = Vec::new();
@@ -779,7 +851,7 @@ impl MonitorPage {
                     let cur_s = cur.to_string();
                     let code = ex.code;
                     if let Some(sel) = self.extra_selects.get_mut(&key) {
-                        sel.sync(items, Some(&cur_s), window, cx);
+                        sel.sync(items, Some(&cur_s), dev_err, online, window, cx);
                     } else {
                         let sel = HeldSelect::new(items, Some(&cur_s), window, cx);
                         cx.subscribe_in(
@@ -799,10 +871,17 @@ impl MonitorPage {
                                 if let SelectEvent::Confirm(Some(v)) = event
                                     && let Ok(n) = v.parse::<i64>()
                                 {
+                                    let err_at = this
+                                        .store
+                                        .read(cx)
+                                        .snap
+                                        .as_deref()
+                                        .and_then(|s| find_monitor(s, idx))
+                                        .and_then(|d| d.error.as_deref());
                                     let ticket = this
                                         .extra_selects
                                         .get_mut(&(idx, code))
-                                        .map_or(0, |s| s.pick(v.clone()));
+                                        .map_or(0, |s| s.pick(v.clone(), err_at));
                                     this.send_select(
                                         DeviceId::Monitor(idx),
                                         ControlId::Vcp(code),
@@ -1076,7 +1155,8 @@ impl Render for MonitorPage {
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.selected = Some(idx);
                                     if let Some(s) = this.store.read(cx).snap.clone() {
-                                        this.sync_from_snapshot(&s, window, cx);
+                                        let on = this.store.read(cx).online();
+                                        this.sync_from_snapshot(&s, on, window, cx);
                                     }
                                     cx.notify();
                                 }))
@@ -1207,7 +1287,7 @@ impl Render for MonitorPage {
                         .flex_col()
                         .gap_3()
                         .on_key_down(cx.listener(move |this, e: &KeyDownEvent, _, cx| {
-                            if e.keystroke.key == "escape" {
+                            if e.keystroke.key == "escape" && this.store.read(cx).online() {
                                 this.send(
                                     DeviceId::Monitor(idx),
                                     ControlId::KeepDisplayMode,
@@ -1396,9 +1476,6 @@ impl Render for MonitorPage {
                         .rounded(cx.theme().radius)
                         .bg(cx.theme().muted)
                         .on_key_down(cx.listener(|this, e: &KeyDownEvent, window, cx| {
-                            if !this.store.read(cx).online() {
-                                return;
-                            }
                             if e.keystroke.key == "left" || e.keystroke.key == "right" {
                                 let (next, fi) = match this.tab {
                                     Tab::General => (Tab::Advanced, 1),
@@ -1410,27 +1487,31 @@ impl Render for MonitorPage {
                                 cx.stop_propagation();
                             }
                         }))
-                        .children([(Tab::General, "General"), (Tab::Advanced, "Advanced")].into_iter().enumerate().map(
-                            |(i, (tab_id, label))| {
-                                let active = shown_tab == tab_id;
-                                let focus = self.tab_focus[i].clone();
-                                let btn = Button::new(SharedString::from(format!(
-                                    "monitor-tab-{label}"
-                                )))
-                                .small()
-                                .selected(active)
-                                .accessibility_label(selected_aria(t(label), active))
-                                .label(t(label))
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    window.focus(&focus, cx);
-                                    this.tab = tab_id;
-                                    cx.notify();
-                                }));
-                                div()
+                        .children(
+                            [(Tab::General, "General"), (Tab::Advanced, "Advanced")]
+                                .into_iter()
+                                .enumerate()
+                                .map(|(i, (tab_id, label))| {
+                                    let active = shown_tab == tab_id;
+                                    let focus = self.tab_focus[i].clone();
+                                    let btn = Button::new(SharedString::from(format!(
+                                        "monitor-tab-{label}"
+                                    )))
+                                    .small()
+                                    .role(Role::Tab)
                                     .track_focus(&self.tab_focus[i])
-                                    .child(if active { btn.primary() } else { btn.ghost() })
-                            },
-                        ))
+                                    .tab_stop(active)
+                                    .selected(active)
+                                    .accessibility_label(selected_aria(t(label), active))
+                                    .label(t(label))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        window.focus(&focus, cx);
+                                        this.tab = tab_id;
+                                        cx.notify();
+                                    }));
+                                    if active { btn.primary() } else { btn.ghost() }
+                                }),
+                        )
                 });
 
                 div()
