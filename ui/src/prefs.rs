@@ -16,7 +16,8 @@ pub struct Prefs {
 }
 
 pub fn path() -> Option<PathBuf> {
-    let base = std::env::var_os("LOCALAPPDATA")?;
+    // Empty would make the path relative to the current folder.
+    let base = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty())?;
     Some(Path::new(&base).join("SysVane").join("ui.json"))
 }
 

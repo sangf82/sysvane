@@ -288,7 +288,7 @@ fn report_exit(what: &str, result: &Result<(), RegisterError>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::process::Command;
+    use crate::system::win::hidden;
 
     fn temp_root(name: &str) -> PathBuf {
         let p = std::env::temp_dir().join(format!("sysvane-install-{name}-{}", std::process::id()));
@@ -399,7 +399,7 @@ mod tests {
         std::fs::write(&real_exe, b"exe").unwrap();
 
         let link = pf.join("SysVane");
-        let made = Command::new("cmd")
+        let made = hidden("cmd")
             .args(["/C", "mklink", "/J"])
             .arg(link.to_string_lossy().replace('/', "\\"))
             .arg(&real_app)
@@ -412,7 +412,7 @@ mod tests {
         assert_eq!(err.exit_code(), REGISTER_EXIT_UNSAFE_EXE);
         assert!(err.message().contains("link"), "{}", err.message());
 
-        let _ = Command::new("cmd")
+        let _ = hidden("cmd")
             .args(["/C", "rmdir"])
             .arg(link.to_string_lossy().replace('/', "\\"))
             .output();

@@ -84,7 +84,7 @@ mod tests {
         std::fs::create_dir_all(&target).unwrap();
         // A folder link named like the temporary file: removing it fails, nothing goes through it.
         let tmp = dir.join("x.tmp");
-        let made = std::process::Command::new("cmd")
+        let made = crate::system::win::hidden("cmd")
             .args(["/C", "mklink", "/J"])
             .arg(&tmp)
             .arg(&target)
@@ -93,7 +93,7 @@ mod tests {
         assert!(made.status.success(), "mklink needs no rights");
         assert!(write_atomic(&dir.join("x.toml"), b"new").is_err());
         assert_eq!(std::fs::read_dir(&target).unwrap().count(), 0);
-        let _ = std::process::Command::new("cmd")
+        let _ = crate::system::win::hidden("cmd")
             .args(["/C", "rmdir"])
             .arg(&tmp)
             .output();

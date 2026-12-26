@@ -2,6 +2,7 @@
 //! shell window. Paths go to the program as one argument, never through a shell.
 //! To show a file in Explorer, call `cx.reveal_path`.
 
+use crate::i18n::t;
 use gpui_kit::*;
 use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -19,7 +20,7 @@ fn env_dir(name: &str, fallback: &str) -> PathBuf {
 fn real_dir(path: &Path) -> Result<(), String> {
     match std::fs::symlink_metadata(path) {
         Ok(m) if m.is_dir() && m.file_attributes() & REPARSE_POINT == 0 => Ok(()),
-        _ => Err("The log folder is missing or is not a regular folder.".into()),
+        _ => Err(t("The log folder is missing or is not a regular folder.").into()),
     }
 }
 

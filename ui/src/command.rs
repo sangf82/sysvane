@@ -1,6 +1,7 @@
 //! The command pipe: one connection for as long as the core session lasts, written by one thread,
 //! so the core reads commands in the order pages sent them. No open or write waits forever.
 
+use crate::i18n::{t, tf};
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::os::windows::ffi::OsStrExt;
@@ -57,7 +58,10 @@ impl Commands {
     pub fn queue(&self, command: &Command) -> Result<Reply, String> {
         let mut line = serde_json::to_vec(command).map_err(|e| e.to_string())?;
         if line.len() > MAX_COMMAND_BYTES {
-            return Err(format!("The command is over {MAX_COMMAND_BYTES} bytes."));
+            return Err(tf(
+                "The command is over {n} bytes.",
+                &[("n", &MAX_COMMAND_BYTES.to_string())],
+            ));
         }
         line.push(b'\n');
         let (reply, result) = async_channel::bounded(1);
@@ -68,7 +72,7 @@ impl Commands {
                 queued: Instant::now(),
                 reply,
             })
-            .map_err(|_| "Too many commands are waiting.".to_string())?;
+            .map_err(|_| t("Too many commands are waiting.").to_string())?;
         Ok(result)
     }
 
@@ -96,16 +100,21 @@ fn write_jobs(pipe: &str, limit: Duration, session: &AtomicU64, jobs: mpsc::Rece
         else {
             continue;
         };
-        let changed = "The core connection changed; the command was not sent.";
+        let changed = t("The core connection changed; the command was not sent.");
         let result = (|| {
             if of != now {
                 return Err(changed.to_string());
             }
             if queued.elapsed() > limit {
-                return Err("The core is not taking commands.".to_string());
+                return Err(t("The core is not taking commands.").to_string());
             }
             if open.is_none() {
-                open = Some((now, connect(pipe, limit).map_err(describe)?));
+                let alive = || session.load(Ordering::SeqCst) == of;
+                match connect(pipe, limit, &alive) {
+                    Ok(file) => open = Some((now, file)),
+                    Err(_) if !alive() => return Err(changed.to_string()),
+                    Err(e) => return Err(describe(e)),
+                }
             }
             // Opening may have waited; the session is checked again right before writing.
             if session.load(Ordering::SeqCst) != of {
@@ -124,10 +133,14 @@ fn write_jobs(pipe: &str, limit: Duration, session: &AtomicU64, jobs: mpsc::Rece
 }
 
 fn describe(e: io::Error) -> String {
-    format!("The command did not reach the core: {e}")
+    tf(
+        "The command did not reach the core: {why}",
+        &[("why", &e.to_string())],
+    )
 }
 
-fn connect(pipe: &str, limit: Duration) -> io::Result<File> {
+/// Gives up at the deadline, or as soon as `alive` says the session ended.
+fn connect(pipe: &str, limit: Duration, alive: &dyn Fn() -> bool) -> io::Result<File> {
     let name: Vec<u16> = std::ffi::OsStr::new(pipe)
         .encode_wide()
         .chain([0])
@@ -141,11 +154,11 @@ fn connect(pipe: &str, limit: Duration) -> io::Result<File> {
         match opened {
             Err(e) if e.raw_os_error() == Some(ERROR_PIPE_BUSY as i32) => {
                 let left = deadline.saturating_duration_since(Instant::now());
-                if left.is_zero() {
+                if left.is_zero() || !alive() {
                     return Err(e);
                 }
                 // SAFETY: `name` is NUL-terminated.
-                unsafe { WaitNamedPipeW(name.as_ptr(), (left.as_millis() as u32).max(1)) };
+                unsafe { WaitNamedPipeW(name.as_ptr(), (left.as_millis() as u32).clamp(1, 100)) };
             }
             other => return other,
         }
@@ -179,14 +192,18 @@ fn write(file: &File, line: &[u8], limit: Duration) -> io::Result<()> {
         if ok == 0 && GetLastError() != ERROR_IO_PENDING {
             return Err(io::Error::last_os_error());
         }
-        let late = WaitForSingleObject(event, limit.as_millis() as u32) != WAIT_OBJECT_0;
+        // Done at once when `ok`; otherwise wait for it, and cancel a late one.
+        let late = ok == 0 && WaitForSingleObject(event, limit.as_millis() as u32) != WAIT_OBJECT_0;
         if late {
             CancelIoEx(handle, &pending);
         }
         if GetOverlappedResult(handle, &pending, &mut written, 1) == 0 {
             let error = io::Error::last_os_error();
             return Err(if late {
-                io::Error::new(io::ErrorKind::TimedOut, "the core did not take it in time")
+                io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    t("the core did not take it in time"),
+                )
             } else {
                 error
             });
@@ -312,5 +329,43 @@ mod tests {
         });
         assert_eq!(answer(commands.queue(&command("c"))), Ok(()));
         assert!(read.join().unwrap().contains(r#""c""#));
+    }
+
+    #[test]
+    fn a_busy_pipe_is_given_up_at_the_limit_or_when_the_session_ends() {
+        let pipe = name("busy");
+        let wide: Vec<u16> = pipe.encode_utf16().chain([0]).collect();
+        // SAFETY: `wide` is NUL-terminated; the handle is checked and then owned by the File.
+        let _server = unsafe {
+            let handle = CreateNamedPipeW(
+                wide.as_ptr(),
+                PIPE_ACCESS_INBOUND,
+                PIPE_TYPE_BYTE | PIPE_WAIT,
+                1,
+                0,
+                0,
+                0,
+                std::ptr::null(),
+            );
+            assert!(handle != INVALID_HANDLE_VALUE);
+            File::from_raw_handle(handle.cast())
+        };
+        // Takes the only instance.
+        let _first = OpenOptions::new().write(true).open(&pipe).unwrap();
+        let limit = Duration::from_millis(300);
+        let commands = Commands::with_limit(pipe.clone(), limit);
+        let started = Instant::now();
+        assert!(
+            answer(commands.queue(&command("a")))
+                .unwrap_err()
+                .contains("did not reach")
+        );
+        assert!(started.elapsed() >= limit);
+
+        let commands = Commands::with_limit(pipe, Duration::from_secs(30));
+        let waiting = commands.queue(&command("b"));
+        std::thread::sleep(Duration::from_millis(100));
+        commands.end_session();
+        assert!(answer(waiting).unwrap_err().contains("connection changed"));
     }
 }

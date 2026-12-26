@@ -1,4 +1,5 @@
-#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+// Debug builds too: started from the tray or by a tool, they would open a terminal window.
+#![windows_subsystem = "windows"]
 
 fn main() {
     sysvane_ui::run();
