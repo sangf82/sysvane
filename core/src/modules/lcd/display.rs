@@ -1379,7 +1379,7 @@ mod tests {
         let target = root.join("elsewhere");
         std::fs::create_dir_all(&target).unwrap();
         let lcd = root.join("lcd");
-        let made = std::process::Command::new("cmd")
+        let made = crate::system::win::hidden("cmd")
             .args(["/C", "mklink", "/J"])
             .arg(&lcd)
             .arg(&target)
@@ -1414,7 +1414,7 @@ mod tests {
             0,
             "nothing written through the link"
         );
-        let _ = std::process::Command::new("cmd")
+        let _ = crate::system::win::hidden("cmd")
             .args(["/C", "rmdir"])
             .arg(&lcd)
             .output();

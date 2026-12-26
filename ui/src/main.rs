@@ -1,5 +1,6 @@
 //! The GPUI UI of SysVane. It only reads what the core sends; it never touches hardware.
-#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+// Debug builds too: started from the tray or by a tool, they would open a terminal window.
+#![windows_subsystem = "windows"]
 
 mod bench;
 mod command;

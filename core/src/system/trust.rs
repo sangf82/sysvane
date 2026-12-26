@@ -693,7 +693,7 @@ pub fn trusted_file(path: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::process::Command;
+    use crate::system::win::hidden;
 
     fn root(name: &str) -> PathBuf {
         let p = std::env::temp_dir().join(format!("sysvane-trust-{name}-{}", std::process::id()));
@@ -704,7 +704,7 @@ mod tests {
 
     fn junction(at: &Path, to: &Path) {
         // cmd wants backslashes.
-        let made = Command::new("cmd")
+        let made = hidden("cmd")
             .args(["/C", "mklink", "/J"])
             .arg(at.to_string_lossy().replace('/', "\\"))
             .arg(to)
@@ -715,11 +715,11 @@ mod tests {
 
     fn unlink(at: &Path) {
         let at = at.to_string_lossy().replace('/', "\\");
-        let _ = Command::new("cmd").args(["/C", "rmdir"]).arg(at).output();
+        let _ = hidden("cmd").args(["/C", "rmdir"]).arg(at).output();
     }
 
     fn acl(path: &Path) -> String {
-        let out = Command::new("icacls").arg(path).output().unwrap();
+        let out = hidden("icacls").arg(path).output().unwrap();
         String::from_utf8_lossy(&out.stdout).into_owned()
     }
 
@@ -864,7 +864,7 @@ mod tests {
 
     fn cleanup_test_root(r: &Path) {
         // Only reset ACLs on the folder this test created (never while a junction exists inside).
-        let _ = Command::new("icacls")
+        let _ = hidden("icacls")
             .arg(r)
             .args(["/reset", "/T", "/C", "/Q"])
             .output();
