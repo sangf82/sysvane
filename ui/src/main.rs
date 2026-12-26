@@ -35,7 +35,16 @@ fn main() {
             gpui_kit::init(cx);
             cx.on_window_closed(|cx, _| {
                 if cx.windows().is_empty() {
-                    cx.quit();
+                    if let Some(done) = shell::elevation_done_rx(cx) {
+                        cx.spawn(async move |cx| {
+                            // Window is already closed; wait until `restart_elevated` returns (capped at 35 s).
+                            let _ = done.recv().await;
+                            cx.update(|cx| cx.quit());
+                        })
+                        .detach();
+                    } else {
+                        cx.quit();
+                    }
                 }
             })
             .detach();

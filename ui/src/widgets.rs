@@ -283,7 +283,7 @@ pub fn error_line(
                 .rounded_full()
                 .bg(cx.theme().danger),
         )
-        .child(message)
+        .child(div().flex_1().min_w_0().child(message))
 }
 
 /// Which control a `HeldSlider` is, and where it lives.
@@ -338,11 +338,56 @@ impl SliderSpec {
 }
 
 fn snap_step(value: i64, min: i64, max: i64, step: i64) -> i64 {
+    if max <= min {
+        return min;
+    }
     let step = step.max(1);
-    let clamped = value.clamp(min, max);
-    let offset = clamped.saturating_sub(min);
+    if value <= min {
+        return min;
+    }
+    if value >= max {
+        return max;
+    }
+    let offset = value.saturating_sub(min);
     let rounded = ((offset + step / 2) / step) * step;
     min.saturating_add(rounded).clamp(min, max)
+}
+
+/// Guards `Held` so a stale `Release` emitted after going offline cannot send a command.
+#[derive(Default)]
+struct DragSession {
+    held: Held,
+    active: bool,
+}
+
+impl DragSession {
+    fn drag(&mut self, value: i64) {
+        self.active = true;
+        self.held.drag(value);
+    }
+
+    fn release(&mut self, value: i64, now: std::time::Duration) -> Option<u64> {
+        if !self.active {
+            return None;
+        }
+        self.active = false;
+        Some(self.held.release(value, now))
+    }
+
+    /// Cancels any in-flight drag/held value when the control is locked or goes offline.
+    fn cancel(&mut self) {
+        self.active = false;
+        // Resetting `Held` discards the pending value; bump gesture so late replies are ignored.
+        self.held = Held::default();
+    }
+
+    fn answered(&mut self, ticket: u64, ok: bool) -> bool {
+        self.held.answered(ticket, ok)
+    }
+
+    fn shown(&mut self, device: i64, now: std::time::Duration) -> i64 {
+        self.held.shown(device, now)
+    }
 }
 
 fn format_slider_value(value: i64, unit: Option<&str>) -> String {
@@ -367,8 +412,10 @@ pub struct HeldSlider {
     max: i64,
     step: i64,
     unit: Option<SharedString>,
-    held: Held,
+    enabled: bool,
+    drag: DragSession,
     epoch: Instant,
+    /// Raw value from the latest snapshot (never snapped so off-grid device readings show truthfully).
     device_value: i64,
     error: Option<String>,
 }
@@ -399,26 +446,36 @@ impl HeldSlider {
             .snap
             .as_deref()
             .and_then(&read)
-            .map_or(min, |v| snap_step(v, min, max, step));
+            .unwrap_or(min);
         let state = cx.new(|_| {
             SliderState::new()
                 .min(min as f32)
                 .max(max as f32)
                 .step(step as f32)
-                .default_value(first as f32)
+                .default_value(first.clamp(min, max) as f32)
         });
         cx.subscribe_in(
             &state,
             window,
             move |this: &mut Self, _, event, window, cx| match event {
                 SliderEvent::Change(v) => {
+                    if !this.enabled || !this.store.read(cx).online() {
+                        return;
+                    }
                     let snapped = snap_step(v.end().round() as i64, min, max, step);
-                    this.held.drag(snapped);
+                    this.drag.drag(snapped);
                     cx.notify();
                 }
                 SliderEvent::Release(v) => {
+                    if !this.enabled || !this.store.read(cx).online() {
+                        this.drag.cancel();
+                        this.sync(window, cx);
+                        return;
+                    }
                     let value = snap_step(v.end().round() as i64, min, max, step);
-                    let ticket = this.held.release(value, this.epoch.elapsed());
+                    let Some(ticket) = this.drag.release(value, this.epoch.elapsed()) else {
+                        return;
+                    };
                     this.error = None;
                     let reply = this.store.read(cx).send(
                         device.clone(),
@@ -428,7 +485,7 @@ impl HeldSlider {
                     cx.spawn_in(window, async move |this, cx| {
                         let result = reply.await;
                         let _ = this.update_in(cx, |this, window, cx| {
-                            if this.held.answered(ticket, result.is_ok()) {
+                            if this.drag.answered(ticket, result.is_ok()) {
                                 this.error = result.err();
                                 this.sync(window, cx);
                             }
@@ -441,11 +498,16 @@ impl HeldSlider {
         .detach();
         cx.observe_in(&store, window, move |this, store, window, cx| {
             let store = store.read(cx);
+            if !store.online() {
+                this.drag.cancel();
+                this.sync(window, cx);
+                return;
+            }
             if !pages::shown(store, page) {
                 return;
             }
             if let Some(value) = store.snap.as_deref().and_then(&read) {
-                this.device_value = snap_step(value, min, max, step);
+                this.device_value = value;
             }
             this.sync(window, cx);
         })
@@ -459,24 +521,34 @@ impl HeldSlider {
             max,
             step,
             unit,
-            held: Held::default(),
+            enabled: true,
+            drag: DragSession::default(),
             epoch: Instant::now(),
             device_value: first,
             error: None,
         }
     }
 
-    /// Puts the thumb where `held` says.
+    /// Optional extra lock (e.g. when a device is sleeping, disconnected, or busy). Defaults to `true`.
+    pub fn set_enabled(&mut self, enabled: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.enabled != enabled {
+            self.enabled = enabled;
+            if !enabled {
+                self.drag.cancel();
+                self.sync(window, cx);
+            } else {
+                cx.notify();
+            }
+        }
+    }
+
+    /// Puts the thumb where `held` says without snapping raw device values.
     fn sync(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let shown = snap_step(
-            self.held.shown(self.device_value, self.epoch.elapsed()),
-            self.min,
-            self.max,
-            self.step,
-        );
+        let shown = self.drag.shown(self.device_value, self.epoch.elapsed());
+        let thumb = shown.clamp(self.min, self.max) as f32;
         self.state.update(cx, |state, cx| {
-            if state.value().end().round() as i64 != shown {
-                state.set_value(shown as f32, window, cx);
+            if (state.value().end() - thumb).abs() >= 0.5 {
+                state.set_value(thumb, window, cx);
             }
         });
         cx.notify();
@@ -485,13 +557,8 @@ impl HeldSlider {
 
 impl Render for HeldSlider {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let online = self.store.read(cx).online();
-        let value = snap_step(
-            self.state.read(cx).value().end().round() as i64,
-            self.min,
-            self.max,
-            self.step,
-        );
+        let online = self.store.read(cx).online() && self.enabled;
+        let value = self.drag.shown(self.device_value, self.epoch.elapsed());
         let label = t_str(&self.label).to_string();
         let shown = format_slider_value(value, self.unit.as_deref());
         div()
@@ -501,7 +568,13 @@ impl Render for HeldSlider {
             .flex()
             .flex_col()
             .gap_1()
-            .child(row(label.clone(), div().child(shown)).text_xs())
+            .child(
+                row(
+                    div().flex_1().min_w_0().truncate().child(label.clone()),
+                    div().flex_none().child(shown),
+                )
+                .text_xs(),
+            )
             .child(
                 Slider::new(&self.state)
                     .accessibility_label(label)
@@ -543,6 +616,7 @@ pub struct HeldToggle {
     label: SharedString,
     /// 0 is off, 1 is on.
     held: Held,
+    enabled: bool,
     epoch: Instant,
     device_on: bool,
     error: Option<String>,
@@ -571,12 +645,21 @@ impl HeldToggle {
             control: id,
             label: label.into(),
             held: Held::default(),
+            enabled: true,
             epoch: Instant::now(),
             device_on: false,
             error: None,
         };
         this.read(store.read(cx));
         this
+    }
+
+    /// Optional extra lock (e.g. when a device is sleeping, disconnected, or busy). Defaults to `true`.
+    pub fn set_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        if self.enabled != enabled {
+            self.enabled = enabled;
+            cx.notify();
+        }
     }
 
     fn read(&mut self, store: &Store) {
@@ -590,6 +673,9 @@ impl HeldToggle {
     }
 
     fn set(&mut self, on: bool, cx: &mut Context<Self>) {
+        if !self.enabled || !self.store.read(cx).online() {
+            return;
+        }
         let ticket = self.held.release(on.into(), self.epoch.elapsed());
         self.error = None;
         let reply = self.store.read(cx).send(
@@ -613,7 +699,7 @@ impl HeldToggle {
 
 impl Render for HeldToggle {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let online = self.store.read(cx).online();
+        let online = self.store.read(cx).online() && self.enabled;
         let on = self.held.shown(self.device_on.into(), self.epoch.elapsed()) != 0;
         let id = SharedString::from(format!("toggle-{:?}-{:?}", self.device, self.control));
         let label = t_str(&self.label).to_string();
@@ -623,7 +709,7 @@ impl Render for HeldToggle {
             .gap_1()
             .child(
                 row(
-                    label.clone(),
+                    div().flex_1().min_w_0().truncate().child(label.clone()),
                     Switch::new(id.clone())
                         .checked(on)
                         .disabled(!online)
@@ -642,16 +728,42 @@ impl Render for HeldToggle {
 
 #[cfg(test)]
 mod tests {
-    use super::{format_slider_value, snap_step};
+    use super::{DragSession, format_slider_value, snap_step};
+    use std::time::Duration;
 
     #[test]
     fn slider_snaps_to_step_and_formats_unit() {
         assert_eq!(snap_step(123, 100, 42000, 50), 100);
         assert_eq!(snap_step(126, 100, 42000, 50), 150);
         assert_eq!(snap_step(42500, 100, 42000, 50), 42000);
+        // C3: exact endpoints stay reachable when range is not divisible by step.
+        assert_eq!(snap_step(100, 0, 100, 30), 100);
+        assert_eq!(snap_step(90, 0, 100, 30), 90);
+        assert_eq!(snap_step(1, 0, 1, 7), 1);
+        assert_eq!(snap_step(0, 0, 1, 7), 0);
         assert_eq!(snap_step(5, 10, 100, 0), 10);
+        // C4: off-grid readings format truthfully without snapping.
+        assert_eq!(format_slider_value(825, Some("DPI")), "825 DPI");
+        assert_eq!(format_slider_value(15, Some("%")), "15%");
         assert_eq!(format_slider_value(60, Some("%")), "60%");
         assert_eq!(format_slider_value(1600, Some("DPI")), "1600 DPI");
         assert_eq!(format_slider_value(20, None), "20");
+    }
+
+    #[test]
+    fn drag_cancelled_offline_ignores_later_release() {
+        let mut s = DragSession::default();
+        s.drag(40);
+        assert_eq!(s.shown(10, Duration::from_secs(0)), 40);
+        // Core drops mid-drag -> cancel clears held value and drag flag.
+        s.cancel();
+        assert_eq!(s.shown(10, Duration::from_secs(1)), 10);
+        // Core returns and a stray Release fires without a new Change -> no command sent.
+        assert_eq!(s.release(40, Duration::from_secs(2)), None);
+        assert_eq!(s.shown(10, Duration::from_secs(2)), 10);
+        // Fresh drag + release in the new session works normally.
+        s.drag(60);
+        assert!(s.release(60, Duration::from_secs(3)).is_some());
+        assert_eq!(s.shown(10, Duration::from_secs(3)), 60);
     }
 }

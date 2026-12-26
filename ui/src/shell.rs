@@ -14,7 +14,9 @@ use std::collections::{HashMap, HashSet};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use sysvane_ui_logic::metrics;
 use sysvane_wire::{
     CORE_EXE, CORE_TASK, Host, REGISTER_EXIT_DATA_DIR, REGISTER_EXIT_ERROR,
     REGISTER_EXIT_UNSAFE_EXE,
@@ -79,6 +81,7 @@ enum NoticeKind {
     Trust,
     Quarantined,
     PawnIo,
+    NoTemp,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -91,6 +94,7 @@ enum Banner {
     Trust(String),
     Quarantined(String),
     PawnIo,
+    NoTemp,
 }
 
 impl Banner {
@@ -101,6 +105,7 @@ impl Banner {
             Self::Trust(_) => Some(NoticeKind::Trust),
             Self::Quarantined(_) => Some(NoticeKind::Quarantined),
             Self::PawnIo => Some(NoticeKind::PawnIo),
+            Self::NoTemp => Some(NoticeKind::NoTemp),
         }
     }
 
@@ -131,6 +136,7 @@ impl Banner {
             Self::PawnIo => {
                 t("PawnIO is not installed. Reinstall SysVane to restore CPU temperature.").into()
             }
+            Self::NoTemp => t("CPU temperature unavailable").into(),
         }
     }
 }
@@ -140,6 +146,10 @@ impl Banner {
 pub struct Elevation {
     pub busy: bool,
     pub error: Option<ElevateError>,
+    /// True after 5 s connected with admin + PawnIO and still no CPU temperature reading.
+    no_temp: bool,
+    /// Signals when the active `restart_elevated` thread returns, so app shutdown can wait.
+    in_flight: Option<Arc<Mutex<Vec<async_channel::Sender<()>>>>>,
     dismissed: HashSet<NoticeKind>,
 }
 
@@ -149,6 +159,22 @@ impl Global for SharedElevation {}
 
 pub fn elevation_entity(cx: &App) -> Option<Entity<Elevation>> {
     cx.try_global::<SharedElevation>().map(|g| g.0.clone())
+}
+
+/// When `restart_elevated` is running, returns a receiver that fires when it finishes or after 35 s.
+pub fn elevation_done_rx(cx: &App) -> Option<async_channel::Receiver<()>> {
+    let waiters = elevation_entity(cx)?.read(cx).in_flight.clone()?;
+    let (tx, rx) = async_channel::bounded(1);
+    if let Ok(mut list) = waiters.lock() {
+        list.push(tx.clone());
+    } else {
+        return None;
+    }
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_secs(35));
+        let _ = tx.try_send(());
+    });
+    Some(rx)
 }
 
 /// Requests one-click restart of `sysvane-core.exe` with administrator rights (`runas`).
@@ -161,16 +187,24 @@ pub fn request_elevate(store: Entity<Store>, window: &mut Window, cx: &mut App) 
     if elev.read(cx).busy {
         return;
     }
+    let waiters: Arc<Mutex<Vec<async_channel::Sender<()>>>> = Arc::default();
     elev.update(cx, |e, cx| {
         e.busy = true;
         e.error = None;
+        e.in_flight = Some(waiters.clone());
         e.dismissed.remove(&NoticeKind::Admin);
         cx.notify();
     });
     let hwnd = window_hwnd(window);
     let (tx, rx) = async_channel::bounded(1);
+    let waiters_done = waiters.clone();
     std::thread::spawn(move || {
         let result = restart_elevated(hwnd);
+        if let Ok(mut list) = waiters_done.lock() {
+            for w in list.drain(..) {
+                let _ = w.try_send(());
+            }
+        }
         let _ = tx.send_blocking(result);
     });
     let elev_bg = elev.clone();
@@ -179,6 +213,9 @@ pub fn request_elevate(store: Entity<Store>, window: &mut Window, cx: &mut App) 
             .recv()
             .await
             .unwrap_or_else(|_| Err(ElevateError::StartFailed(Some("worker stopped".into()))));
+        elev_bg.update(cx, |e, _| {
+            e.in_flight = None;
+        });
         if let Err(err) = result {
             elev_bg.update(cx, |e, cx| {
                 e.busy = false;
@@ -475,6 +512,7 @@ fn select_banner(
     online: bool,
     link_label: &str,
     host: &Host,
+    has_cpu_temp: bool,
     elevation: &Elevation,
     dismissed_quarantined: Option<&str>,
 ) -> Option<Banner> {
@@ -485,6 +523,13 @@ fn select_banner(
         });
     }
     if !online {
+        // C1: if elevation failed and the core did not come back up, keep the error and Retry button visible.
+        if !host.admin && elevation.error.is_some() {
+            return Some(Banner::Admin {
+                elevating: false,
+                error: elevation.error.clone(),
+            });
+        }
         return Some(Banner::Offline(link_label.to_string()));
     }
     if !host.admin {
@@ -508,6 +553,9 @@ fn select_banner(
     }
     if !host.pawnio && !elevation.dismissed.contains(&NoticeKind::PawnIo) {
         return Some(Banner::PawnIo);
+    }
+    if elevation.no_temp && !has_cpu_temp && !elevation.dismissed.contains(&NoticeKind::NoTemp) {
+        return Some(Banner::NoTemp);
     }
     None
 }
@@ -646,10 +694,12 @@ impl Render for Sidebar {
 /// The line above the page: what is old or missing. It takes its own row and covers nothing.
 fn notice(store: &Store, elevation: &Elevation) -> Option<Banner> {
     let snap = store.snap.as_ref()?;
+    let has_cpu_temp = metrics::cpu_temp(&snap.temps).is_some();
     select_banner(
         store.online(),
         &store.link.label(),
         &snap.host,
+        has_cpu_temp,
         elevation,
         store.dismissed_quarantined.as_deref(),
     )
@@ -706,15 +756,54 @@ impl Shell {
         });
 
         let elev_obs = elevation.clone();
+        let store_timer = store.clone();
+        let mut judging_no_temp = false;
         let key = |s: &Store, e: &Elevation| (s.page, s.scheme, s.lang, notice(s, e), blocked(s));
         let mut last = key(store.read(cx), elevation.read(cx));
         cx.observe_in(&store, window, move |this, store, window, cx| {
-            let is_admin = store.read(cx).snap.as_ref().is_some_and(|s| s.host.admin);
+            let (is_admin, has_pawnio, online) = {
+                let s = store.read(cx);
+                let admin = s.snap.as_ref().is_some_and(|sn| sn.host.admin);
+                let pawnio = s.snap.as_ref().is_some_and(|sn| sn.host.pawnio);
+                (admin, pawnio, s.online())
+            };
             if is_admin && elev_obs.read(cx).error.is_some() {
                 elev_obs.update(cx, |e, cx| {
                     e.error = None;
                     cx.notify();
                 });
+            }
+            // V10: mirror App.tsx's 5 s check for missing CPU temperature when admin + PawnIO are ready.
+            if (!online || !is_admin || !has_pawnio)
+                && (judging_no_temp || elev_obs.read(cx).no_temp)
+            {
+                judging_no_temp = false;
+                elev_obs.update(cx, |e, cx| {
+                    e.no_temp = false;
+                    cx.notify();
+                });
+            } else if online && is_admin && has_pawnio && !judging_no_temp {
+                judging_no_temp = true;
+                let elev_t = elev_obs.clone();
+                let store_t = store_timer.clone();
+                cx.spawn(async move |_, cx| {
+                    cx.background_executor().timer(Duration::from_secs(5)).await;
+                    let still_missing = store_t.read_with(cx, |s, _| {
+                        s.online()
+                            && s.snap.as_ref().is_some_and(|sn| {
+                                sn.host.admin
+                                    && sn.host.pawnio
+                                    && metrics::cpu_temp(&sn.temps).is_none()
+                            })
+                    });
+                    if still_missing {
+                        elev_t.update(cx, |e, cx| {
+                            e.no_temp = true;
+                            cx.notify();
+                        });
+                    }
+                })
+                .detach();
             }
             let now = key(store.read(cx), elev_obs.read(cx));
             if now != last {
@@ -916,18 +1005,30 @@ mod tests {
         };
         // Elevating stays visible even while the old core is temporarily offline.
         assert_eq!(
-            select_banner(false, "lost", &host(false, false), &busy, None),
+            select_banner(false, "lost", &host(false, false), false, &busy, None),
             Some(Banner::Admin {
                 elevating: true,
                 error: None
             })
         );
+        // C1: if elevation failed and the core did not come back up, keep the error and retry button.
+        let failed = Elevation {
+            error: Some(ElevateError::NotElevated),
+            ..Elevation::default()
+        };
+        assert_eq!(
+            select_banner(false, "lost", &host(false, false), false, &failed, None),
+            Some(Banner::Admin {
+                elevating: false,
+                error: Some(ElevateError::NotElevated)
+            })
+        );
         assert!(matches!(
-            select_banner(false, "lost", &host(false, false), &e, None),
+            select_banner(false, "lost", &host(false, false), false, &e, None),
             Some(Banner::Offline(_))
         ));
         assert_eq!(
-            select_banner(true, "", &host(false, false), &e, None),
+            select_banner(true, "", &host(false, false), false, &e, None),
             Some(Banner::Admin {
                 elevating: false,
                 error: None
@@ -937,27 +1038,34 @@ mod tests {
         h.data_dir_error = Some("untrusted".into());
         h.quarantined_data_dir = Some("old-1".into());
         assert_eq!(
-            select_banner(true, "", &h, &e, None),
+            select_banner(true, "", &h, false, &e, None),
             Some(Banner::Trust("untrusted".into()))
         );
         let mut e2 = Elevation::default();
         e2.dismissed.insert(NoticeKind::Trust);
         assert_eq!(
-            select_banner(true, "", &h, &e2, None),
+            select_banner(true, "", &h, false, &e2, None),
             Some(Banner::Quarantined("old-1".into()))
         );
         assert_eq!(
-            select_banner(true, "", &h, &e2, Some("old-1")),
+            select_banner(true, "", &h, false, &e2, Some("old-1")),
             Some(Banner::PawnIo)
         );
         // A different quarantined folder shows again even after the first was dismissed.
         h.quarantined_data_dir = Some("old-2".into());
         assert_eq!(
-            select_banner(true, "", &h, &e2, Some("old-1")),
+            select_banner(true, "", &h, false, &e2, Some("old-1")),
             Some(Banner::Quarantined("old-2".into()))
         );
         e2.dismissed.insert(NoticeKind::PawnIo);
-        assert_eq!(select_banner(true, "", &h, &e2, Some("old-2")), None);
+        e2.no_temp = true;
+        assert_eq!(
+            select_banner(true, "", &h, false, &e2, Some("old-2")),
+            Some(Banner::NoTemp)
+        );
+        assert_eq!(select_banner(true, "", &h, true, &e2, Some("old-2")), None);
+        e2.dismissed.insert(NoticeKind::NoTemp);
+        assert_eq!(select_banner(true, "", &h, false, &e2, Some("old-2")), None);
     }
 
     #[test]

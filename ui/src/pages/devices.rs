@@ -5,9 +5,9 @@
 use super::{PageId, follow};
 use crate::i18n::{t, tf};
 use crate::store::Store;
-use crate::theme::{PRIMARY, WARN};
+use crate::theme::{PRIMARY, WARN, badge_text, danger_text};
 use crate::widgets::{
-    HeldSlider, HeldToggle, Scroll, SliderSpec, bar, error_line, muted, panel, row, said,
+    HeldSlider, HeldToggle, Scroll, SliderSpec, bar, error_line, muted, row, said,
 };
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::{ActiveTheme, Disableable, Icon, IconName, Selectable, Sizable};
@@ -26,13 +26,45 @@ const AROUND: f32 = 188. + 48.;
 
 type ControlKey = (DeviceId, ControlId);
 
+/// Descriptor signature for a cached control; recreated whenever any field changes (V4).
+#[derive(Clone, PartialEq, Eq)]
+struct ControlSpecKey {
+    kind: ExtraKind,
+    label: String,
+    min: i64,
+    max: i64,
+    step: i64,
+    unit: Option<String>,
+}
+
+enum CachedControl {
+    Slider(Entity<HeldSlider>),
+    Toggle(Entity<HeldToggle>),
+}
+
+impl CachedControl {
+    fn view(&self) -> AnyView {
+        match self {
+            Self::Slider(e) => e.clone().into(),
+            Self::Toggle(e) => e.clone().into(),
+        }
+    }
+
+    fn set_enabled(&self, enabled: bool, window: &mut Window, cx: &mut App) {
+        match self {
+            Self::Slider(e) => e.update(cx, |s, cx| s.set_enabled(enabled, window, cx)),
+            Self::Toggle(e) => e.update(cx, |t, cx| t.set_enabled(enabled, cx)),
+        }
+    }
+}
+
 struct Devices {
     store: Entity<Store>,
     scroll: Scroll,
     scanning: bool,
     scan_error: Option<String>,
     /// Cached stateful controls so `Held` drag/release state survives snapshot ticks.
-    controls: HashMap<ControlKey, AnyView>,
+    controls: HashMap<ControlKey, (ControlSpecKey, CachedControl)>,
     /// Per-control error messages for list/button controls.
     list_errors: HashMap<ControlKey, String>,
     /// Active capability filter (`None` = show all).
@@ -272,6 +304,104 @@ fn present_capabilities(devices: &[&Device]) -> Vec<DeviceCapability> {
     out
 }
 
+/// Pure tree builder that preserves every device even under cycles (`A -> A`, `A <-> B`)
+/// and multi-level hierarchies (e.g. hub -> receiver -> mouse) (V3).
+struct DeviceNode<'a> {
+    device: &'a Device,
+    children: Vec<DeviceNode<'a>>,
+}
+
+fn build_device_tree<'a>(hw: &[&'a Device]) -> Vec<DeviceNode<'a>> {
+    let by_id: HashMap<&'a DeviceId, &'a Device> = hw.iter().map(|&d| (&d.id, d)).collect();
+
+    // Determine effective parent for each device, breaking any cycle by promoting to root.
+    let mut effective_parent: HashMap<&'a DeviceId, &'a DeviceId> = HashMap::new();
+    for &d in hw {
+        let Some(p) = d.parent.as_ref().filter(|p| by_id.contains_key(p)) else {
+            continue;
+        };
+        let mut cur: &DeviceId = p;
+        let mut seen: HashSet<&DeviceId> = HashSet::new();
+        seen.insert(&d.id);
+        let mut has_cycle = false;
+        loop {
+            if cur == &d.id {
+                has_cycle = true;
+                break;
+            }
+            if !seen.insert(cur) {
+                break;
+            }
+            if let Some(next_p) = by_id[cur]
+                .parent
+                .as_ref()
+                .filter(|np| by_id.contains_key(np))
+            {
+                cur = next_p;
+            } else {
+                break;
+            }
+        }
+        if !has_cycle {
+            effective_parent.insert(&d.id, p);
+        }
+    }
+
+    let mut kids_map: HashMap<&'a DeviceId, Vec<&'a Device>> = HashMap::new();
+    let mut roots: Vec<&'a Device> = Vec::new();
+    for &d in hw {
+        if let Some(&p) = effective_parent.get(&d.id) {
+            kids_map.entry(p).or_default().push(d);
+        } else {
+            roots.push(d);
+        }
+    }
+
+    // Standalone cards pair cleanly in 2 columns before full-width parent+children groups.
+    roots.sort_by_key(|d| kids_map.contains_key(&d.id));
+
+    fn build_node<'a>(
+        d: &'a Device,
+        kids_map: &HashMap<&'a DeviceId, Vec<&'a Device>>,
+        visited: &mut HashSet<&'a DeviceId>,
+    ) -> DeviceNode<'a> {
+        let mut children = Vec::new();
+        if let Some(kids) = kids_map.get(&d.id) {
+            for &kid in kids {
+                if visited.insert(&kid.id) {
+                    children.push(build_node(kid, kids_map, visited));
+                }
+            }
+        }
+        DeviceNode {
+            device: d,
+            children,
+        }
+    }
+
+    let mut visited = HashSet::new();
+    let mut out = Vec::new();
+    for d in roots {
+        if visited.insert(&d.id) {
+            out.push(build_node(d, &kids_map, &mut visited));
+        }
+    }
+    out
+}
+
+fn node_matches_filter(node: &DeviceNode<'_>, filter: Option<DeviceCapability>) -> bool {
+    match filter {
+        None => true,
+        Some(f) => {
+            node.device.capabilities.contains(&f)
+                || node
+                    .children
+                    .iter()
+                    .any(|c| node_matches_filter(c, Some(f)))
+        }
+    }
+}
+
 /// Matches a `BatteryDevice` to a `Device` when the device's `StableId` equals `b.id`.
 fn battery_for<'a>(snap: &'a Snapshot, device: &Device) -> Option<&'a BatteryDevice> {
     let DeviceId::Id(id) = &device.id else {
@@ -346,10 +476,13 @@ impl Devices {
         cx.notify();
     }
 
-    /// Ensures cached `HeldSlider` / `HeldToggle` views exist for current controls and prunes stale ones.
+    /// Ensures cached `HeldSlider` / `HeldToggle` views match current descriptors (V4)
+    /// and updates device-level lock state (`online && Online && !busy`) (V2).
     fn sync_controls(&mut self, snap: &Snapshot, window: &mut Window, cx: &mut Context<Self>) {
+        let online = self.store.read(cx).online();
         let mut live = HashSet::new();
         for d in hardware_devices(snap) {
+            let dev_enabled = online && d.connection == ConnectionState::Online && !d.busy;
             // Standalone Level / Brightness controls (e.g. fake device, receiver) without an Extra descriptor.
             let has_extra = |cid: &ControlId| {
                 d.extras
@@ -358,11 +491,20 @@ impl Devices {
             };
             if control_int(d, &ControlId::Level).is_some() && !has_extra(&ControlId::Level) {
                 let key = (d.id.clone(), ControlId::Level);
+                let spec_key = ControlSpecKey {
+                    kind: ExtraKind::Range,
+                    label: "Level".into(),
+                    min: 0,
+                    max: 100,
+                    step: 1,
+                    unit: None,
+                };
                 live.insert(key.clone());
-                self.controls.entry(key).or_insert_with(|| {
+                let recreate = self.controls.get(&key).is_none_or(|(k, _)| k != &spec_key);
+                if recreate {
                     let store = self.store.clone();
                     let dev = d.id.clone();
-                    cx.new(|cx| {
+                    let entity = cx.new(|cx| {
                         HeldSlider::new(
                             store,
                             SliderSpec::new(
@@ -382,9 +524,13 @@ impl Devices {
                             window,
                             cx,
                         )
-                    })
-                    .into()
-                });
+                    });
+                    self.controls
+                        .insert(key.clone(), (spec_key, CachedControl::Slider(entity)));
+                }
+                if let Some((_, ctl)) = self.controls.get(&key) {
+                    ctl.set_enabled(dev_enabled, window, cx);
+                }
             }
             // Only show inline Brightness on devices that don't have a dedicated Monitor/LCD page.
             let has_dedicated_brightness = d.capabilities.contains(&DeviceCapability::Display)
@@ -394,11 +540,20 @@ impl Devices {
                 && !has_extra(&ControlId::Brightness)
             {
                 let key = (d.id.clone(), ControlId::Brightness);
+                let spec_key = ControlSpecKey {
+                    kind: ExtraKind::Range,
+                    label: "Brightness".into(),
+                    min: 0,
+                    max: 100,
+                    step: 1,
+                    unit: None,
+                };
                 live.insert(key.clone());
-                self.controls.entry(key).or_insert_with(|| {
+                let recreate = self.controls.get(&key).is_none_or(|(k, _)| k != &spec_key);
+                if recreate {
                     let store = self.store.clone();
                     let dev = d.id.clone();
-                    cx.new(|cx| {
+                    let entity = cx.new(|cx| {
                         HeldSlider::new(
                             store,
                             SliderSpec::new(
@@ -418,9 +573,13 @@ impl Devices {
                             window,
                             cx,
                         )
-                    })
-                    .into()
-                });
+                    });
+                    self.controls
+                        .insert(key.clone(), (spec_key, CachedControl::Slider(entity)));
+                }
+                if let Some((_, ctl)) = self.controls.get(&key) {
+                    ctl.set_enabled(dev_enabled, window, cx);
+                }
             }
 
             // Generic peripheral `Extra` controls (`ControlId::Setting(key)`).
@@ -432,6 +591,8 @@ impl Devices {
                 let Some(cid) = extra_control_id(extra) else {
                     continue;
                 };
+                let label_text: String =
+                    known_label(&extra.label).map_or_else(|| extra.label.clone(), str::to_owned);
                 match extra.kind {
                     ExtraKind::Range => {
                         let min = extra.min.unwrap_or(0);
@@ -439,24 +600,36 @@ impl Devices {
                         if max <= min || control_int(d, &cid).is_none() {
                             continue;
                         }
-                        let key = (d.id.clone(), cid.clone());
-                        live.insert(key.clone());
-                        let label: SharedString = known_label(&extra.label)
-                            .map_or_else(|| extra.label.clone(), str::to_owned)
-                            .into();
                         let step = extra.step.unwrap_or(1);
                         let unit = extra.unit.clone();
-                        self.controls.entry(key).or_insert_with(|| {
+                        let key = (d.id.clone(), cid.clone());
+                        let spec_key = ControlSpecKey {
+                            kind: ExtraKind::Range,
+                            label: label_text.clone(),
+                            min,
+                            max,
+                            step,
+                            unit: unit.clone(),
+                        };
+                        live.insert(key.clone());
+                        let recreate = self.controls.get(&key).is_none_or(|(k, _)| k != &spec_key);
+                        if recreate {
                             let store = self.store.clone();
                             let dev = d.id.clone();
                             let cid_read = cid.clone();
-                            let mut spec =
-                                SliderSpec::new(PageId::Devices, dev.clone(), cid, label, min, max)
-                                    .step(step);
+                            let mut spec = SliderSpec::new(
+                                PageId::Devices,
+                                dev.clone(),
+                                cid,
+                                SharedString::from(label_text),
+                                min,
+                                max,
+                            )
+                            .step(step);
                             if let Some(u) = unit {
                                 spec = spec.unit(u);
                             }
-                            cx.new(|cx| {
+                            let entity = cx.new(|cx| {
                                 HeldSlider::new(
                                     store,
                                     spec,
@@ -469,27 +642,47 @@ impl Devices {
                                     window,
                                     cx,
                                 )
-                            })
-                            .into()
-                        });
+                            });
+                            self.controls
+                                .insert(key.clone(), (spec_key, CachedControl::Slider(entity)));
+                        }
+                        if let Some((_, ctl)) = self.controls.get(&key) {
+                            ctl.set_enabled(dev_enabled, window, cx);
+                        }
                     }
                     ExtraKind::Toggle => {
                         if control_bool(d, &cid).is_none() {
                             continue;
                         }
                         let key = (d.id.clone(), cid.clone());
+                        let spec_key = ControlSpecKey {
+                            kind: ExtraKind::Toggle,
+                            label: label_text.clone(),
+                            min: 0,
+                            max: 0,
+                            step: 0,
+                            unit: None,
+                        };
                         live.insert(key.clone());
-                        let label: SharedString = known_label(&extra.label)
-                            .map_or_else(|| extra.label.clone(), str::to_owned)
-                            .into();
-                        self.controls.entry(key).or_insert_with(|| {
+                        let recreate = self.controls.get(&key).is_none_or(|(k, _)| k != &spec_key);
+                        if recreate {
                             let store = self.store.clone();
                             let dev = d.id.clone();
-                            cx.new(|cx| {
-                                HeldToggle::new(store, PageId::Devices, (dev, cid), label, cx)
-                            })
-                            .into()
-                        });
+                            let entity = cx.new(|cx| {
+                                HeldToggle::new(
+                                    store,
+                                    PageId::Devices,
+                                    (dev, cid),
+                                    SharedString::from(label_text),
+                                    cx,
+                                )
+                            });
+                            self.controls
+                                .insert(key.clone(), (spec_key, CachedControl::Toggle(entity)));
+                        }
+                        if let Some((_, ctl)) = self.controls.get(&key) {
+                            ctl.set_enabled(dev_enabled, window, cx);
+                        }
                     }
                     ExtraKind::List => {}
                 }
@@ -567,7 +760,7 @@ impl Devices {
                         div()
                             .text_sm()
                             .font_weight(FontWeight::MEDIUM)
-                            .when(low, |d| d.text_color(cx.theme().danger))
+                            .when(low, |d| d.text_color(danger_text(cx)))
                             .child(match (b.status, pct) {
                                 (BatteryStatus::Ok, Some(p))
                                 | (BatteryStatus::Sleeping, Some(p)) => {
@@ -614,15 +807,16 @@ impl Devices {
                 row(
                     div()
                         .flex()
+                        .flex_1()
+                        .min_w_0()
                         .items_center()
                         .gap_2()
-                        .child(display_label)
-                        .child(badge(
-                            t("Read-only"),
-                            cx.theme().muted_foreground,
-                            cx.theme().muted,
-                        )),
-                    div().font_weight(FontWeight::MEDIUM).child(value_text),
+                        .child(div().min_w_0().truncate().child(display_label))
+                        .child(badge(t("Read-only"), badge_text(cx), cx.theme().muted)),
+                    div()
+                        .flex_none()
+                        .font_weight(FontWeight::MEDIUM)
+                        .child(value_text),
                 )
                 .text_xs()
                 .into_any_element(),
@@ -631,8 +825,8 @@ impl Devices {
 
         match extra.kind {
             ExtraKind::Range | ExtraKind::Toggle => {
-                let view = self.controls.get(&key)?.clone();
-                Some(view.into_any_element())
+                let (_, ctl) = self.controls.get(&key)?;
+                Some(ctl.view().into_any_element())
             }
             ExtraKind::List => {
                 if extra.choices.is_empty() {
@@ -654,6 +848,7 @@ impl Devices {
                         .ghost()
                         .xsmall()
                         .selected(active)
+                        .toggled(active)
                         .disabled(!online)
                         .label(text)
                         .accessibility_label(accessible)
@@ -692,14 +887,15 @@ impl Devices {
 
     fn device_card(
         &self,
-        d: &Device,
+        node: &DeviceNode<'_>,
         snap: &Snapshot,
         parent_name: Option<String>,
-        children: Vec<&Device>,
         cols: u16,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
+        let d = node.device;
         let online = self.store.read(cx).online();
+        let dev_writable = online && d.connection == ConnectionState::Online && !d.busy;
         let title = device_title(d);
         let id_str = device_key_str(&d.id);
         let failed = d.status == DeviceStatus::Failed || d.error.is_some();
@@ -730,13 +926,7 @@ impl Devices {
         let cap_badges: Vec<Div> = d
             .capabilities
             .iter()
-            .map(|&cap| {
-                badge(
-                    t(capability_label(cap)),
-                    cx.theme().muted_foreground,
-                    cx.theme().muted,
-                )
-            })
+            .map(|&cap| badge(t(capability_label(cap)), badge_text(cx), cx.theme().muted))
             .collect();
 
         // Links to dedicated control pages driven strictly by declared capabilities.
@@ -801,29 +991,30 @@ impl Devices {
                 .any(|e| extra_control_id(e).as_ref() == Some(cid))
         };
         if !has_extra(&ControlId::Level)
-            && let Some(view) = self.controls.get(&(d.id.clone(), ControlId::Level))
+            && let Some((_, ctl)) = self.controls.get(&(d.id.clone(), ControlId::Level))
         {
-            controls_ui.push(view.clone().into_any_element());
+            controls_ui.push(ctl.view().into_any_element());
         }
         if !has_extra(&ControlId::Brightness)
-            && let Some(view) = self.controls.get(&(d.id.clone(), ControlId::Brightness))
+            && let Some((_, ctl)) = self.controls.get(&(d.id.clone(), ControlId::Brightness))
         {
-            controls_ui.push(view.clone().into_any_element());
+            controls_ui.push(ctl.view().into_any_element());
         }
         for extra in &d.extras {
             if extra.key.is_none() {
                 continue;
             }
-            if let Some(el) = self.render_extra(d, extra, online, cx) {
+            if let Some(el) = self.render_extra(d, extra, dev_writable, cx) {
                 controls_ui.push(el);
             }
         }
 
-        // Child cards (paired peripherals behind a receiver/hub).
-        let has_children = !children.is_empty();
-        let child_cards: Vec<Stateful<Div>> = children
-            .into_iter()
-            .map(|c| self.device_card(c, snap, Some(title.clone()), Vec::new(), cols, cx))
+        // Child cards (paired peripherals behind a receiver/hub, supports N-tier trees).
+        let has_children = !node.children.is_empty();
+        let child_cards: Vec<Stateful<Div>> = node
+            .children
+            .iter()
+            .map(|c| self.device_card(c, snap, Some(title.clone()), cols, cx))
             .collect();
 
         let cap_icon = d
@@ -831,7 +1022,24 @@ impl Devices {
             .first()
             .map_or(IconName::Cpu, |&c| capability_icon(c));
 
-        panel(SharedString::from(format!("dev-{id_str}")), cx)
+        let card_label = if sub_parts.is_empty() {
+            format!("{title}: {state_text}")
+        } else {
+            format!("{title}, {}: {state_text}", sub_parts.join(" · "))
+        };
+
+        div()
+            .id(SharedString::from(format!("dev-{id_str}")))
+            .role(Role::Group)
+            .aria_label(card_label)
+            .flex()
+            .flex_col()
+            .gap_3()
+            .min_w_0()
+            .p_4()
+            .border_1()
+            .border_color(cx.theme().border)
+            .rounded(cx.theme().radius_lg)
             .when(cols == 2 && has_children, |el| el.col_span(2))
             .child(row(
                 div()
@@ -886,11 +1094,8 @@ impl Devices {
                     .children(controls_ui)
             }))
             .children(d.error.clone().map(|err| {
-                error_line(
-                    SharedString::from(format!("err-{id_str}")),
-                    tf("Could not change this: {why}", &[("why", &err)]),
-                    cx,
-                )
+                // V11: `Device.error` may be a read error, so display it directly without a write prefix.
+                error_line(SharedString::from(format!("err-{id_str}")), err, cx)
             }))
             .children((!jump_buttons.is_empty()).then(|| {
                 div()
@@ -944,44 +1149,18 @@ impl Render for Devices {
         }
         let active_filter = self.filter;
 
-        // Partition top-level devices and paired children (`parent: Some(id)`).
-        let ids: HashSet<&DeviceId> = hw.iter().map(|d| &d.id).collect();
-        let mut children_by_parent: HashMap<&DeviceId, Vec<&Device>> = HashMap::new();
-        let mut roots: Vec<&Device> = Vec::new();
-        for &d in &hw {
-            if let Some(parent) = d.parent.as_ref().filter(|p| ids.contains(p)) {
-                children_by_parent.entry(parent).or_default().push(d);
-            } else {
-                roots.push(d);
-            }
-        }
-        let mut filtered_roots: Vec<&Device> = roots
-            .into_iter()
-            .filter(|d| match active_filter {
-                None => true,
-                Some(f) => {
-                    d.capabilities.contains(&f)
-                        || children_by_parent
-                            .get(&d.id)
-                            .is_some_and(|cs| cs.iter().any(|c| c.capabilities.contains(&f)))
-                }
-            })
-            .collect();
-        // Standalone cards pair cleanly in 2 columns before full-width parent+children groups.
-        filtered_roots.sort_by_key(|d| children_by_parent.contains_key(&d.id));
-
+        // Build cycle-safe N-tier device tree (V3).
+        let tree = build_device_tree(&hw);
         let battery_cards: Vec<Stateful<Div>> = snap
             .batteries
             .iter()
             .map(|b| self.battery_card(b, cx))
             .collect();
 
-        let device_cards: Vec<Stateful<Div>> = filtered_roots
-            .into_iter()
-            .map(|d| {
-                let kids = children_by_parent.remove(&d.id).unwrap_or_default();
-                self.device_card(d, &snap, None, kids, cols, cx)
-            })
+        let device_cards: Vec<Stateful<Div>> = tree
+            .iter()
+            .filter(|n| node_matches_filter(n, active_filter))
+            .map(|n| self.device_card(n, &snap, None, cols, cx))
             .collect();
 
         let scan_label = if self.scanning {
@@ -995,6 +1174,7 @@ impl Render for Devices {
                 .ghost()
                 .xsmall()
                 .selected(active_filter.is_none())
+                .toggled(active_filter.is_none())
                 .label(t("All devices"))
                 .accessibility_label(t("All devices"))
                 .on_click(cx.listener(|this, _, _, cx| {
@@ -1007,6 +1187,7 @@ impl Render for Devices {
                     .ghost()
                     .xsmall()
                     .selected(active_filter == Some(cap))
+                    .toggled(active_filter == Some(cap))
                     .label(label)
                     .accessibility_label(label)
                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -1119,10 +1300,20 @@ impl Render for Devices {
                     .child(grid(device_cards))
             }))
             .children(empty.then(|| {
-                panel("no-devices", cx).child(muted(
-                    t("No devices detected yet. Plug in a supported device or press Scan."),
-                    cx,
-                ))
+                let msg = t("No devices detected yet. Plug in a supported device or press Scan.");
+                div()
+                    .id("no-devices")
+                    .role(Role::Group)
+                    .aria_label(msg)
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .min_w_0()
+                    .p_4()
+                    .border_1()
+                    .border_color(cx.theme().border)
+                    .rounded(cx.theme().radius_lg)
+                    .child(muted(msg, cx))
             }));
 
         self.scroll
@@ -1217,5 +1408,48 @@ mod tests {
         assert_eq!(format_int_value(1600, Some("DPI")), "1600 DPI");
         assert_eq!(format_int_or_text("1000", Some("Hz")), "1000 Hz");
         assert_eq!(format_int_or_text("flat", None), "flat");
+    }
+
+    #[test]
+    fn device_tree_keeps_cycles_and_three_tier_descendants() {
+        use super::{DeviceNode, build_device_tree};
+        use sysvane_wire::StableId;
+
+        fn count(nodes: &[DeviceNode<'_>]) -> usize {
+            nodes.iter().map(|n| 1 + count(&n.children)).sum()
+        }
+
+        let base = sysvane_wire::sample().devices[0].clone();
+        let make = |id: &str, parent: Option<&str>| {
+            let mut d = base.clone();
+            d.id = DeviceId::Id(StableId::new(id));
+            d.parent = parent.map(|p| DeviceId::Id(StableId::new(p)));
+            d
+        };
+
+        // Self-cycle A -> A must stay visible.
+        let a = make("dev:a", Some("dev:a"));
+        let tree = build_device_tree(&[&a]);
+        assert_eq!(count(&tree), 1);
+
+        // Two-node cycle A <-> B plus a tail child C -> A must keep all three devices.
+        let ca = make("dev:ca", Some("dev:cb"));
+        let cb = make("dev:cb", Some("dev:ca"));
+        let cc = make("dev:cc", Some("dev:ca"));
+        let tree = build_device_tree(&[&ca, &cb, &cc]);
+        assert_eq!(count(&tree), 3);
+
+        // Three-tier tree: hub -> receiver -> mouse.
+        let hub = make("dev:hub", None);
+        let recv = make("dev:recv", Some("dev:hub"));
+        let mouse = make("dev:mouse", Some("dev:recv"));
+        let tree = build_device_tree(&[&hub, &recv, &mouse]);
+        assert_eq!(tree.len(), 1);
+        assert_eq!(tree[0].device.id, hub.id);
+        assert_eq!(tree[0].children.len(), 1);
+        assert_eq!(tree[0].children[0].device.id, recv.id);
+        assert_eq!(tree[0].children[0].children.len(), 1);
+        assert_eq!(tree[0].children[0].children[0].device.id, mouse.id);
+        assert_eq!(count(&tree), 3);
     }
 }
