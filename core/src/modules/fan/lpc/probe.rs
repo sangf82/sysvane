@@ -5,15 +5,15 @@
 //! (its process id) and `_SECONDS`. `SYSVANE_PROBE_FAKE` swaps in a fake chip and a service kept in a
 //! file, for the script's self-test.
 //!
-//! With `SYSVANE_PROBE_UNLOCK` (the script's `-Unlock`) a locked monitor is unlocked for the read, as
-//! Linux `nct6791_enable_io_mapping` and LibreHardwareMonitor `NuvotonDisableIOSpaceLock` do, and
-//! CR 0x28 is put back on every way out. Those two leave it open; this board's ACPI `RHWM` restores it.
+//! With `SYSVANE_PROBE_UNLOCK` (the script's `-Unlock`) a locked monitor is unlocked for the read and
+//! locked again, by the same `visit` the driver uses. Unlike the driver, the probe reads only while
+//! ASUS's service is stopped.
 
 use super::tests::Fake;
 use super::*;
 use crate::modules::fan::asus::chip_is_free;
 use serde_json::{Value, json};
-use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
+use std::cell::RefCell;
 use std::path::PathBuf;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
@@ -185,16 +185,11 @@ fn config(seen: &Config) -> Value {
     })
 }
 
-impl<P: Port + ?Sized> Port for &mut P {
-    fn call(&mut self, name: &CStr, input: &[u64], out: &mut [u64]) -> Result<(), i32> {
-        (**self).call(name, input, out)
-    }
-}
-
 type Save<'a> = &'a dyn Fn(&Value);
+/// Changes the report and saves it.
+type Note<'a> = &'a dyn Fn(&dyn Fn(&mut Value));
 
-/// One look at the chip. Whatever way the read ends, a monitor that was unlocked here is locked
-/// again before this returns. Only a killed process or a driver call that never returns skips that.
+/// One visit: the configuration, then three passes. The report is saved as it grows.
 fn session(
     port: &mut dyn Port,
     quiet: fn() -> bool,
@@ -203,96 +198,49 @@ fn session(
     report: &mut Value,
     save: Save,
 ) -> Result<(), ChipError> {
-    let mut opened_by_us = None;
-    let outcome = catch_unwind(AssertUnwindSafe(|| {
-        passes(
-            &mut *port,
-            quiet,
-            unlock,
-            &mut opened_by_us,
-            seen,
-            report,
-            save,
-        )
-    }));
-    let mut left_open = false;
-    if let Some(was) = opened_by_us {
-        let back = relock(port, was);
-        left_open = back != Some(was.0.into());
-        report["unlock"]["afterRelock"] = hex(back);
-        report["unlock"]["relocked"] = json!(!left_open);
-        save(report);
-    }
-    let outcome = outcome.unwrap_or_else(|panic| resume_unwind(panic));
-    if left_open {
-        return Err(ChipError::Failed(
+    let report = RefCell::new(report);
+    let note = |change: &dyn Fn(&mut Value)| {
+        let mut report = report.borrow_mut();
+        change(&mut report);
+        save(&report);
+    };
+    let outcome = visit(
+        port,
+        quiet,
+        unlock,
+        &mut false,
+        seen,
+        &mut |step| match step {
+            LockStep::Opening { before } => note(&|r| {
+                r["unlock"] = json!({
+                    "before": hex(Some(before.into())),
+                    "afterUnlock": null,
+                    "afterRelock": null,
+                    "relocked": false,
+                });
+            }),
+            LockStep::Opened { now } => note(&|r| r["unlock"]["afterUnlock"] = hex(Some(now))),
+            LockStep::Closed { back, ok } => note(&|r| {
+                r["unlock"]["afterRelock"] = hex(back);
+                r["unlock"]["relocked"] = json!(ok);
+            }),
+        },
+        |lpc, seen| {
+            // Saved before the passes: a reader killed in them still leaves the configuration.
+            note(&|r| r["config"] = config(seen));
+            passes(lpc, quiet, &note)
+        },
+    );
+    note(&|r| r["config"] = config(seen));
+    match outcome {
+        Err(ChipError::LeftUnlocked) => Err(ChipError::Failed(
             "CR 0x28 was NOT locked again. Shut the PC down, then start it.".to_owned(),
-        ));
+        )),
+        other => other,
     }
-    outcome
 }
 
-/// Puts CR 0x28 back and reads it, up to three times. It does not ask `quiet`: leaving the chip as
-/// found comes first. Returns the last value read.
-fn relock(mut port: &mut dyn Port, was: Locked) -> Option<u16> {
-    let mut back = None;
-    for _ in 0..3 {
-        let done = write(&mut port, Write::EnterConfig)
-            .and_then(|()| write(&mut port, Write::Relock(was)))
-            .and_then(|()| read(&mut port, CONFIG_IN, LOCK_REGISTER));
-        let left = write(&mut port, Write::ExitConfig);
-        back = done.ok();
-        if back == Some(was.0.into()) && left.is_ok() {
-            break;
-        }
-    }
-    back
-}
-
-fn passes(
-    port: &mut dyn Port,
-    quiet: fn() -> bool,
-    unlock: bool,
-    opened_by_us: &mut Option<Locked>,
-    seen: &mut Config,
-    report: &mut Value,
-    save: Save,
-) -> Result<(), ChipError> {
-    let opened = Lpc::open_with(port, quiet, seen, |port, value| {
-        let refused = |why: &str| Err(ChipError::Failed(why.to_owned()));
-        let Some(was) = Locked::new(value).filter(|_| unlock) else {
-            return refused("The fan chip's monitor is locked");
-        };
-        // This value is what gets written back, so one bad read of it must not be believed.
-        let again = read(port, CONFIG_IN, LOCK_REGISTER)?;
-        if value == 0xFF || again != u16::from(value) {
-            return refused(&format!(
-                "CR 0x28 read {value:#04x} then {again:#04x}: not written"
-            ));
-        }
-        if !quiet() {
-            return Err(ChipError::Busy);
-        }
-        // Noted, and saved, before the write: from here on the register must be put back.
-        *opened_by_us = Some(was);
-        report["unlock"] = json!({
-            "before": hex(Some(value.into())),
-            "afterUnlock": null,
-            "afterRelock": null,
-            "relocked": false,
-        });
-        save(report);
-        write(port, Write::Unlock(was))?;
-        let now = read(port, CONFIG_IN, LOCK_REGISTER)?;
-        report["unlock"]["afterUnlock"] = hex(Some(now));
-        if now != u16::from(value & !IO_LOCK) {
-            return refused("The fan chip's monitor did not unlock");
-        }
-        Ok(())
-    });
-    report["config"] = config(seen);
-    save(report);
-    let mut lpc = opened?;
+fn passes<P: Port>(lpc: &mut Lpc<P>, quiet: fn() -> bool, note: Note) -> Result<(), ChipError> {
     let table: Vec<_> = FANS.into_iter().chain(EXTRA).collect();
     for pass in 1..=PASSES {
         if !quiet() {
@@ -310,10 +258,11 @@ fn passes(
             "after": position(after),
             "headers": samples.iter().map(sample).collect::<Vec<_>>(),
         });
-        if let Some(passes) = report["passes"].as_array_mut() {
-            passes.push(entry);
-        }
-        save(report);
+        note(&|r| {
+            if let Some(passes) = r["passes"].as_array_mut() {
+                passes.push(entry.clone());
+            }
+        });
     }
     Ok(())
 }
@@ -356,6 +305,7 @@ fn probe_chip() {
         Ok(()) => json!("complete"),
         Err(ChipError::Busy) => json!("stopped: not allowed to go on (service, parent or time)"),
         Err(ChipError::Failed(why)) => json!(format!("failed: {why}")),
+        Err(ChipError::LeftUnlocked) => json!("failed: CR 0x28 was NOT locked again"),
     };
     save(&report);
 }

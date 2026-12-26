@@ -1,9 +1,11 @@
-//! Read-only fan driver for the ASUS TUF GAMING B850M-PLUS WIFI: what the BIOS has set for each
-//! header, through its WMI class. These are the BIOS's settings, not necessarily what is running now
-//! (ASUS's Fan Xpert loads its own curves into the chip).
+//! Read-only fan driver for the ASUS TUF GAMING B850M-PLUS WIFI: speeds, duty and mode from the fan
+//! chip (`lpc`), and what the BIOS has set for each header through its WMI class. The settings are the
+//! BIOS's, not necessarily what is running now (ASUS's Fan Xpert loads its own curves into the chip).
 //!
-//! The WMI calls run in a `--fan-worker` child (a firmware call can hang and cannot be cancelled);
-//! the driver only takes its newest report. Speeds, duty and mode come from the chip itself (`lpc`).
+//! Nothing is read unless the Fan page is on screen: the UI renews a lease with the core, the core
+//! passes it to the `--fan-worker` child on its stdin (a firmware or driver call can hang), and the
+//! child stops, and locks the chip again, when the lease runs out or the pipe closes. The chip is read
+//! while ASUS's service is stopped, or running and settled; the BIOS only while it is stopped.
 
 use super::lpc::{self, ChipError, Sample};
 use super::safety::floor_pct;
@@ -15,6 +17,8 @@ use crate::system::mode::Mode;
 use crate::system::win;
 use crate::system::worker::{self, Worker};
 use serde::{Deserialize, Serialize};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use sysvane_wire::{
     Control, ControlId, ControlValue, DeviceId, FanCurvePoint, FanHeader, FanKind, FanProfile,
@@ -30,9 +34,17 @@ const POLL: Duration = Duration::from_secs(2);
 const FIRST_REPORT: Duration = Duration::from_secs(5);
 /// The policy read is an SMI, so it is rare.
 const POLICY_EVERY: u32 = 60;
-const SPEEDS_EVERY: u32 = 2;
-/// Worker ticks between a failure and the next connection.
+const SPEEDS_EVERY: u32 = 4;
+/// Worker ticks between a failure of the BIOS and the next connection.
 const RETRY_AFTER: u32 = 30;
+/// How long one renewal of the UI's lease lasts. The UI renews every 2 seconds.
+const LEASE: Duration = Duration::from_secs(6);
+/// A running ASUS service, and the machine, must be this old: the service loads its curves into the
+/// chip after boot and after waking.
+const SETTLE: Duration = Duration::from_secs(60);
+const LEFT_UNLOCKED: &str = "WARNING: the fan chip could not be locked again. Fan speeds are not \
+                             read until SysVane's core restarts. Shut the PC down (not Restart) to \
+                             reset the chip.";
 /// ASUS's service writes the same chip (at boot and resume), and neither side locks the other out.
 const ASUS_SERVICE: &str = "AsusFanControlService";
 
@@ -67,25 +79,54 @@ const CHANNELS: [Channel; 5] = [
 /// One line from the worker.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub enum Report {
-    Absent,
-    Denied,
-    Busy,
-    Failed(String),
     Read {
         headers: Vec<FanHeader>,
         /// Why readings are missing, when they are.
         note: Option<String>,
     },
+    /// CR 0x28 could not be put back: the chip is not read again.
+    LeftUnlocked { headers: Vec<FanHeader> },
 }
 
-impl From<WmiError> for Report {
-    fn from(e: WmiError) -> Self {
-        match e {
-            WmiError::Absent => Report::Absent,
-            WmiError::Denied => Report::Denied,
-            WmiError::Busy => Report::Busy,
-            WmiError::Failed(why) => Report::Failed(why),
-        }
+fn bios_problem(e: WmiError) -> String {
+    match e {
+        WmiError::Absent => "The ASUS fan interface is gone".to_owned(),
+        WmiError::Denied => "Reading the ASUS fans needs administrator rights".to_owned(),
+        WmiError::Busy => format!("{ASUS_SERVICE} started while the BIOS was being asked"),
+        WmiError::Failed(why) => format!("The ASUS fan interface failed: {why}"),
+    }
+}
+
+/// What may be touched now.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Gate {
+    /// Nobody is looking at the page.
+    Unwatched,
+    NotElevated,
+    /// The machine or ASUS's service has only just started.
+    Settling,
+    /// The service is starting or stopping, or Windows could not be asked.
+    Changing,
+    /// The service is running and settled: the chip, not the BIOS.
+    Shared,
+    /// The service is stopped or not installed.
+    Free,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Service {
+    Free,
+    /// How long its process has run.
+    Running(Duration),
+    Other,
+}
+
+fn gate_of(service: Service, awake: Option<Duration>) -> Gate {
+    match (service, awake) {
+        (Service::Free, _) => Gate::Free,
+        (Service::Running(age), Some(awake)) if age >= SETTLE && awake >= SETTLE => Gate::Shared,
+        (Service::Running(_), Some(_)) => Gate::Settling,
+        _ => Gate::Changing,
     }
 }
 
@@ -233,56 +274,146 @@ type Chip = Box<dyn FnMut(fn() -> bool) -> Result<Vec<Sample>, ChipError>>;
 
 /// The worker's state between ticks.
 struct Reader<T> {
-    bios: Guarded<T>,
-    ticks: u32,
+    /// Asked before every register of the chip.
+    may_read: fn() -> bool,
+    /// Asked before every BIOS call.
+    may_ask: fn() -> bool,
+    bios: Option<Guarded<T>>,
     policies: [Policy; 5],
+    /// Ticks until the BIOS is asked again.
+    policy_in: u32,
+    policy_note: Option<String>,
     chip: Chip,
+    /// Ticks until the chip is read again.
+    speed_in: u32,
     samples: Vec<Sample>,
-    /// Why there are no speeds, when there are none.
-    note: Option<String>,
+    speed_note: Option<String>,
+    left_unlocked: bool,
 }
 
 impl<T: Transport> Reader<T> {
-    fn new(bios: T, quiet: fn() -> bool, chip: Chip) -> Self {
+    fn new(may_read: fn() -> bool, may_ask: fn() -> bool, chip: Chip) -> Self {
         Self {
-            bios: Guarded {
-                bios,
-                quiet,
-                blocked: false,
-            },
-            ticks: 0,
+            may_read,
+            may_ask,
+            bios: None,
             policies: Default::default(),
+            policy_in: 0,
+            policy_note: None,
             chip,
+            speed_in: 0,
             samples: Vec::new(),
-            note: None,
+            speed_note: None,
+            left_unlocked: false,
         }
     }
 
-    fn tick(&mut self) -> Report {
-        let n = self.ticks;
-        self.ticks = self.ticks.wrapping_add(1);
-        if n.is_multiple_of(POLICY_EVERY)
-            && let Err(e) = self.read_policies()
-        {
-            return e.into();
+    /// Drops everything read, so that no old number stays on screen.
+    fn forget(&mut self) {
+        self.bios = None;
+        self.policies = Default::default();
+        (self.policy_in, self.policy_note) = (0, None);
+        (self.speed_in, self.speed_note) = (0, None);
+        self.samples.clear();
+    }
+
+    fn tick(&mut self, gate: Gate, connect: impl FnOnce() -> Result<T, WmiError>) -> Report {
+        if self.left_unlocked {
+            return Report::LeftUnlocked {
+                headers: self.headers(),
+            };
         }
-        if n.is_multiple_of(SPEEDS_EVERY) {
-            match (self.chip)(self.bios.quiet) {
-                Ok(samples) => (self.samples, self.note) = (samples, None),
-                Err(ChipError::Busy) => return Report::Busy,
-                Err(ChipError::Failed(why)) => (self.samples, self.note) = (Vec::new(), Some(why)),
+        let idle = match gate {
+            Gate::Unwatched => Some(None),
+            Gate::NotElevated => Some(Some(
+                "Reading the ASUS fans needs administrator rights".to_owned(),
+            )),
+            Gate::Settling => Some(Some(
+                "Waiting a minute after starting or waking before reading the fan chip".to_owned(),
+            )),
+            Gate::Changing => Some(Some(format!(
+                "{ASUS_SERVICE} is starting or stopping, or its state is unknown: \
+                 the fan chip is not read"
+            ))),
+            Gate::Shared | Gate::Free => None,
+        };
+        if let Some(note) = idle {
+            self.forget();
+            return Report::Read {
+                headers: self.headers(),
+                note,
+            };
+        }
+        if gate == Gate::Free {
+            self.read_bios(connect);
+        } else {
+            self.bios = None;
+            self.policies = Default::default();
+            self.policy_in = 0;
+            self.policy_note = Some(format!(
+                "BIOS settings are shown only while {ASUS_SERVICE} (Armoury Crate) is stopped"
+            ));
+        }
+        if self.speed_in == 0 {
+            self.speed_in = SPEEDS_EVERY;
+            self.speed_note = None;
+            match (self.chip)(self.may_read) {
+                Ok(samples) => self.samples = samples,
+                // The gate closed mid-read; the next tick says why.
+                Err(ChipError::Busy) => self.samples.clear(),
+                Err(ChipError::Failed(why)) => {
+                    self.samples.clear();
+                    self.speed_note = Some(why);
+                }
+                Err(ChipError::LeftUnlocked) => {
+                    self.samples.clear();
+                    self.left_unlocked = true;
+                    return Report::LeftUnlocked {
+                        headers: self.headers(),
+                    };
+                }
             }
         }
+        self.speed_in -= 1;
         Report::Read {
             headers: self.headers(),
-            note: self.note.clone(),
+            note: self.speed_note.clone().or_else(|| self.policy_note.clone()),
         }
     }
 
-    fn read_policies(&mut self) -> Result<(), WmiError> {
+    fn read_bios(&mut self, connect: impl FnOnce() -> Result<T, WmiError>) {
+        if self.policy_in > 0 {
+            self.policy_in -= 1;
+            return;
+        }
+        match self.read_policies(connect) {
+            Ok(()) => (self.policy_in, self.policy_note) = (POLICY_EVERY - 1, None),
+            Err(e) => {
+                self.bios = None;
+                self.policies = Default::default();
+                (self.policy_in, self.policy_note) = (RETRY_AFTER, Some(bios_problem(e)));
+            }
+        }
+    }
+
+    fn read_policies(
+        &mut self,
+        connect: impl FnOnce() -> Result<T, WmiError>,
+    ) -> Result<(), WmiError> {
+        if !(self.may_ask)() {
+            return Err(WmiError::Busy);
+        }
+        let bios = match &mut self.bios {
+            Some(bios) => bios,
+            None => self.bios.insert(Guarded {
+                bios: connect()?,
+                quiet: self.may_ask,
+                blocked: false,
+            }),
+        };
         for (channel, policy) in CHANNELS.iter().zip(&mut self.policies) {
             if let Some(fan_type) = channel.fan_type {
-                *policy = read_policy(&mut self.bios, fan_type)?;
+                *policy = read_policy(bios, fan_type)?;
             }
         }
         Ok(())
@@ -314,105 +445,168 @@ impl<T: Transport> Reader<T> {
     }
 }
 
-/// The connection to the BIOS: made only while the chip is free, and made again after a failure.
-struct Link<T> {
-    reader: Option<Reader<T>>,
-    quiet: fn() -> bool,
-    wait: u32,
-    failure: Report,
+/// How long ASUS's service has been in its state, or that it is not there.
+fn service() -> Service {
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, ERROR_SERVICE_DOES_NOT_EXIST, FILETIME, GetLastError,
+    };
+    use windows_sys::Win32::System::Services::{
+        CloseServiceHandle, OpenSCManagerW, OpenServiceW, QueryServiceStatusEx, SC_MANAGER_CONNECT,
+        SC_STATUS_PROCESS_INFO, SERVICE_QUERY_STATUS, SERVICE_RUNNING, SERVICE_STATUS_PROCESS,
+        SERVICE_STOPPED,
+    };
+    use windows_sys::Win32::System::SystemInformation::GetSystemTimeAsFileTime;
+    use windows_sys::Win32::System::Threading::{
+        GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    let ticks = |t: FILETIME| u64::from(t.dwHighDateTime) << 32 | u64::from(t.dwLowDateTime);
+    // Age of a process, from its creation time.
+    let age = |pid: u32| {
+        // SAFETY: the handle is checked and closed; the times are read only after the call filled them.
+        unsafe {
+            let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if process.is_null() {
+                return None;
+            }
+            let mut times = [std::mem::zeroed::<FILETIME>(); 4];
+            let [created, exited, kernel, user] = &mut times;
+            let ok = GetProcessTimes(process, created, exited, kernel, user) != 0;
+            CloseHandle(process);
+            let mut now = std::mem::zeroed::<FILETIME>();
+            GetSystemTimeAsFileTime(&mut now);
+            ok.then(|| Duration::from_nanos(ticks(now).saturating_sub(ticks(times[0])) * 100))
+        }
+    };
+    let name = win::wide(ASUS_SERVICE);
+    // SAFETY: handles are checked for null and closed on every path; `name` is NUL-terminated and
+    // `status` is read only after QueryServiceStatusEx filled it.
+    unsafe {
+        let manager = OpenSCManagerW(std::ptr::null(), std::ptr::null(), SC_MANAGER_CONNECT);
+        if manager.is_null() {
+            return Service::Other;
+        }
+        let handle = OpenServiceW(manager, name.as_ptr(), SERVICE_QUERY_STATUS);
+        let found = if handle.is_null() {
+            if GetLastError() == ERROR_SERVICE_DOES_NOT_EXIST {
+                Service::Free
+            } else {
+                Service::Other
+            }
+        } else {
+            let mut status: SERVICE_STATUS_PROCESS = std::mem::zeroed();
+            let mut needed = 0;
+            let asked = QueryServiceStatusEx(
+                handle,
+                SC_STATUS_PROCESS_INFO,
+                (&raw mut status).cast(),
+                size_of::<SERVICE_STATUS_PROCESS>() as u32,
+                &mut needed,
+            ) != 0;
+            CloseServiceHandle(handle);
+            match status.dwCurrentState {
+                _ if !asked => Service::Other,
+                SERVICE_STOPPED => Service::Free,
+                SERVICE_RUNNING => age(status.dwProcessId).map_or(Service::Other, Service::Running),
+                _ => Service::Other,
+            }
+        };
+        CloseServiceHandle(manager);
+        found
+    }
 }
 
-impl<T: Transport> Link<T> {
-    fn new(quiet: fn() -> bool) -> Self {
-        Self {
-            reader: None,
-            quiet,
-            wait: 0,
-            failure: Report::Absent,
-        }
-    }
-
-    fn tick(&mut self, connect: impl FnOnce() -> Result<(T, Chip), WmiError>) -> Report {
-        if !(self.quiet)() {
-            // Start afresh afterwards: the service may have changed every setting.
-            self.reader = None;
-            return Report::Busy;
-        }
-        if self.wait > 0 {
-            self.wait -= 1;
-            return self.failure.clone();
-        }
-        let report = match &mut self.reader {
-            Some(reader) => reader.tick(),
-            None => match connect() {
-                Ok((bios, chip)) => self
-                    .reader
-                    .insert(Reader::new(bios, self.quiet, chip))
-                    .tick(),
-                Err(e) => Report::from(e),
-            },
-        };
-        match &report {
-            Report::Read { .. } => {}
-            Report::Busy => self.reader = None,
-            Report::Absent | Report::Denied | Report::Failed(_) => {
-                self.reader = None;
-                self.wait = RETRY_AFTER;
-                self.failure = report.clone();
-            }
-        }
-        report
-    }
+/// How long since the machine started or woke. A fast-startup boot counts as waking.
+fn awake() -> Option<Duration> {
+    use windows_sys::Win32::System::Power::{CallNtPowerInformation, LastWakeTime};
+    use windows_sys::Win32::System::WindowsProgramming::QueryInterruptTime;
+    let (mut woke, mut now) = (0u64, 0u64);
+    // SAFETY: both outputs are u64s of the size passed; interrupt time is in 100 ns units.
+    let status = unsafe {
+        QueryInterruptTime(&mut now);
+        CallNtPowerInformation(
+            LastWakeTime,
+            std::ptr::null(),
+            0,
+            (&raw mut woke).cast(),
+            size_of::<u64>() as u32,
+        )
+    };
+    (status == 0 && woke <= now).then(|| Duration::from_nanos((now - woke) * 100))
 }
 
 /// True only when `AsusFanControlService` is stopped or not installed. Every other state, and any
 /// failure to ask, is false.
 pub(super) fn chip_is_free() -> bool {
-    use windows_sys::Win32::Foundation::{ERROR_SERVICE_DOES_NOT_EXIST, GetLastError};
-    use windows_sys::Win32::System::Services::{
-        CloseServiceHandle, OpenSCManagerW, OpenServiceW, QueryServiceStatus, SC_MANAGER_CONNECT,
-        SERVICE_QUERY_STATUS, SERVICE_STATUS, SERVICE_STOPPED,
-    };
-    let name = win::wide(ASUS_SERVICE);
-    // SAFETY: handles are checked for null and closed on every path; `name` is NUL-terminated and
-    // `status` is read only after QueryServiceStatus filled it.
-    unsafe {
-        let manager = OpenSCManagerW(std::ptr::null(), std::ptr::null(), SC_MANAGER_CONNECT);
-        if manager.is_null() {
-            return false;
-        }
-        let service = OpenServiceW(manager, name.as_ptr(), SERVICE_QUERY_STATUS);
-        let free = if service.is_null() {
-            GetLastError() == ERROR_SERVICE_DOES_NOT_EXIST
-        } else {
-            let mut status: SERVICE_STATUS = std::mem::zeroed();
-            let stopped = QueryServiceStatus(service, &mut status) != 0
-                && status.dwCurrentState == SERVICE_STOPPED;
-            CloseServiceHandle(service);
-            stopped
-        };
-        CloseServiceHandle(manager);
-        free
-    }
+    service() == Service::Free
+}
+
+/// The lease as the worker holds it, and whether the core has closed the pipe.
+static WATCHED_UNTIL: Mutex<Option<Instant>> = Mutex::new(None);
+static CORE_GONE: AtomicBool = AtomicBool::new(false);
+
+fn watched() -> bool {
+    !CORE_GONE.load(Ordering::Acquire)
+        && WATCHED_UNTIL
+            .lock()
+            .is_ok_and(|until| until.is_some_and(|until| Instant::now() < until))
+}
+
+fn may_read() -> bool {
+    watched() && matches!(gate_of(service(), awake()), Gate::Shared | Gate::Free)
+}
+
+fn may_ask_bios() -> bool {
+    watched() && chip_is_free()
+}
+
+/// A line from the core: `watch <milliseconds>`, at most one lease long. Anything else is ignored.
+fn lease_from(line: &str) -> Option<Duration> {
+    let millis = line.strip_prefix("watch ")?.parse().ok()?;
+    Some(Duration::from_millis(millis)).filter(|d| *d <= LEASE)
 }
 
 /// The `--fan-worker` process.
 pub fn worker_main() {
-    // Also here: running the flag by hand must not reach the BIOS while the driver is off.
+    // Also here: running the flag by hand must not reach the hardware while the driver is off.
     if !ENABLED {
         return;
     }
-    let mut link = Link::new(chip_is_free);
-    worker::run(|| Some(link.tick(|| Ok((Com::connect()?, Box::new(lpc::hardware()) as Chip)))));
+    std::thread::spawn(|| {
+        for line in std::io::stdin().lines().map_while(Result::ok) {
+            if let (Some(lease), Ok(mut until)) = (lease_from(&line), WATCHED_UNTIL.lock()) {
+                *until = Some(Instant::now() + lease);
+            }
+        }
+        CORE_GONE.store(true, Ordering::Release);
+    });
+    let elevated = crate::ipc::access::is_elevated();
+    let mut reader = Reader::<Com>::new(may_read, may_ask_bios, Box::new(lpc::hardware()));
+    worker::run_while(
+        || !CORE_GONE.load(Ordering::Acquire),
+        || {
+            let gate = if !watched() {
+                Gate::Unwatched
+            } else if !elevated {
+                Gate::NotElevated
+            } else {
+                gate_of(service(), awake())
+            };
+            Some(reader.tick(gate, Com::connect))
+        },
+    );
 }
 
-/// Where the driver gets the worker's newest report; `None` when there is no fresh one.
-type Source = Box<dyn FnMut() -> Option<Report> + Send>;
+/// Tells the worker how much of the lease is left and gets its newest report; `None` when there is no
+/// fresh one.
+type Source = Box<dyn FnMut(Duration) -> Option<Report> + Send>;
 
 pub struct AsusFan {
     source: Source,
     headers: Vec<FanHeader>,
     problem: Option<String>,
+    watched_until: Option<Instant>,
+    /// Kept for the life of the core, also if the worker is started again.
+    left_unlocked: bool,
 }
 
 impl AsusFan {
@@ -421,38 +615,36 @@ impl AsusFan {
             source,
             headers: Vec::new(),
             problem: None,
+            watched_until: None,
+            left_unlocked: false,
         }
     }
 
     /// Takes the newest report. An error is returned once, when it changes, so it is not logged
     /// again on every poll; `clear_error` removes it after recovery.
     fn poll(&mut self) -> Result<(), String> {
-        let (headers, problem) = match (self.source)() {
+        let lease = self
+            .watched_until
+            .filter(|_| !self.left_unlocked)
+            .and_then(|until| until.checked_duration_since(Instant::now()))
+            .unwrap_or_default();
+        let (mut headers, mut problem) = match (self.source)(lease) {
             Some(Report::Read { headers, note }) => (headers, note),
-            Some(Report::Denied) => (
-                Vec::new(),
-                Some("Reading the ASUS fans needs administrator rights".to_owned()),
-            ),
-            Some(Report::Absent) => (
-                Vec::new(),
-                Some("The ASUS fan interface is gone".to_owned()),
-            ),
-            Some(Report::Busy) => (
-                Vec::new(),
-                Some(format!(
-                    "Fan speeds are paused while {ASUS_SERVICE} (Armoury Crate) is running, \
-                     so that only one program uses the fan chip at a time"
-                )),
-            ),
-            Some(Report::Failed(why)) => (
-                Vec::new(),
-                Some(format!("The ASUS fan interface failed: {why}")),
-            ),
+            Some(Report::LeftUnlocked { headers }) => {
+                self.left_unlocked = true;
+                (headers, None)
+            }
             None => (
                 Vec::new(),
                 Some("The ASUS fan reader is not answering".to_owned()),
             ),
         };
+        if self.left_unlocked {
+            for h in &mut headers {
+                (h.rpm, h.duty_pct, h.mode) = (None, None, None);
+            }
+            problem = Some(LEFT_UNLOCKED.to_owned());
+        }
         self.headers = headers;
         let new = problem != self.problem;
         self.problem = problem;
@@ -503,8 +695,15 @@ impl DeviceDriver for AsusFan {
     fn tick(&mut self) -> Result<(), String> {
         self.poll()
     }
+    /// The only command taken: the UI's lease on the Fan page (`Preview`). Nothing is written.
     fn set(&mut self, control: ControlId, value: ControlValue) -> Result<(), String> {
-        reject_write(control, &value)
+        match (control, value) {
+            (ControlId::Preview, ControlValue::Bool(on)) => {
+                self.watched_until = on.then(|| Instant::now() + LEASE);
+                self.poll()
+            }
+            (control, value) => reject_write(control, &value),
+        }
     }
     fn reapply(&mut self) -> Result<(), String> {
         Ok(())
@@ -558,7 +757,10 @@ pub fn detect() -> Option<AsusFan> {
         std::thread::sleep(Duration::from_millis(100));
         first = worker.latest();
     }
-    (first != Some(Report::Absent)).then(|| AsusFan::new(Box::new(move || worker.latest())))
+    Some(AsusFan::new(Box::new(move |lease| {
+        worker.send(format!("watch {}", lease.as_millis()));
+        worker.latest()
+    })))
 }
 
 #[cfg(test)]
@@ -633,8 +835,12 @@ mod tests {
         true
     }
 
+    fn never() -> bool {
+        false
+    }
+
     thread_local! {
-        /// How many more times `counted` says the chip is free.
+        /// How many more times `counted` says yes.
         static FREE_FOR: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     }
 
@@ -651,44 +857,40 @@ mod tests {
         Box::new(|_| Ok(Vec::new()))
     }
 
-    #[test]
-    fn speeds_join_the_policy_by_channel_and_a_chip_failure_keeps_the_policy() {
-        let pump: Chip = Box::new(|_| {
-            Ok(vec![Sample {
-                channel: 6,
-                rpm: Some(2400),
-                duty_pct: Some(80),
-                mode: Some(super::super::backend::FanMode::Bios),
-                raw: [0; 4],
-            }])
+    /// A chip that answers the pump, or `error`, and counts its visits.
+    fn chip(error: Option<fn() -> ChipError>) -> (Chip, std::rc::Rc<std::cell::Cell<u32>>) {
+        let visits = std::rc::Rc::new(std::cell::Cell::new(0));
+        let count = visits.clone();
+        let chip: Chip = Box::new(move |_| {
+            count.set(count.get() + 1);
+            match error {
+                Some(error) => Err(error()),
+                None => Ok(vec![Sample {
+                    channel: 6,
+                    rpm: Some(2400),
+                    duty_pct: Some(80),
+                    mode: Some(super::super::backend::FanMode::Bios),
+                    raw: [0; 4],
+                }]),
+            }
         });
-        let Report::Read { headers, .. } = Reader::new(FakeBios::default(), free, pump).tick()
-        else {
-            panic!("no report");
-        };
-        assert_eq!((headers[4].rpm, headers[4].profile), (Some(2400), None));
-        assert_eq!(
-            (headers[1].rpm, headers[1].profile),
-            (None, Some(FanProfile::Standard))
-        );
+        (chip, visits)
+    }
 
-        let broken: Chip = Box::new(|_| Err(ChipError::Failed("locked".to_owned())));
-        let Report::Read { headers, note } = Reader::new(FakeBios::default(), free, broken).tick()
-        else {
-            panic!("no report");
-        };
-        assert_eq!(note.as_deref(), Some("locked"));
-        assert_eq!(headers[1].profile, Some(FanProfile::Standard));
+    fn unused() -> Result<FakeBios, WmiError> {
+        panic!("the BIOS is not to be asked")
+    }
 
-        let busy: Chip = Box::new(|_| Err(ChipError::Busy));
-        assert_eq!(
-            Reader::new(FakeBios::default(), free, busy).tick(),
-            Report::Busy
-        );
+    fn read(report: Report) -> (Vec<FanHeader>, Option<String>) {
+        match report {
+            Report::Read { headers, note } => (headers, note),
+            other => panic!("{other:?}"),
+        }
     }
 
     fn headers(bios: FakeBios) -> (Vec<FanHeader>, Option<String>) {
-        match Reader::new(bios, free, no_chip()).tick() {
+        let mut reader = Reader::new(free, free, no_chip());
+        match reader.tick(Gate::Free, || Ok(bios)) {
             Report::Read { headers, note } => (headers, note),
             other => panic!("{other:?}"),
         }
@@ -746,105 +948,198 @@ mod tests {
     }
 
     #[test]
-    fn nothing_is_called_while_the_asus_service_runs() {
-        FREE_FOR.set(0);
-        let mut link = Link::new(counted);
-        let report =
-            link.tick(|| -> Result<(FakeBios, Chip), WmiError> { panic!("no connection") });
-        assert_eq!(report, Report::Busy);
+    fn the_chip_is_read_only_when_the_service_is_stopped_or_settled() {
+        let old = Duration::from_secs(60);
+        let young = Duration::from_secs(59);
+        for (service, awake, gate) in [
+            (Service::Free, None, Gate::Free),
+            (Service::Free, Some(young), Gate::Free),
+            (Service::Running(old), Some(old), Gate::Shared),
+            (Service::Running(young), Some(old), Gate::Settling),
+            (Service::Running(old), Some(young), Gate::Settling),
+            (Service::Running(old), None, Gate::Changing),
+            (Service::Other, Some(old), Gate::Changing),
+        ] {
+            assert_eq!(gate_of(service, awake), gate, "{service:?} {awake:?}");
+        }
+    }
 
-        let mut fan = AsusFan::new(Box::new(|| Some(Report::Busy)));
-        assert!(fan.start().unwrap_err().contains(ASUS_SERVICE));
-        assert!(fan.snapshot_caps().fans.is_empty());
+    #[test]
+    fn without_a_watched_and_settled_page_nothing_is_touched() {
+        for gate in [
+            Gate::Unwatched,
+            Gate::NotElevated,
+            Gate::Settling,
+            Gate::Changing,
+        ] {
+            let (chip, visits) = chip(None);
+            let mut reader = Reader::<FakeBios>::new(free, free, chip);
+            for _ in 0..10 {
+                let (headers, note) = read(reader.tick(gate, unused));
+                assert_eq!(headers.len(), 5);
+                assert!(headers.iter().all(|h| h.rpm.is_none()));
+                assert_eq!(note.is_none(), gate == Gate::Unwatched);
+            }
+            assert_eq!(visits.get(), 0, "{gate:?}");
+        }
+    }
+
+    #[test]
+    fn a_running_service_gives_speeds_without_asking_the_bios() {
+        let (chip, visits) = chip(None);
+        let mut reader = Reader::<FakeBios>::new(free, free, chip);
+        for _ in 0..=SPEEDS_EVERY {
+            let (headers, note) = read(reader.tick(Gate::Shared, unused));
+            assert_eq!((headers[4].rpm, headers[1].profile), (Some(2400), None));
+            assert!(note.unwrap().contains("BIOS settings"));
+        }
+        assert_eq!(visits.get(), 2, "one visit every few ticks");
+        // Old numbers go as soon as the page does.
+        let (headers, _) = read(reader.tick(Gate::Unwatched, unused));
+        assert_eq!(headers[4].rpm, None);
+    }
+
+    #[test]
+    fn a_chip_failure_keeps_the_bios_settings_and_a_busy_chip_shows_no_old_numbers() {
+        let (broken, _) = chip(Some(|| ChipError::Failed("locked".to_owned())));
+        let mut reader = Reader::new(free, free, broken);
+        let (headers, note) = read(reader.tick(Gate::Free, || Ok(FakeBios::default())));
+        assert_eq!(note.as_deref(), Some("locked"));
+        assert_eq!(headers[1].profile, Some(FanProfile::Standard));
+
+        let (busy, _) = chip(Some(|| ChipError::Busy));
+        let mut reader = Reader::new(free, free, busy);
+        let (headers, _) = read(reader.tick(Gate::Free, || Ok(FakeBios::default())));
+        assert_eq!(headers[4].rpm, None);
+    }
+
+    #[test]
+    fn a_lock_left_open_stops_every_read_for_good() {
+        let (chip, visits) = chip(Some(|| ChipError::LeftUnlocked));
+        let mut reader = Reader::<FakeBios>::new(free, free, chip);
+        for _ in 0..3 * SPEEDS_EVERY {
+            assert!(matches!(
+                reader.tick(Gate::Shared, unused),
+                Report::LeftUnlocked { .. }
+            ));
+        }
+        assert_eq!(visits.get(), 1);
+
+        // The core keeps the warning and stops asking, also if a new worker reports readings.
+        let (headers, note) = headers(FakeBios::default());
+        let leases = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let asked = leases.clone();
+        let mut reports = vec![
+            Some(Report::LeftUnlocked {
+                headers: headers.clone(),
+            }),
+            Some(Report::Read { headers, note }),
+        ]
+        .into_iter();
+        let mut fan = AsusFan::new(Box::new(move |lease| {
+            asked.lock().unwrap().push(lease);
+            reports.next().flatten()
+        }));
+        assert!(fan.start().unwrap_err().starts_with("WARNING"));
+        assert!(
+            fan.set(ControlId::Preview, ControlValue::Bool(true))
+                .is_ok()
+        );
+        assert_eq!(*leases.lock().unwrap(), [Duration::ZERO; 2]);
+        assert!(!fan.clear_error());
     }
 
     #[test]
     fn a_service_that_starts_between_two_calls_stops_the_read() {
-        FREE_FOR.set(2);
-        let mut reader = Reader::new(FakeBios::default(), counted, no_chip());
-        assert_eq!(reader.tick(), Report::Busy);
-        assert_eq!(reader.bios.bios.calls.len(), 2);
+        FREE_FOR.set(3);
+        let mut reader = Reader::new(free, counted, no_chip());
+        let (headers, note) = read(reader.tick(Gate::Free, || Ok(FakeBios::default())));
+        assert!(note.unwrap().contains(ASUS_SERVICE));
+        assert_eq!(headers[1].profile, None);
+        let mut refused = Reader::<FakeBios>::new(free, never, no_chip());
+        read(refused.tick(Gate::Free, unused));
     }
 
     #[test]
-    fn a_failed_connection_is_made_again_after_a_pause() {
-        let mut link = Link::new(free);
+    fn a_failed_bios_is_asked_again_after_a_pause_and_answers_are_spaced_out() {
+        let mut reader = Reader::new(free, free, no_chip());
         let mut connects = 0;
         for _ in 0..=RETRY_AFTER {
-            let report = link.tick(|| -> Result<(FakeBios, Chip), WmiError> {
+            let (_, note) = read(reader.tick(Gate::Free, || {
                 connects += 1;
                 Err(WmiError::Failed("gone".to_owned()))
-            });
-            assert_eq!(report, Report::Failed("gone".to_owned()));
+            }));
+            assert!(note.unwrap().contains("gone"));
         }
         assert_eq!(connects, 1);
-        let report = link.tick(|| {
-            connects += 1;
-            Ok((FakeBios::default(), no_chip()))
-        });
-        assert!(matches!(report, Report::Read { .. }) && connects == 2);
-
-        // A failure of an open connection drops it too, at the next policy read.
-        link.reader.as_mut().unwrap().bios.bios.fail = Some(|| WmiError::Failed("lost".to_owned()));
-        for _ in 0..POLICY_EVERY {
-            link.tick(|| panic!("still connected"));
+        read(reader.tick(Gate::Free, || Ok(FakeBios::default())));
+        assert!(reader.policy_note.is_none());
+        for _ in 1..POLICY_EVERY {
+            reader.tick(Gate::Free, unused);
         }
-        assert!(link.reader.is_none() && link.wait > 0);
+        let bios = |r: &Reader<FakeBios>| r.bios.as_ref().unwrap().bios.fan_types.clone();
+        assert_eq!(bios(&reader), [1, 0, 2, 3], "one policy read");
+        reader.tick(Gate::Free, unused);
+        assert_eq!(bios(&reader).len(), 8);
+        let guarded = reader.bios.as_mut().unwrap();
+        assert!(
+            call(guarded, "SetFanPolicy", &[], &[]).is_err()
+                && call(guarded, "asio_hw_fun21", &[], &[]).is_err()
+                && guarded.bios.calls.len() == 8
+        );
     }
 
     #[test]
     fn missing_class_and_missing_rights_are_reported() {
-        let absent = FakeBios {
-            fail: Some(|| WmiError::Absent),
-            ..Default::default()
-        };
-        assert_eq!(Reader::new(absent, free, no_chip()).tick(), Report::Absent);
-        let denied = FakeBios {
-            fail: Some(|| WmiError::Denied),
-            ..Default::default()
-        };
-        assert_eq!(Reader::new(denied, free, no_chip()).tick(), Report::Denied);
+        for (error, said) in [
+            (WmiError::Absent, "gone"),
+            (WmiError::Denied, "administrator"),
+        ] {
+            let mut reader = Reader::<FakeBios>::new(free, free, no_chip());
+            let (_, note) = read(reader.tick(Gate::Free, || Err(error)));
+            assert!(note.unwrap().contains(said));
+        }
     }
 
     #[test]
-    fn the_reader_only_calls_read_methods_and_spaces_them_out() {
-        let mut reader = Reader::new(FakeBios::default(), free, no_chip());
-        for _ in 0..POLICY_EVERY {
-            reader.tick();
+    fn the_lease_reaches_the_worker_and_runs_out() {
+        let leases = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let asked = leases.clone();
+        let mut fan = AsusFan::new(Box::new(move |lease| {
+            asked.lock().unwrap().push(lease);
+            None
+        }));
+        let _ = fan.start();
+        let _ = fan.set(ControlId::Preview, ControlValue::Bool(true));
+        fan.watched_until = Some(Instant::now() - Duration::from_secs(1));
+        let _ = fan.tick();
+        let _ = fan.set(ControlId::Preview, ControlValue::Bool(false));
+        let leases = leases.lock().unwrap();
+        assert!(leases[1] > Duration::from_secs(5) && leases[1] <= LEASE);
+        assert_eq!([leases[0], leases[2], leases[3]], [Duration::ZERO; 3]);
+
+        assert_eq!(lease_from("watch 1500"), Some(Duration::from_millis(1500)));
+        for line in ["watch 6001", "watch -1", "watch", "write 1", ""] {
+            assert_eq!(lease_from(line), None, "{line}");
         }
-        assert_eq!(reader.bios.bios.fan_types, [1, 0, 2, 3], "one policy read");
-        reader.tick();
-        assert_eq!(reader.bios.bios.calls.len(), 8);
-        assert!(
-            call(&mut reader.bios, "SetFanPolicy", &[], &[]).is_err()
-                && call(&mut reader.bios, "asio_hw_fun21", &[], &[]).is_err()
-                && reader.bios.bios.calls.len() == 8
-        );
     }
 
     #[test]
     fn a_silent_worker_clears_the_readings_and_errors_once() {
         let (headers, note) = headers(FakeBios::default());
-        let mut reports = vec![
-            Some(Report::Read { headers, note }),
-            None,
-            None,
-            Some(Report::Denied),
-        ]
-        .into_iter();
-        let mut fan = AsusFan::new(Box::new(move || reports.next().flatten()));
+        let mut reports = vec![Some(Report::Read { headers, note }), None, None].into_iter();
+        let mut fan = AsusFan::new(Box::new(move |_| reports.next().flatten()));
         assert!(fan.start().is_ok());
         assert_eq!(fan.snapshot_caps().fans.len(), 5);
         assert!(fan.tick().unwrap_err().contains("not answering"));
         assert!(fan.snapshot_caps().fans.is_empty(), "no frozen numbers");
         assert!(fan.tick().is_ok(), "same problem is not repeated");
         assert!(!fan.clear_error());
-        assert!(fan.tick().unwrap_err().contains("administrator"));
     }
 
     #[test]
     fn the_driver_refuses_writes_and_only_this_board_matches() {
-        let mut fan = AsusFan::new(Box::new(|| None));
+        let mut fan = AsusFan::new(Box::new(|_| None));
         assert!(
             fan.set(ControlId::FanSpeed(0), ControlValue::Int(50))
                 .is_err()

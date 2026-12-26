@@ -57,6 +57,22 @@ No fan register was read. To read, bit 4 of CR 0x28 has to be cleared:
 
 `tools/fan-probe.ps1 -Unlock` does what `RHWM` does: clear the bit, read, write the old value back, each checked by reading. Only the probe (a test build) can; the driver cannot. A probe that is killed while the chip is open leaves bit 4 clear, expected until the machine is powered off (not verified). Not yet run here.
 
+### 1d. Unlocked read on this PC (2026-12-26 14:17), and reading from the Fan page (D-20)
+
+`tools/fan-probe.ps1 -Unlock`: CR 0x28 0x10 -> 0x00 -> 0x10, `relocked: true`.
+
+| Channel | Header | RPM | Duty |
+|---|---|---|---|
+| 1 | CPU_FAN | 1112 | 58% |
+| 6 | AIO_PUMP | 2947 | 88% |
+| 0, 2, 3 | CHA_FAN1..3 | 0 (tach 0xFF/0x1F) | 82% |
+| 4 | unknown header | 1491 | 60% |
+| 5 | unknown | no signal | |
+
+Channel 4 turns but is not tied to a header name yet, so the driver does not show it.
+
+Owner's decision D-20: SysVane may read the speeds from the chip only while the Fan page is on screen, also while AsusFanControlService runs (stopped or absent; or running, with its process and the machine awake for 60 s); each visit unlocks, reads and locks again under the ISA bus mutex. Fan writes stay forbidden (D-8). The BIOS methods (SMI) are still called only while the service is stopped.
+
 ## 2. PawnIO state
 
 - The PawnIO driver is in the DriverStore (`pawnio.inf_amd64_a72a2f969b8b7496\PawnIO.sys`). Its service `PawnIO` is **Stopped / Manual**.

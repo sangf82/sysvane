@@ -88,6 +88,8 @@ pub enum ControlId {
     /// LCD: a lease, not a switch. `Bool(true)` keeps the preview on for about 10 s; the UI repeats it about every 4 s,
     /// so a UI that died stops it. `Bool(false)` ends it now. The core then renders (the device stays closed unless `Enable` is on)
     /// and writes a small preview file, up to about five times a second.
+    /// Fan: the same kind of lease, `Bool`, sent while the Fan page is on screen; about 6 s, repeated every 2 s. Fan
+    /// speeds are read only while it lasts. Nothing is written to a fan.
     Preview,
     /// RGB: `Bool(true)` stops the RGB services SysVane may stop and turns Windows Dynamic Lighting off, for this
     /// session only; `Bool(false)` puts them back. A snapshot shows it as `Text`: the names SysVane stopped or

@@ -20,6 +20,8 @@ use sysvane_wire::{
 };
 
 const MAX_WIDTH: f32 = 1120.;
+/// The core reads fan speeds only while this page is on screen; it drops the lease after about 6 s.
+const LEASE_RENEW: std::time::Duration = std::time::Duration::from_secs(2);
 
 fn kind_label(kind: FanKind) -> &'static str {
     match kind {
@@ -58,7 +60,12 @@ fn profile_label(profile: Option<FanProfile>) -> &'static str {
 }
 
 fn rpm_text(rpm: Option<u32>) -> String {
-    rpm.map_or_else(|| t("n/a").to_string(), |v| format!("{v} RPM"))
+    match rpm {
+        None => t("n/a").to_string(),
+        // An empty header and a fan that stands still on purpose look the same: not a fault.
+        Some(0) => t("No rotation signal").to_string(),
+        Some(v) => format!("{v} RPM"),
+    }
 }
 
 fn duty_text(duty: Option<u8>) -> String {
@@ -183,6 +190,8 @@ struct FanPage {
     /// `(min_duty_pct, slider)` only for headers whose `write_denied_reason` is `None` and `duty_pct` is known.
     sliders: HashMap<(u8, u8), (u8, Entity<HeldSlider>)>,
     errors: HashMap<u8, String>,
+    /// The controllers that were told this page is on screen.
+    watching: Vec<DeviceId>,
 }
 
 pub fn build(store: Entity<Store>, window: &mut Window, cx: &mut App) -> AnyView {
@@ -196,7 +205,20 @@ impl FanPage {
             scroll: Scroll::new(cx),
             sliders: HashMap::new(),
             errors: HashMap::new(),
+            watching: Vec::new(),
         };
+        cx.spawn_in(window, async move |this, cx| {
+            loop {
+                if this
+                    .update_in(cx, |this, window, cx| this.renew(window.is_visible(), cx))
+                    .is_err()
+                {
+                    break;
+                }
+                cx.background_executor().timer(LEASE_RENEW).await;
+            }
+        })
+        .detach();
         if let Some(snap) = store.read(cx).snap.clone() {
             page.sync_sliders(&snap, window, cx);
         }
@@ -204,9 +226,15 @@ impl FanPage {
         let store_obs = store.clone();
         cx.observe_in(&store, window, move |this, _, window, cx| {
             let state = store_obs.read(cx);
-            if !super::shown(state, PageId::Fan) {
+            let shown = super::shown(state, PageId::Fan);
+            // At once on arriving and leaving, not at the next renewal.
+            if shown == this.watching.is_empty() {
+                this.renew(window.is_visible(), cx);
+            }
+            if !shown {
                 return;
             }
+            let state = store_obs.read(cx);
             if let Some(snap) = state.snap.clone() {
                 this.sync_sliders(&snap, window, cx);
             }
@@ -214,6 +242,22 @@ impl FanPage {
         })
         .detach();
         page
+    }
+
+    fn renew(&mut self, window_visible: bool, cx: &mut Context<Self>) {
+        let store = self.store.read(cx);
+        let on = window_visible && store.online() && super::shown(store, PageId::Fan);
+        let fans: Vec<DeviceId> = match &store.snap {
+            Some(snap) if on => fan_devices(snap).iter().map(|d| d.id.clone()).collect(),
+            _ => Vec::new(),
+        };
+        for id in &fans {
+            drop(store.send(id.clone(), ControlId::Preview, ControlValue::Bool(true)));
+        }
+        for id in self.watching.iter().filter(|id| !fans.contains(id)) {
+            drop(store.send(id.clone(), ControlId::Preview, ControlValue::Bool(false)));
+        }
+        self.watching = fans;
     }
 
     fn sync_sliders(&mut self, snap: &Snapshot, window: &mut Window, cx: &mut Context<Self>) {
@@ -651,6 +695,7 @@ mod tests {
     #[test]
     fn formats_missing_and_present_readings() {
         assert_eq!(rpm_text(Some(1450)), "1450 RPM");
+        assert_eq!(rpm_text(Some(0)), "No rotation signal");
         assert_eq!(rpm_text(None), "n/a");
         assert_eq!(duty_text(Some(62)), "62%");
         assert_eq!(duty_text(None), "n/a");

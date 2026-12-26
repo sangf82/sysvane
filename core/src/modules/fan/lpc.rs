@@ -9,14 +9,18 @@
 //!
 //! Access sequence and register numbers are hardware facts from LibreHardwareMonitor c1b6a53
 //! (`LpcIO.cs`, `Nct677X.cs`, `RawSuperIoRegister.cs`, MPL-2.0) and this board's ACPI `RHWM`;
-//! no code was copied. LibreHardwareMonitor also unlocks and enables the monitor if it has to; the
-//! driver does neither and reports it instead. Only the one-off probe (`probe`, a test build) can
-//! open the I/O space lock, and it puts CR 0x28 back as it was.
+//! no code was copied. LibreHardwareMonitor also enables the monitor if it has to; SysVane does not,
+//! and reports it instead.
+//!
+//! This board locks the monitor's I/O space (CR 0x28 bit 4). `visit` opens it, reads and puts CR 0x28
+//! back as it was on every way out. Linux `nct6791_enable_io_mapping` and LibreHardwareMonitor
+//! `NuvotonDisableIOSpaceLock` clear the same bit and leave it so; this board's ACPI `RHWM` restores it.
 
 use super::backend::FanMode;
 use crate::sensors::cputemp::PawnIo;
 use crate::system::win::wide;
 use std::ffi::CStr;
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, WAIT_ABANDONED, WAIT_OBJECT_0};
 use windows_sys::Win32::Security::Cryptography::{BCRYPT_SHA256_ALG_HANDLE, BCryptHash};
 use windows_sys::Win32::System::Threading::{CreateMutexW, ReleaseMutex, WaitForSingleObject};
@@ -49,12 +53,10 @@ const CHIP_NCT6701D: u16 = 0xD806;
 const IO_LOCK: u8 = 0x10;
 const LOCK_REGISTER: u64 = 0x28;
 
-/// CR 0x28 as it was read while locked: the only value the probe can put back.
-#[cfg(test)]
+/// CR 0x28 as it was read while locked: the only value that can be put back.
 #[derive(Clone, Copy)]
 struct Locked(u8);
 
-#[cfg(test)]
 impl Locked {
     fn new(value: u8) -> Option<Self> {
         (value & IO_LOCK != 0).then_some(Self(value))
@@ -87,6 +89,29 @@ pub enum ChipError {
     /// Another program has the chip.
     Busy,
     Failed(String),
+    /// CR 0x28 could not be put back. Nothing may read the chip again in this run of the core.
+    LeftUnlocked,
+}
+
+/// What `visit` did to the lock, as it happens.
+pub enum LockStep {
+    /// About to write: from here on CR 0x28 must be put back.
+    Opening {
+        before: u8,
+    },
+    Opened {
+        now: u16,
+    },
+    Closed {
+        back: Option<u16>,
+        ok: bool,
+    },
+}
+
+impl<P: Port + ?Sized> Port for &mut P {
+    fn call(&mut self, name: &CStr, input: &[u64], out: &mut [u64]) -> Result<(), i32> {
+        (**self).call(name, input, out)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -125,10 +150,8 @@ enum Write {
     /// The data port is only ever written right after the index port is set to the bank register.
     Bank(u8),
     /// CR 0x28 with the I/O space lock bit cleared and every other bit as it was.
-    #[cfg(test)]
     Unlock(Locked),
     /// CR 0x28 exactly as it was.
-    #[cfg(test)]
     Relock(Locked),
 }
 
@@ -160,9 +183,7 @@ fn write<P: Port>(port: &mut P, what: Write) -> Result<(), ChipError> {
             out(PIO_OUT, [INDEX_PORT, BANK_SELECT.into()])?;
             out(PIO_OUT, [DATA_PORT, bank.into()])
         }
-        #[cfg(test)]
         Write::Unlock(Locked(was)) => out(CONFIG_OUT, [LOCK_REGISTER, (was & !IO_LOCK).into()]),
-        #[cfg(test)]
         Write::Relock(Locked(was)) => out(CONFIG_OUT, [LOCK_REGISTER, was.into()]),
     }
 }
@@ -180,9 +201,11 @@ pub struct Lpc<P> {
 
 impl<P: Port> Lpc<P> {
     /// Checks the chip is the one this board has, unlocked, enabled and where expected. Every
-    /// configuration value is read into `seen` before any of them is judged.
-    pub fn open(port: P, quiet: fn() -> bool, seen: &mut Config) -> Result<Self, ChipError> {
-        Self::open_with(port, quiet, seen, |_, _| {
+    /// configuration value is read into `seen` before any of them is judged. `find` also has the
+    /// module learn the monitor's ports, which it keeps until the slot is selected again.
+    #[cfg(test)]
+    fn open(port: P, quiet: fn() -> bool, seen: &mut Config) -> Result<Self, ChipError> {
+        Self::open_with(port, quiet, true, seen, |_, _| {
             Err(ChipError::Failed(
                 "The fan chip's monitor is locked".to_owned(),
             ))
@@ -194,15 +217,18 @@ impl<P: Port> Lpc<P> {
     fn open_with(
         mut port: P,
         quiet: fn() -> bool,
+        find: bool,
         seen: &mut Config,
         locked: impl FnOnce(&mut P, u8) -> Result<(), ChipError>,
     ) -> Result<Self, ChipError> {
         if !quiet() {
             return Err(ChipError::Busy);
         }
-        call(&mut port, SELECT_SLOT, &[0], &mut [])?;
+        if find {
+            call(&mut port, SELECT_SLOT, &[0], &mut [])?;
+        }
         let checked = write(&mut port, Write::EnterConfig)
-            .and_then(|()| Self::check(&mut port, seen, locked));
+            .and_then(|()| Self::check(&mut port, find, seen, locked));
         // Leave configuration mode whatever happened, also after a half-sent entry.
         let left = write(&mut port, Write::ExitConfig);
         checked?;
@@ -212,6 +238,7 @@ impl<P: Port> Lpc<P> {
 
     fn check(
         port: &mut P,
+        find: bool,
         seen: &mut Config,
         locked: impl FnOnce(&mut P, u8) -> Result<(), ChipError>,
     ) -> Result<(), ChipError> {
@@ -251,7 +278,11 @@ impl<P: Port> Lpc<P> {
             locked(port, lock as u8)?;
         }
         // Lets the module reach the monitor's ports.
-        call(port, FIND_BARS, &[], &mut [])
+        if find {
+            call(port, FIND_BARS, &[], &mut [])
+        } else {
+            Ok(())
+        }
     }
 
     /// The index port and the bank as they are now; the index is put back.
@@ -313,6 +344,85 @@ impl<P: Port> Lpc<P> {
             })
             .collect()
     }
+}
+
+/// One visit to the chip: check it, open the lock if `unlock` allows and it is set, run `body`, and
+/// put CR 0x28 back. Whatever way this ends, an unwinding panic included, a monitor opened here is
+/// locked again. Only a killed process or a driver call that never returns skips that.
+///
+/// `found` says the module already knows the monitor's ports; it is set once it does.
+#[allow(clippy::too_many_arguments)]
+fn visit<P: Port + ?Sized, T>(
+    port: &mut P,
+    quiet: fn() -> bool,
+    unlock: bool,
+    found: &mut bool,
+    seen: &mut Config,
+    on: &mut dyn FnMut(LockStep),
+    body: impl FnOnce(&mut Lpc<&mut P>, &Config) -> Result<T, ChipError>,
+) -> Result<T, ChipError> {
+    let mut opened_by_us = None;
+    let outcome = catch_unwind(AssertUnwindSafe(|| {
+        let opened = Lpc::open_with(&mut *port, quiet, !*found, seen, |port, value| {
+            let refused = |why: String| Err(ChipError::Failed(why));
+            let Some(was) = Locked::new(value).filter(|_| unlock) else {
+                return refused("The fan chip's monitor is locked".to_owned());
+            };
+            // This value is what gets written back, so one bad read of it must not be believed.
+            let again = read(port, CONFIG_IN, LOCK_REGISTER)?;
+            if value == 0xFF || again != u16::from(value) {
+                return refused(format!(
+                    "CR 0x28 read {value:#04x} then {again:#04x}: not written"
+                ));
+            }
+            if !quiet() {
+                return Err(ChipError::Busy);
+            }
+            // Noted before the write: from here on the register must be put back.
+            opened_by_us = Some(was);
+            on(LockStep::Opening { before: value });
+            write(port, Write::Unlock(was))?;
+            let now = read(port, CONFIG_IN, LOCK_REGISTER)?;
+            on(LockStep::Opened { now });
+            if now != u16::from(value & !IO_LOCK) {
+                return refused("The fan chip's monitor did not unlock".to_owned());
+            }
+            Ok(())
+        });
+        let mut lpc = opened?;
+        *found = true;
+        body(&mut lpc, seen)
+    }));
+    let mut left_open = false;
+    if let Some(was) = opened_by_us {
+        let back = relock(port, was);
+        left_open = back != Some(was.0.into());
+        on(LockStep::Closed {
+            back,
+            ok: !left_open,
+        });
+    }
+    if left_open {
+        return Err(ChipError::LeftUnlocked);
+    }
+    outcome.unwrap_or_else(|panic| resume_unwind(panic))
+}
+
+/// Puts CR 0x28 back and reads it, up to three times. It does not ask `quiet`: leaving the chip as
+/// found comes first. Returns the last value read.
+fn relock<P: Port + ?Sized>(mut port: &mut P, was: Locked) -> Option<u16> {
+    let mut back = None;
+    for _ in 0..3 {
+        let done = write(&mut port, Write::EnterConfig)
+            .and_then(|()| write(&mut port, Write::Relock(was)))
+            .and_then(|()| read(&mut port, CONFIG_IN, LOCK_REGISTER));
+        let left = write(&mut port, Write::ExitConfig);
+        back = done.ok();
+        if back == Some(was.0.into()) && left.is_ok() {
+            break;
+        }
+    }
+    back
 }
 
 fn decode(channel: u8, raw: [u8; 4]) -> Sample {
@@ -428,29 +538,49 @@ fn load() -> Result<PawnIo, String> {
     PawnIo::open(module)
 }
 
-/// The real chip, found on first use and each pass under the ISA lock. A chip that fails the checks
-/// is not probed again until the driver reconnects.
+/// The real chip: one visit per call, under the ISA lock.
 pub fn hardware() -> impl FnMut(fn() -> bool) -> Result<Vec<Sample>, ChipError> {
-    let mut chip: Option<Result<Lpc<PawnIo>, String>> = None;
+    let mut port: Option<PawnIo> = None;
+    let mut found = false;
     move |quiet| {
         let _lock = IsaLock::take(ISA_LOCK, 200)
             .ok_or_else(|| ChipError::Failed("Another program is using the fan chip".to_owned()))?;
-        if chip.is_none() {
-            let port = load().map_err(|why| {
-                format!("Fan speeds need PawnIO, which is not installed or did not load ({why})")
-            });
-            chip = match port.map(|port| Lpc::open(port, quiet, &mut Config::default())) {
-                Ok(Ok(lpc)) => Some(Ok(lpc)),
-                Ok(Err(ChipError::Busy)) => return Err(ChipError::Busy),
-                Ok(Err(ChipError::Failed(why))) | Err(why) => Some(Err(why)),
-            };
+        if port.is_none() {
+            port = Some(
+                load()
+                    .map_err(|why| {
+                        format!(
+                            "Fan speeds need PawnIO, which is not installed or did not load ({why})"
+                        )
+                    })
+                    .map_err(ChipError::Failed)?,
+            );
+            found = false;
         }
-        match chip.as_mut() {
-            Some(Ok(lpc)) => lpc.read(quiet).and_then(answered),
-            Some(Err(why)) => Err(ChipError::Failed(why.clone())),
-            None => Err(ChipError::Busy),
-        }
+        let Some(port) = port.as_mut() else {
+            return Err(ChipError::Busy);
+        };
+        read_once(port, quiet, &mut found)
     }
+}
+
+/// What the driver does each time: every header, with the lock put back before it returns.
+fn read_once<P: Port>(
+    port: &mut P,
+    quiet: fn() -> bool,
+    found: &mut bool,
+) -> Result<Vec<Sample>, ChipError> {
+    let mut seen = Config::default();
+    visit(
+        port,
+        quiet,
+        true,
+        found,
+        &mut seen,
+        &mut |_| {},
+        |lpc, _| lpc.read(quiet),
+    )
+    .and_then(answered)
 }
 
 #[cfg(test)]
@@ -475,7 +605,7 @@ mod tests {
         pub(super) forbidden: Vec<(u16, u64)>,
         pub(super) config_writes: Vec<(u64, u64)>,
         port_writes: Vec<(u64, u64)>,
-        calls: u32,
+        pub(super) calls: u32,
     }
 
     impl Default for Fake {
@@ -702,6 +832,60 @@ mod tests {
             _ => panic!("opened"),
         }
         assert_eq!(writes, [0x87, 0x87, 0xAA]);
+    }
+
+    #[test]
+    fn the_driver_opens_reads_and_locks_again_on_every_visit() {
+        let mut fake = Fake::default();
+        fake.config.insert(LOCK_REGISTER, 0x13);
+        let mut found = false;
+        for _ in 0..2 {
+            assert_eq!(read_once(&mut fake, free, &mut found).unwrap().len(), 5);
+            assert_eq!(fake.config[&LOCK_REGISTER], 0x13);
+            assert!(!fake.in_config && found);
+        }
+        assert_eq!(fake.forbidden, []);
+        assert!(fake.config_writes.iter().all(|&(register, value)| matches!(
+            (register, value),
+            (0x07, HWM_DEVICE) | (LOCK_REGISTER, 0x03 | 0x13)
+        )));
+    }
+
+    #[test]
+    fn a_visit_that_may_not_touch_the_chip_calls_nothing() {
+        let mut fake = Fake::default();
+        assert_eq!(
+            read_once(&mut fake, || false, &mut false),
+            Err(ChipError::Busy)
+        );
+        assert_eq!(fake.calls, 0);
+    }
+
+    #[test]
+    fn a_lease_that_runs_out_mid_read_stops_it_and_locks_again() {
+        for allowed in 0..20 {
+            let mut fake = Fake::default();
+            fake.config.insert(LOCK_REGISTER, 0x13);
+            FREE_FOR.set(allowed);
+            assert_eq!(
+                read_once(&mut fake, counted, &mut false),
+                Err(ChipError::Busy),
+                "{allowed}"
+            );
+            assert_eq!(fake.config[&LOCK_REGISTER], 0x13, "{allowed}");
+            assert!(!fake.in_config);
+        }
+    }
+
+    #[test]
+    fn a_lock_that_cannot_be_put_back_is_its_own_error() {
+        let mut fake = Fake::default();
+        fake.config.insert(LOCK_REGISTER, 0x13);
+        fake.refuses = Some(0x13);
+        assert_eq!(
+            read_once(&mut fake, free, &mut false),
+            Err(ChipError::LeftUnlocked)
+        );
     }
 
     #[test]
