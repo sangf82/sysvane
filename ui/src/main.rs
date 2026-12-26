@@ -1,5 +1,6 @@
 //! The GPUI UI of SysVane. It only reads what the core sends; it never touches hardware.
-#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+// Debug builds too: started from the tray or by a tool, they would open a terminal window.
+#![windows_subsystem = "windows"]
 
 mod bench;
 mod command;
@@ -41,7 +42,7 @@ fn main() {
             let store = store::start(
                 scheme,
                 lang,
-                saved.hidden_columns.clone(),
+                saved.effective_hidden_columns(),
                 prefs_file.clone(),
                 cx,
             );

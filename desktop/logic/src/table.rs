@@ -274,7 +274,10 @@ pub fn arrange(mut list: Vec<Row>, sort: Sort, previous: Option<&[String]>) -> V
 
 /// Parent of `p` among `by_pid`, if it is still running. Windows reuses PIDs, so a "parent" that
 /// started after its child is a different process and does not count.
-fn parent_of<'a>(p: &wire::Proc, by_pid: &HashMap<u32, &'a wire::Proc>) -> Option<&'a wire::Proc> {
+pub fn parent_of<'a>(
+    p: &wire::Proc,
+    by_pid: &HashMap<u32, &'a wire::Proc>,
+) -> Option<&'a wire::Proc> {
     let ppid = p.ppid.filter(|&ppid| ppid != p.pid)?;
     by_pid
         .get(&ppid)

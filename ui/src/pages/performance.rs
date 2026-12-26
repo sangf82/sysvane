@@ -210,7 +210,7 @@ fn head(title: String, sub: String, cx: &App) -> Div {
         .when(!sub.is_empty(), |d| d.child(muted(sub, cx).min_w_0()))
 }
 
-fn stat_cell(id: String, label: &'static str, value: String, big: bool, cx: &App) -> Stateful<Div> {
+fn stat_cell(id: String, label: SharedString, value: String, big: bool, cx: &App) -> Stateful<Div> {
     said(id, format!("{label}: {value}"))
         .flex()
         .flex_col()
@@ -230,12 +230,16 @@ fn stat_cell(id: String, label: &'static str, value: String, big: bool, cx: &App
         )
 }
 
-fn stats_grid(items: Vec<(&'static str, String)>, cols: u16, cx: &App) -> Div {
-    div().grid().grid_cols(cols).gap_x_6().gap_y_3().children(
-        items.into_iter().enumerate().map(|(i, (label, value))| {
+fn stats_grid<L: Into<SharedString>>(items: Vec<(L, String)>, cols: u16, cx: &App) -> Div {
+    div()
+        .grid()
+        .grid_cols(cols)
+        .gap_x_6()
+        .gap_y_3()
+        .children(items.into_iter().enumerate().map(|(i, (label, value))| {
+            let label: SharedString = label.into();
             stat_cell(format!("stat-{i}-{label}"), label, value, false, cx)
-        }),
-    )
+        }))
 }
 
 fn big_stats(items: Vec<(&'static str, String)>, detail_w: f32, cx: &App) -> Div {
@@ -247,11 +251,14 @@ fn big_stats(items: Vec<(&'static str, String)>, detail_w: f32, cx: &App) -> Div
     } else {
         1
     };
-    div().grid().grid_cols(cols).gap_x_6().gap_y_3().children(
-        items.into_iter().enumerate().map(|(i, (label, value))| {
-            stat_cell(format!("big-{i}-{label}"), label, value, true, cx)
-        }),
-    )
+    div()
+        .grid()
+        .grid_cols(cols)
+        .gap_x_6()
+        .gap_y_3()
+        .children(items.into_iter().enumerate().map(|(i, (label, value))| {
+            stat_cell(format!("big-{i}-{label}"), label.into(), value, true, cx)
+        }))
 }
 
 fn key_square(
@@ -329,16 +336,16 @@ fn detail_cols(detail_w: f32) -> u16 {
     }
 }
 
-struct NavItem {
+struct NavItem<'a> {
     key: String,
     title: String,
     sub: String,
     value: String,
-    hist: Vec<f64>,
+    hist: &'a [f64],
     max: f64,
 }
 
-fn nav_items(s: &Snapshot, h: &History) -> Vec<NavItem> {
+fn nav_items<'a>(s: &Snapshot, h: &'a History) -> Vec<NavItem<'a>> {
     let tctl = metrics::cpu_temp(&s.temps);
     let clock = s
         .cpu
@@ -354,7 +361,7 @@ fn nav_items(s: &Snapshot, h: &History) -> Vec<NavItem> {
             title: "CPU".into(),
             sub: cpu_sub,
             value: pct(s.cpu.usage.into(), 0),
-            hist: series(h, key::CPU).to_vec(),
+            hist: series(h, key::CPU),
             max: 100.,
         },
         NavItem {
@@ -362,7 +369,7 @@ fn nav_items(s: &Snapshot, h: &History) -> Vec<NavItem> {
             title: t("Memory").into(),
             sub: of(bytes(s.mem.used), bytes(s.mem.total)),
             value: pct(metrics::mem_percent(s), 0),
-            hist: series(h, key::MEM).to_vec(),
+            hist: series(h, key::MEM),
             max: 100.,
         },
     ];
@@ -376,7 +383,7 @@ fn nav_items(s: &Snapshot, h: &History) -> Vec<NavItem> {
             },
             sub: metrics::short_gpu_name(&g.name).into(),
             value: pct(g.util.into(), 0),
-            hist: series(h, &key::gpu(i)).to_vec(),
+            hist: series(h, &key::gpu(i)),
             max: 100.,
         });
     }
@@ -393,12 +400,12 @@ fn nav_items(s: &Snapshot, h: &History) -> Vec<NavItem> {
             value: d
                 .active_pct
                 .map_or_else(|| t("n/a").into(), |a| pct(a.into(), 0)),
-            hist: series(h, &key::disk(&d.mount, "act")).to_vec(),
+            hist: series(h, &key::disk(&d.mount, "act")),
             max: 100.,
         });
     }
     for n in metrics::nets_by_traffic(&s.nets) {
-        let rx_hist = series(h, &key::net(&n.name, "rx")).to_vec();
+        let rx_hist = series(h, &key::net(&n.name, "rx"));
         let peak = rx_hist.iter().copied().fold(100. * 1024., f64::max);
         list.push(NavItem {
             key: res::net(&n.name),
@@ -415,21 +422,30 @@ fn nav_items(s: &Snapshot, h: &History) -> Vec<NavItem> {
     list
 }
 
+fn resource_aria(title: &str, sub: &str, value: &str, active: bool) -> String {
+    let base = [title, sub, value]
+        .into_iter()
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join(", ");
+    if active {
+        tf("{text}, current", &[("text", &base)])
+    } else {
+        base
+    }
+}
+
 impl Performance {
-    fn resource_button(&self, item: &NavItem, active: bool, compact: bool, cx: &App) -> AnyElement {
+    fn resource_button(
+        &self,
+        item: &NavItem<'_>,
+        active: bool,
+        compact: bool,
+        cx: &App,
+    ) -> AnyElement {
         let store = self.store.clone();
         let key = item.key.clone();
-        let aria = if active {
-            format!(
-                "{}, {}, {}, {}",
-                item.title,
-                item.sub,
-                item.value,
-                t("current")
-            )
-        } else {
-            format!("{}, {}, {}", item.title, item.sub, item.value)
-        };
+        let aria = resource_aria(&item.title, &item.sub, &item.value, active);
         let spark_w = if compact { 40. } else { 60. };
         let spark_h = if compact { 24. } else { 36. };
         let content = div()
@@ -447,7 +463,7 @@ impl Performance {
                     .border_color(strong_border(cx))
                     .rounded(px(4.))
                     .overflow_hidden()
-                    .child(graph(&item.hist, item.max, false, cx.theme().primary)),
+                    .child(graph(item.hist, item.max, false, cx.theme().primary)),
             )
             .child(
                 div()
@@ -496,7 +512,15 @@ impl Performance {
             .into_any_element()
     }
 
-    fn cpu_detail(&self, s: &Snapshot, h: &History, detail_w: f32, cx: &mut Context<Self>) -> Div {
+    fn cpu_detail(
+        &self,
+        s: &Snapshot,
+        h: &History,
+        detail_w: f32,
+        on_overall: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+        on_cores: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+        cx: &App,
+    ) -> Div {
         let na = || t("n/a").to_string();
         let tctl = metrics::cpu_temp(&s.temps);
         let temps = metrics::cpu_temps(&s.temps);
@@ -505,6 +529,8 @@ impl Performance {
             (s.cpu.base_mhz.unwrap_or(0) as f64 * 1.4).max(1000.),
             f64::max,
         );
+        let overall_label = t("Overall");
+        let cores_label = t("Logical processors");
         let toggle = div()
             .id("cpu-view")
             .role(Role::Group)
@@ -523,11 +549,13 @@ impl Performance {
                     } else {
                         strong_border(cx)
                     })
-                    .label(t("Overall"))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.show_cores = false;
-                        cx.notify();
-                    })),
+                    .label(overall_label)
+                    .accessibility_label(if !self.show_cores {
+                        tf("{label}, selected", &[("label", overall_label)])
+                    } else {
+                        overall_label.into()
+                    })
+                    .on_click(on_overall),
             )
             .child(
                 Button::new("cpu-cores")
@@ -540,11 +568,13 @@ impl Performance {
                     } else {
                         strong_border(cx)
                     })
-                    .label(t("Logical processors"))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.show_cores = true;
-                        cx.notify();
-                    })),
+                    .label(cores_label)
+                    .accessibility_label(if self.show_cores {
+                        tf("{label}, selected", &[("label", cores_label)])
+                    } else {
+                        cores_label.into()
+                    })
+                    .on_click(on_cores),
             );
         let main_plot = if !self.show_cores {
             sized_chart(
@@ -576,29 +606,26 @@ impl Performance {
                 }))
                 .into_any_element()
         };
-        let mut details = vec![
+        let mut details: Vec<(SharedString, String)> = vec![
             (
-                t("Base speed"),
+                t("Base speed").into(),
                 s.cpu.base_mhz.map_or_else(na, |m| format::ghz(m as f64)),
             ),
             (
-                t("Cores"),
+                t("Cores").into(),
                 s.cpu.physical.map_or_else(na, |n| n.to_string()),
             ),
-            (t("Logical processors"), s.cpu.logical.to_string()),
-            (t("Processes"), grouped(s.host.processes)),
-            (t("Threads"), grouped(s.host.threads)),
-            (t("Handles"), grouped(s.host.handles)),
-            (t("Up time"), format::dur(s.host.uptime_s as f64)),
-            (t("Vendor"), s.cpu.vendor.clone()),
-            (t("Architecture"), s.host.arch.clone()),
+            (t("Logical processors").into(), s.cpu.logical.to_string()),
+            (t("Processes").into(), grouped(s.host.processes)),
+            (t("Threads").into(), grouped(s.host.threads)),
+            (t("Handles").into(), grouped(s.host.handles)),
+            (t("Up time").into(), format::dur(s.host.uptime_s as f64)),
+            (t("Vendor").into(), s.cpu.vendor.clone()),
+            (t("Architecture").into(), s.host.arch.clone()),
         ];
         for tp in temps {
             if !tctl.is_some_and(|p| std::ptr::eq(p, tp)) {
-                details.push((
-                    t("Temperature"),
-                    format!("{}: {}", tp.label, temp(tp.celsius)),
-                ));
+                details.push((tp.label.clone().into(), temp(tp.celsius)));
             }
         }
         div()
@@ -859,20 +886,22 @@ impl Performance {
                 detail_w,
                 cx,
             ))
-            .child(sized_chart(
-                format!("disk-act-{}", d.mount),
-                t("Active time"),
-                "100%".into(),
-                graph(
-                    series(h, &key::disk(&d.mount, "act")),
-                    100.,
-                    false,
-                    cx.theme().primary,
-                ),
-                200.,
-                true,
-                cx,
-            ))
+            .when(d.active_pct.is_some(), |el| {
+                el.child(sized_chart(
+                    format!("disk-act-{}", d.mount),
+                    t("Active time"),
+                    "100%".into(),
+                    graph(
+                        series(h, &key::disk(&d.mount, "act")),
+                        100.,
+                        false,
+                        cx.theme().primary,
+                    ),
+                    200.,
+                    true,
+                    cx,
+                ))
+            })
             .child(chart(
                 t("Transfer rate, read above and write below"),
                 format::rate(top),
@@ -999,14 +1028,22 @@ impl Performance {
 
 impl Render for Performance {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let on_overall = cx.listener(|this, _, _, cx| {
+            this.show_cores = false;
+            cx.notify();
+        });
+        let on_cores = cx.listener(|this, _, _, cx| {
+            this.show_cores = true;
+            cx.notify();
+        });
         let store = self.store.clone();
-        let (Some(s), sel, h) = ({
-            let st = store.read(cx);
-            (st.snap.clone(), st.resource.clone(), st.history.clone())
-        }) else {
+        let st = store.read(cx);
+        let Some(s) = st.snap.clone() else {
             return div().into_any_element();
         };
-        let list = nav_items(&s, &h);
+        let sel = st.resource.as_str();
+        let h = &st.history;
+        let list = nav_items(&s, h);
         let active_key = list
             .iter()
             .find(|i| i.key == sel)
@@ -1028,22 +1065,22 @@ impl Render for Performance {
         };
 
         let detail = if active_key == res::CPU {
-            self.cpu_detail(&s, &h, detail_w, cx)
+            self.cpu_detail(&s, h, detail_w, on_overall, on_cores, cx)
         } else if active_key == res::MEM {
-            self.mem_detail(&s, &h, detail_w, cx)
+            self.mem_detail(&s, h, detail_w, cx)
         } else if let Some((i, g)) = s
             .gpus
             .iter()
             .enumerate()
             .find(|(i, _)| res::gpu(*i) == active_key)
         {
-            self.gpu_detail(g, i, s.gpus.len(), &h, detail_w, cx)
+            self.gpu_detail(g, i, s.gpus.len(), h, detail_w, cx)
         } else if let Some(d) = s.disks.iter().find(|d| res::disk(&d.mount) == active_key) {
-            self.disk_detail(d, &h, detail_w, cx)
+            self.disk_detail(d, h, detail_w, cx)
         } else if let Some(n) = s.nets.iter().find(|n| res::net(&n.name) == active_key) {
-            self.net_detail(n, &h, detail_w, cx)
+            self.net_detail(n, h, detail_w, cx)
         } else {
-            self.cpu_detail(&s, &h, detail_w, cx)
+            self.cpu_detail(&s, h, detail_w, on_overall, on_cores, cx)
         };
 
         let detail_pad = if stacked { 16. } else { 24. };
@@ -1105,7 +1142,7 @@ impl Render for Performance {
 
 #[cfg(test)]
 mod tests {
-    use super::grouped;
+    use super::{grouped, resource_aria};
 
     #[test]
     fn groups_thousands_without_locale() {
@@ -1113,5 +1150,14 @@ mod tests {
         assert_eq!(grouped(999), "999");
         assert_eq!(grouped(1_000), "1,000");
         assert_eq!(grouped(12_345_678), "12,345,678");
+    }
+
+    #[test]
+    fn resource_aria_skips_empty_sub() {
+        assert_eq!(resource_aria("Disk C:", "", "12%", false), "Disk C:, 12%");
+        assert_eq!(
+            resource_aria("CPU", "4.8 GHz", "50%", true),
+            "CPU, 4.8 GHz, 50%, current"
+        );
     }
 }

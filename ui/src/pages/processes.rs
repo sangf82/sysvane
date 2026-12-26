@@ -9,12 +9,12 @@ use crate::widgets::{Scroll, muted, said};
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::component::menu::{ContextMenuExt, DropdownMenu, PopupMenuItem};
+use gpui_kit::component::menu::{ContextMenuExt, PopupMenuItem};
 use gpui_kit::component::popover::Popover;
 use gpui_kit::component::{ActiveTheme, Icon, IconName, Selectable, Sizable};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use sysvane_ui_logic::format;
 use sysvane_ui_logic::table::{self, Bar, COLUMNS, Col, Column, Row, Sort};
@@ -51,6 +51,62 @@ const MODES: [(Mode, &str); 3] = [
     (Mode::ByName, "By name"),
     (Mode::Tree, "Tree"),
 ];
+
+/// Process identity that resists Windows PID reuse.
+#[derive(Clone, PartialEq, Eq, Debug)]
+struct ProcKey {
+    pid: u32,
+    start: Option<u64>,
+    name: String,
+}
+
+impl ProcKey {
+    fn of(p: &Proc) -> Self {
+        Self {
+            pid: p.pid,
+            start: p.start,
+            name: p.name.clone(),
+        }
+    }
+
+    fn matches(&self, p: &Proc) -> bool {
+        p.pid == self.pid && p.start == self.start && (self.start.is_some() || p.name == self.name)
+    }
+}
+
+fn resolve_proc<'a>(source: &'a [Proc], key: &ProcKey) -> Option<&'a Proc> {
+    source.iter().find(|p| key.matches(p))
+}
+
+fn prune_collapsed(
+    source: &[Proc],
+    collapsed_meta: &mut HashMap<u32, ProcKey>,
+    collapsed: &mut Rc<HashSet<u32>>,
+) {
+    let by_pid: HashMap<u32, &Proc> = source.iter().map(|p| (p.pid, p)).collect();
+    let dead: Vec<u32> = collapsed_meta
+        .iter()
+        .filter_map(|(&pid, key)| {
+            let alive = by_pid.get(&pid).is_some_and(|p| key.matches(p));
+            (!alive).then_some(pid)
+        })
+        .collect();
+    if !dead.is_empty() {
+        let set = Rc::make_mut(collapsed);
+        for pid in dead {
+            collapsed_meta.remove(&pid);
+            set.remove(&pid);
+        }
+    }
+}
+
+fn effective_sort(sort: Sort, visible_cols: &[Col]) -> Sort {
+    if visible_cols.contains(&sort.col) {
+        sort
+    } else {
+        BY_CPU
+    }
+}
 
 fn col_name(col: Col) -> &'static str {
     match col {
@@ -137,25 +193,34 @@ fn order_sig(sort: Sort, query: &str, mode: Mode) -> String {
     )
 }
 
-/// Formats a Unix epoch timestamp in UTC as `YYYY-MM-DD HH:MM:SS` without adding a chrono dep.
+/// Formats a Unix epoch timestamp in the local Windows time zone (no UTC suffix).
 fn format_epoch(secs: u64) -> String {
-    let days = (secs / 86_400) as i64;
-    let time = secs % 86_400;
-    let h = time / 3600;
-    let m = (time % 3600) / 60;
-    let s = time % 60;
-    // Howard Hinnant's civil_from_days algorithm.
-    let z = days + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = (z - era * 146_097) as u64;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = yoe as i64 + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let mo = if mp < 10 { mp + 3 } else { mp - 9 };
-    let y = if mo <= 2 { y + 1 } else { y };
-    format!("{y:04}-{mo:02}-{d:02} {h:02}:{m:02}:{s:02} UTC")
+    use windows_sys::Win32::Foundation::{FILETIME, SYSTEMTIME};
+    use windows_sys::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
+
+    // Seconds between 1601-01-01 (FILETIME epoch) and 1970-01-01 (Unix epoch).
+    const EPOCH_DIFF_SECS: u64 = 11_644_473_600;
+    let ticks = secs
+        .saturating_add(EPOCH_DIFF_SECS)
+        .saturating_mul(10_000_000);
+    let ft = FILETIME {
+        dwLowDateTime: ticks as u32,
+        dwHighDateTime: (ticks >> 32) as u32,
+    };
+    let mut utc = SYSTEMTIME::default();
+    let mut local = SYSTEMTIME::default();
+    // SAFETY: valid initialized pointers for stack structs.
+    let ok = unsafe {
+        FileTimeToSystemTime(&ft, &mut utc) != 0
+            && SystemTimeToTzSpecificLocalTime(std::ptr::null(), &utc, &mut local) != 0
+    };
+    if !ok {
+        return t("n/a").into();
+    }
+    format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
+        local.wYear, local.wMonth, local.wDay, local.wHour, local.wMinute, local.wSecond
+    )
 }
 
 /// Pure helper that computes visible rows with stable ordering between manual sorts.
@@ -182,11 +247,12 @@ fn compute_rows(
     }
 }
 
-/// Target for the context menu, resolved from the row's key (never index).
+/// Snapshot of the row targeted by the table-level context menu at open time.
 #[derive(Clone)]
 struct MenuTarget {
     name: String,
     pid: Option<u32>,
+    proc_key: Option<ProcKey>,
     exe: Option<String>,
     cmd: Option<String>,
 }
@@ -196,8 +262,13 @@ struct Processes {
     filter: Entity<InputState>,
     sort: Sort,
     mode: Mode,
-    collapsed: HashSet<u32>,
-    selected_pid: Option<u32>,
+    collapsed: Rc<HashSet<u32>>,
+    collapsed_meta: HashMap<u32, ProcKey>,
+    selected: Option<ProcKey>,
+    selected_row_key: Option<String>,
+    pending_menu_target: Option<MenuTarget>,
+    columns_open: bool,
+    sort_open: bool,
     paused: bool,
     held_list: Option<Rc<Vec<Proc>>>,
     order_sig: String,
@@ -205,8 +276,10 @@ struct Processes {
     cached_rows: Rc<Vec<Row>>,
     cached_source_len: usize,
     cached_max_mem: u64,
+    cached_hidden: Vec<Col>,
+    cached_hidden_names: Vec<String>,
     cache_snap_ptr: usize,
-    cache_hidden_names: Vec<String>,
+    cache_table_w: f32,
     cache_dirty: bool,
     list_scroll: UniformListScrollHandle,
     detail_scroll: Scroll,
@@ -233,13 +306,20 @@ pub fn build(store: Entity<Store>, window: &mut Window, cx: &mut App) -> AnyView
                 this.cache_dirty = true;
             }
         });
+        let initial_names = store.read(cx).hidden_columns.clone();
+        let initial_hidden = hidden_from_names(&initial_names);
         Processes {
             store,
             filter,
             sort: BY_CPU,
             mode: Mode::List,
-            collapsed: HashSet::new(),
-            selected_pid: None,
+            collapsed: Rc::new(HashSet::new()),
+            collapsed_meta: HashMap::new(),
+            selected: None,
+            selected_row_key: None,
+            pending_menu_target: None,
+            columns_open: false,
+            sort_open: false,
             paused: false,
             held_list: None,
             order_sig: String::new(),
@@ -247,8 +327,10 @@ pub fn build(store: Entity<Store>, window: &mut Window, cx: &mut App) -> AnyView
             cached_rows: Rc::new(Vec::new()),
             cached_source_len: 0,
             cached_max_mem: 1,
+            cached_hidden: initial_hidden,
+            cached_hidden_names: initial_names,
             cache_snap_ptr: 0,
-            cache_hidden_names: Vec::new(),
+            cache_table_w: 1000.,
             cache_dirty: true,
             list_scroll: UniformListScrollHandle::new(),
             detail_scroll: Scroll::new(cx),
@@ -259,27 +341,41 @@ pub fn build(store: Entity<Store>, window: &mut Window, cx: &mut App) -> AnyView
 }
 
 impl Processes {
-    fn hidden_cols(&self, cx: &App) -> Vec<Col> {
-        hidden_from_names(&self.store.read(cx).hidden_columns)
+    fn visible_cols(&self, table_w: f32) -> Vec<Col> {
+        COLUMNS
+            .iter()
+            .filter(|c| !self.cached_hidden.contains(&c.id) && responsive_visible(c.id, table_w))
+            .map(|c| c.id)
+            .collect()
     }
 
-    fn active_sort(&self, hidden: &[Col]) -> Sort {
-        if hidden.contains(&self.sort.col) {
-            BY_CPU
+    fn current_source<'a>(&'a self, live: Option<&'a [Proc]>) -> &'a [Proc] {
+        if self.paused {
+            self.held_list
+                .as_deref()
+                .map_or_else(|| live.unwrap_or(&[]), Vec::as_slice)
         } else {
-            self.sort
+            live.unwrap_or(&[])
         }
     }
 
-    fn refresh_cache(&mut self, cx: &App) {
-        let (snap_ptr, live_ref, hidden_names) = {
+    fn refresh_cache(&mut self, table_w: f32, cx: &App) {
+        let (snap_ptr, live_ref, hidden_changed) = {
             let st = self.store.read(cx);
             let ptr = st.snap.as_ref().map_or(0, |s| Rc::as_ptr(s) as usize);
-            (ptr, st.snap.clone(), st.hidden_columns.clone())
+            let changed = st.hidden_columns != self.cached_hidden_names;
+            (ptr, st.snap.clone(), changed)
         };
-        let hidden_changed = hidden_names != self.cache_hidden_names;
-        let needs_update =
-            self.cache_dirty || hidden_changed || (!self.paused && snap_ptr != self.cache_snap_ptr);
+        if hidden_changed {
+            let names = self.store.read(cx).hidden_columns.clone();
+            self.cached_hidden = hidden_from_names(&names);
+            self.cached_hidden_names = names;
+        }
+        let width_changed = (table_w - self.cache_table_w).abs() > 1.;
+        let needs_update = self.cache_dirty
+            || hidden_changed
+            || width_changed
+            || (!self.paused && snap_ptr != self.cache_snap_ptr);
         if !needs_update {
             return;
         }
@@ -290,9 +386,21 @@ impl Processes {
         let source = held
             .as_deref()
             .map_or(live.processes.as_slice(), Vec::as_slice);
+
+        // Clear dead/reused selection and collapsed entries.
+        if let Some(sel) = &self.selected
+            && resolve_proc(source, sel).is_none()
+        {
+            self.selected = None;
+            if self.mode != Mode::ByName {
+                self.selected_row_key = None;
+            }
+        }
+        prune_collapsed(source, &mut self.collapsed_meta, &mut self.collapsed);
+
         let query = self.filter.read(cx).value().to_string();
-        let hidden = hidden_from_names(&hidden_names);
-        let by = self.active_sort(&hidden);
+        let vis = self.visible_cols(table_w);
+        let by = effective_sort(self.sort, &vis);
         let rows = compute_rows(
             source,
             &query,
@@ -302,11 +410,17 @@ impl Processes {
             &mut self.order_sig,
             &mut self.order_keys,
         );
+        if self.mode == Mode::ByName
+            && let Some(key) = &self.selected_row_key
+            && !rows.iter().any(|r| &r.key == key)
+        {
+            self.selected_row_key = None;
+        }
         self.cached_max_mem = rows.iter().map(|r| r.mem).max().unwrap_or(0).max(1);
         self.cached_source_len = source.len();
         self.cached_rows = Rc::new(rows);
         self.cache_snap_ptr = snap_ptr;
-        self.cache_hidden_names = hidden_names;
+        self.cache_table_w = table_w;
         self.cache_dirty = false;
     }
 
@@ -314,13 +428,15 @@ impl Processes {
         if COLUMNS.iter().any(|c| c.id == col && c.locked) {
             return;
         }
-        let mut hidden = self.hidden_cols(cx);
+        let mut hidden = self.cached_hidden.clone();
         if let Some(pos) = hidden.iter().position(|&c| c == col) {
             hidden.remove(pos);
         } else {
             hidden.push(col);
         }
         let names = hidden_to_names(&hidden);
+        self.cached_hidden = hidden;
+        self.cached_hidden_names = names.clone();
         self.store
             .update(cx, |s, cx| s.set_hidden_columns(names, cx));
         self.cache_dirty = true;
@@ -331,11 +447,8 @@ impl Processes {
         if self.paused {
             self.paused = false;
             self.held_list = None;
-        } else {
-            let snap = self.store.read(cx).snap.clone();
-            if let Some(snap) = snap {
-                self.held_list = Some(Rc::new(snap.processes.clone()));
-            }
+        } else if let Some(snap) = self.store.read(cx).snap.clone() {
+            self.held_list = Some(Rc::new(snap.processes.clone()));
             self.paused = true;
         }
         self.cache_dirty = true;
@@ -344,9 +457,15 @@ impl Processes {
 
     fn fold(&mut self, pid: u32, open: bool, cx: &mut Context<Self>) {
         if open {
-            self.collapsed.remove(&pid);
+            self.collapsed_meta.remove(&pid);
+            Rc::make_mut(&mut self.collapsed).remove(&pid);
         } else {
-            self.collapsed.insert(pid);
+            let live = self.store.read(cx).snap.clone();
+            let source = self.current_source(live.as_ref().map(|s| s.processes.as_slice()));
+            if let Some(p) = source.iter().find(|p| p.pid == pid) {
+                self.collapsed_meta.insert(pid, ProcKey::of(p));
+                Rc::make_mut(&mut self.collapsed).insert(pid);
+            }
         }
         self.cache_dirty = true;
         cx.notify();
@@ -366,7 +485,37 @@ impl Processes {
         cx.notify();
     }
 
-    fn toolbar(&self, by: Sort, hidden: &[Col], shown_count: usize, cx: &mut Context<Self>) -> Div {
+    fn menu_target_for_row(&self, row: &Row, cx: &App) -> MenuTarget {
+        let live = self.store.read(cx).snap.clone();
+        let source = self.current_source(live.as_ref().map(|s| s.processes.as_slice()));
+        let proc_ref = row.pid.and_then(|pid| source.iter().find(|p| p.pid == pid));
+        let proc_key = proc_ref.map(ProcKey::of);
+        let cmd = proc_ref.and_then(|p| (!p.cmd.is_empty()).then(|| p.cmd.clone()));
+        MenuTarget {
+            name: row.name.clone(),
+            pid: row.pid,
+            proc_key,
+            exe: if row.pid.is_some() {
+                row.exe.clone()
+            } else {
+                None
+            },
+            cmd,
+        }
+    }
+
+    fn take_menu_target(&mut self, cx: &App) -> Option<MenuTarget> {
+        if let Some(target) = self.pending_menu_target.take() {
+            return Some(target);
+        }
+        let row = self
+            .selected_row_key
+            .as_deref()
+            .and_then(|k| self.cached_rows.iter().find(|r| r.key == k))?;
+        Some(self.menu_target_for_row(row, cx))
+    }
+
+    fn toolbar(&self, by: Sort, table_w: f32, shown_count: usize, cx: &mut Context<Self>) -> Div {
         let count_text = if self.mode == Mode::ByName {
             format!("{shown_count} {}", t("groups"))
         } else {
@@ -383,28 +532,36 @@ impl Processes {
                     .map_or("", |c| t(c.label));
                 tf("By {c}", &[("c", col_label)])
             });
-        let entity = cx.entity().clone();
-        let hidden = hidden.to_vec();
-        let top =
-            div()
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .gap_3()
-                .child(
-                    div()
-                        .id("processes-title")
-                        .role(Role::Heading)
-                        .aria_label(t("Processes"))
-                        .text_2xl()
-                        .font_weight(FontWeight::MEDIUM)
-                        .child(t("Processes")),
-                )
-                .child(div().flex_1().min_w(px(190.)).max_w(px(460.)).child(
-                    Input::new(&self.filter).small().cleanable(true).prefix(
-                        Icon::new(IconName::Search).text_color(cx.theme().muted_foreground),
-                    ),
-                ));
+        let entity_sort = cx.entity().clone();
+        let entity_sort_open = cx.entity().clone();
+        let entity_cols = cx.entity().clone();
+        let entity_cols_open = cx.entity().clone();
+        let hidden = self.cached_hidden.clone();
+        let top = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_3()
+            .child(
+                div()
+                    .id("processes-title")
+                    .role(Role::Heading)
+                    .aria_label(t("Processes"))
+                    .text_2xl()
+                    .font_weight(FontWeight::MEDIUM)
+                    .child(t("Processes")),
+            )
+            .child(
+                div().flex_1().min_w(px(190.)).max_w(px(460.)).child(
+                    Input::new(&self.filter)
+                        .aria_label(t("Filter processes"))
+                        .small()
+                        .cleanable(true)
+                        .prefix(
+                            Icon::new(IconName::Search).text_color(cx.theme().muted_foreground),
+                        ),
+                ),
+            );
         let controls = div()
             .flex()
             .flex_wrap()
@@ -422,11 +579,17 @@ impl Processes {
                     .overflow_hidden()
                     .children(MODES.map(|(m, label)| {
                         let active = self.mode == m;
+                        let text = t(label);
                         Button::new(SharedString::from(format!("mode-{label}")))
                             .ghost()
                             .small()
                             .selected(active)
-                            .label(t(label))
+                            .label(text)
+                            .accessibility_label(if active {
+                                tf("{label}, selected", &[("label", text)])
+                            } else {
+                                text.into()
+                            })
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.mode = m;
                                 this.cache_dirty = true;
@@ -435,26 +598,61 @@ impl Processes {
                     })),
             )
             .child(
-                Button::new("proc-sort-menu")
-                    .outline()
-                    .small()
-                    .label(format!("{}: {quick_label}", t("Sort")))
-                    .dropdown_menu(move |mut menu, _, _| {
-                        for (col, desc, label) in QUICK {
-                            let active = by.col == col && by.desc == desc;
-                            let entity = entity.clone();
-                            menu =
-                                menu.item(PopupMenuItem::new(t(label)).checked(active).on_click(
-                                    move |_, _, cx| {
+                Popover::new("proc-sort-popover")
+                    .open(self.sort_open)
+                    .on_open_change(move |open, _, cx| {
+                        let open = *open;
+                        entity_sort_open.update(cx, |this, cx| {
+                            this.sort_open = open;
+                            cx.notify();
+                        });
+                    })
+                    .trigger(
+                        Button::new("proc-sort-menu")
+                            .outline()
+                            .small()
+                            .label(format!("{}: {quick_label}", t("Sort")))
+                            .on_click(cx.listener(|this, ev: &ClickEvent, _, cx| {
+                                // Mouse/UIA Invoke goes through Popover::on_mouse_down; keyboard hits here.
+                                if matches!(ev, ClickEvent::Keyboard(_)) {
+                                    this.sort_open = !this.sort_open;
+                                    cx.notify();
+                                }
+                            })),
+                    )
+                    .content(move |_, _, cx| {
+                        let entity = entity_sort.clone();
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .p_1()
+                            .min_w(px(180.))
+                            .text_color(cx.theme().foreground)
+                            .children(QUICK.map(|(col, desc, label)| {
+                                let active = by.col == col && by.desc == desc;
+                                let text = t(label);
+                                let entity = entity.clone();
+                                Button::new(SharedString::from(format!("quick-{col:?}-{desc}")))
+                                    .ghost()
+                                    .small()
+                                    .w_full()
+                                    .selected(active)
+                                    .label(text)
+                                    .accessibility_label(if active {
+                                        tf("{label}, selected", &[("label", text)])
+                                    } else {
+                                        text.into()
+                                    })
+                                    .on_click(move |_, _, cx| {
                                         entity.update(cx, |this, cx| {
                                             this.sort = Sort { col, desc };
+                                            this.sort_open = false;
                                             this.cache_dirty = true;
                                             cx.notify();
                                         });
-                                    },
-                                ));
-                        }
-                        menu
+                                    })
+                            }))
                     }),
             )
             .child(
@@ -462,44 +660,62 @@ impl Processes {
                     .outline()
                     .small()
                     .label(t("Sort now"))
-                    .accessibility_label(t(
+                    .tooltip(t(
                         "Rows keep their place between sorts. Press to sort by the current column.",
                     ))
                     .on_click(cx.listener(|this, _, _, cx| this.force_resort(cx))),
             )
-            .child({
-                let entity = cx.entity().clone();
+            .child(
                 Popover::new("proc-columns-popover")
+                    .open(self.columns_open)
+                    .on_open_change(move |open, _, cx| {
+                        let open = *open;
+                        entity_cols_open.update(cx, |this, cx| {
+                            this.columns_open = open;
+                            cx.notify();
+                        });
+                    })
                     .trigger(
                         Button::new("proc-columns-btn")
                             .outline()
                             .small()
                             .label(t("Columns"))
-                            .accessibility_label(t("Column visibility")),
+                            .on_click(cx.listener(|this, ev: &ClickEvent, _, cx| {
+                                if matches!(ev, ClickEvent::Keyboard(_)) {
+                                    this.columns_open = !this.columns_open;
+                                    cx.notify();
+                                }
+                            })),
                     )
                     .content(move |_, _, cx| {
-                        let entity = entity.clone();
+                        let entity = entity_cols.clone();
                         let hidden = hidden.clone();
                         div()
                             .flex()
                             .flex_col()
                             .gap_2()
                             .p_2()
-                            .min_w(px(168.))
+                            .min_w(px(196.))
                             .children(COLUMNS.iter().filter(|c| !c.locked).map(|c| {
                                 let col = c.id;
                                 let checked = !hidden.contains(&col);
+                                let too_narrow = !responsive_visible(col, table_w);
+                                let label = if too_narrow {
+                                    tf("{label} (window too narrow)", &[("label", t(c.label))])
+                                } else {
+                                    t(c.label).to_string()
+                                };
                                 let entity = entity.clone();
                                 Checkbox::new(SharedString::from(format!("col-toggle-{col:?}")))
                                     .checked(checked)
-                                    .label(t(c.label))
+                                    .label(label)
                                     .on_click(move |_, _, cx| {
                                         entity.update(cx, |this, cx| this.toggle_column(col, cx));
                                     })
                             }))
                             .text_color(cx.theme().foreground)
-                    })
-            })
+                    }),
+            )
             .child(div().flex_1())
             .child(
                 said("proc-count", count_text.clone())
@@ -514,7 +730,7 @@ impl Processes {
                     .small()
                     .selected(self.paused)
                     .label(if self.paused { t("Resume") } else { t("Pause") })
-                    .accessibility_label(t("Pause updates. Values stay as they are."))
+                    .tooltip(t("Pause updates. Values stay as they are."))
                     .on_click(cx.listener(|this, _, _, cx| this.toggle_pause(cx))),
             );
         div().flex().flex_col().gap_2().child(top).child(controls)
@@ -583,9 +799,8 @@ impl Processes {
         stacked: bool,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
-        let parent = p
-            .ppid
-            .and_then(|ppid| source.iter().find(|x| x.pid == ppid));
+        let by_pid: HashMap<u32, &Proc> = source.iter().map(|x| (x.pid, x)).collect();
+        let parent = table::parent_of(p, &by_pid);
         let parent_text = match p.ppid {
             Some(ppid) => format!(
                 "{} ({ppid})",
@@ -641,7 +856,8 @@ impl Processes {
                             .icon(IconName::Close)
                             .accessibility_label(t("Close"))
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.selected_pid = None;
+                                this.selected = None;
+                                this.selected_row_key = None;
                                 cx.notify();
                             })),
                     ),
@@ -746,64 +962,56 @@ impl Processes {
 
 impl Render for Processes {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.refresh_cache(cx);
-        let (snap, hidden) = {
-            let st = self.store.read(cx);
-            (st.snap.clone(), hidden_from_names(&st.hidden_columns))
-        };
-        let Some(snap) = snap else {
-            return div().into_any_element();
-        };
-        let source_rc = if self.paused {
-            self.held_list.clone()
-        } else {
-            None
-        };
-        let source: &[Proc] = source_rc
-            .as_deref()
-            .map_or(snap.processes.as_slice(), Vec::as_slice);
-        let selected_proc = self
-            .selected_pid
-            .and_then(|pid| source.iter().find(|p| p.pid == pid))
-            .cloned();
-
         let page_w = (f32::from(window.viewport_size().width) - SIDEBAR - 48.).max(320.);
         let stacked_detail = page_w < DETAIL_SIDE_MIN;
-        let table_w = if selected_proc.is_some() && !stacked_detail {
+        let has_detail = self.mode != Mode::ByName && self.selected.is_some();
+        let table_w = if has_detail && !stacked_detail {
             page_w - DETAIL_WIDTH - 16.
         } else {
             page_w
         };
-        let shown: Vec<&Column> = COLUMNS
-            .iter()
-            .filter(|c| !hidden.contains(&c.id) && responsive_visible(c.id, table_w))
-            .collect();
+        self.refresh_cache(table_w, cx);
+
+        let vis = self.visible_cols(table_w);
+        let by = effective_sort(self.sort, &vis);
+        let shown: Vec<&Column> = COLUMNS.iter().filter(|c| vis.contains(&c.id)).collect();
         let shown_ids: Vec<(Col, bool, Option<Bar>, Option<f32>)> = shown
             .iter()
             .map(|c| (c.id, c.right, c.bar, col_width(c.id)))
             .collect();
-        let by = self.active_sort(&hidden);
+
         let rows = self.cached_rows.clone();
         let row_count = rows.len();
         let max_mem = self.cached_max_mem;
         let mode = self.mode;
-        let selected_pid = self.selected_pid;
+        let selected_row_key = self.selected_row_key.clone();
         let collapsed = self.collapsed.clone();
         let entity = cx.entity().clone();
+        let menu_entity = cx.entity().clone();
         let border_line = cx.theme().muted;
         let sel_bg = cx.theme().secondary_active;
         let bar_bg = cx.theme().primary.opacity(0.16);
         let muted_fg = cx.theme().muted_foreground;
         let fg = cx.theme().foreground;
         let hover_bg = cx.theme().sidebar;
-        let source_cmds: Rc<std::collections::HashMap<u32, String>> =
-            Rc::new(source.iter().map(|p| (p.pid, p.cmd.clone())).collect());
 
         let header = self.header_row(&shown, by, cx);
-        let toolbar = self.toolbar(by, &hidden, row_count, cx);
-        let detail = selected_proc
-            .as_ref()
-            .map(|p| self.detail_pane(p, source, stacked_detail, cx));
+        let toolbar = self.toolbar(by, table_w, row_count, cx);
+
+        let detail = if self.mode != Mode::ByName {
+            let live = self.store.read(cx).snap.clone();
+            let held = self.paused.then(|| self.held_list.clone()).flatten();
+            let source = held.as_deref().map_or_else(
+                || live.as_ref().map_or(&[][..], |s| &s.processes),
+                Vec::as_slice,
+            );
+            self.selected
+                .as_ref()
+                .and_then(|sel| resolve_proc(source, sel))
+                .map(|p| self.detail_pane(p, source, stacked_detail, cx))
+        } else {
+            None
+        };
 
         let rows_for_keys = rows.clone();
         let list = uniform_list("proc-rows", row_count, move |range, _, _| {
@@ -811,21 +1019,16 @@ impl Render for Processes {
                 .map(|i| {
                     let r = &rows[i];
                     let row_id = SharedString::from(format!("proc-row-{}", r.key));
-                    let is_sel = r.pid.is_some() && r.pid == selected_pid;
+                    let is_sel = selected_row_key.as_deref() == Some(r.key.as_str());
                     let row_pid = r.pid;
+                    let row_key = r.key.clone();
+                    let row_key_click = r.key.clone();
+                    let row_key_rclick = r.key.clone();
                     let kids = r.kids.unwrap_or(0);
                     let depth = r.depth.unwrap_or(0);
                     let is_open = row_pid.is_none_or(|pid| !collapsed.contains(&pid));
-                    let target = MenuTarget {
-                        name: r.name.clone(),
-                        pid: r.pid,
-                        exe: r.exe.clone(),
-                        cmd: row_pid
-                            .and_then(|pid| source_cmds.get(&pid).cloned())
-                            .filter(|s| !s.is_empty()),
-                    };
-                    let menu_entity = entity.clone();
                     let click_entity = entity.clone();
+                    let rclick_entity = entity.clone();
                     let fold_entity = entity.clone();
                     let aria = match r.pid {
                         Some(pid) => format!(
@@ -960,88 +1163,38 @@ impl Render for Processes {
                         .border_color(border_line)
                         .when(is_sel, |d| d.bg(sel_bg))
                         .hover(move |s| s.bg(if is_sel { sel_bg } else { hover_bg }))
-                        .on_click(move |_, window, cx| {
-                            click_entity.update(cx, |this, cx| {
-                                this.selected_pid = row_pid;
-                                this.list_focus.focus(window, cx);
+                        .on_mouse_down(MouseButton::Right, move |_, _, cx| {
+                            // Do not stop propagation: the table-level ContextMenu opens here and stays pinned.
+                            rclick_entity.update(cx, |this, cx| {
+                                if let Some(row) = this
+                                    .cached_rows
+                                    .iter()
+                                    .find(|r| r.key == row_key_rclick)
+                                    .cloned()
+                                {
+                                    this.pending_menu_target =
+                                        Some(this.menu_target_for_row(&row, cx));
+                                }
+                                this.selected_row_key = Some(row_key.clone());
                                 cx.notify();
                             });
                         })
-                        .context_menu(move |mut menu, _, _| {
-                            let header = match target.pid {
-                                Some(pid) => format!("{} (PID {pid})", target.name),
-                                None => target.name.clone(),
-                            };
-                            let e_detail = menu_entity.clone();
-                            let e_filter = menu_entity.clone();
-                            let name_copy = target.name.clone();
-                            let name_filter = target.name.clone();
-                            let exe_copy = target.exe.clone();
-                            let cmd_copy = target.cmd.clone();
-                            let pid = target.pid;
-                            menu = menu
-                                .item(PopupMenuItem::label(header))
-                                .separator()
-                                .item(
-                                    PopupMenuItem::new(t("View details"))
-                                        .disabled(pid.is_none())
-                                        .on_click(move |_, _, cx| {
-                                            e_detail.update(cx, |this, cx| {
-                                                this.selected_pid = pid;
-                                                cx.notify();
-                                            });
-                                        }),
-                                )
-                                .item(PopupMenuItem::new(t("Filter by this name")).on_click(
-                                    move |_, window, cx| {
-                                        let name = name_filter.clone();
-                                        e_filter.update(cx, |this, cx| {
-                                            this.set_filter(name, window, cx);
-                                        });
-                                    },
-                                ))
-                                .separator()
-                                .item(PopupMenuItem::new(t("Copy name")).on_click(
-                                    move |_, _, cx| {
-                                        cx.write_to_clipboard(ClipboardItem::new_string(
-                                            name_copy.clone(),
-                                        ));
-                                    },
-                                ))
-                                .item(
-                                    PopupMenuItem::new(t("Copy PID"))
-                                        .disabled(pid.is_none())
-                                        .on_click(move |_, _, cx| {
-                                            if let Some(pid) = pid {
-                                                cx.write_to_clipboard(ClipboardItem::new_string(
-                                                    pid.to_string(),
-                                                ));
-                                            }
-                                        }),
-                                )
-                                .item(
-                                    PopupMenuItem::new(t("Copy path"))
-                                        .disabled(exe_copy.is_none())
-                                        .on_click(move |_, _, cx| {
-                                            if let Some(exe) = &exe_copy {
-                                                cx.write_to_clipboard(ClipboardItem::new_string(
-                                                    exe.clone(),
-                                                ));
-                                            }
-                                        }),
-                                )
-                                .item(
-                                    PopupMenuItem::new(t("Copy command line"))
-                                        .disabled(cmd_copy.is_none())
-                                        .on_click(move |_, _, cx| {
-                                            if let Some(cmd) = &cmd_copy {
-                                                cx.write_to_clipboard(ClipboardItem::new_string(
-                                                    cmd.clone(),
-                                                ));
-                                            }
-                                        }),
-                                );
-                            menu
+                        .on_click(move |_, window, cx| {
+                            click_entity.update(cx, |this, cx| {
+                                this.selected_row_key = Some(row_key_click.clone());
+                                if let Some(pid) = row_pid {
+                                    let live = this.store.read(cx).snap.clone();
+                                    let source = this.current_source(
+                                        live.as_ref().map(|s| s.processes.as_slice()),
+                                    );
+                                    this.selected =
+                                        source.iter().find(|p| p.pid == pid).map(ProcKey::of);
+                                } else {
+                                    this.selected = None;
+                                }
+                                this.list_focus.focus(window, cx);
+                                cx.notify();
+                            });
                         })
                         .children(cells)
                 })
@@ -1050,10 +1203,20 @@ impl Render for Processes {
         .track_scroll(&self.list_scroll)
         .size_full();
 
+        let table_aria = self
+            .selected_row_key
+            .as_deref()
+            .and_then(|k| self.cached_rows.iter().find(|r| r.key == k))
+            .map(|r| match r.pid {
+                Some(pid) => format!("{}: {} (PID {pid})", t("Process list"), r.name),
+                None => format!("{}: {}", t("Process list"), table::cell(r, Col::Name)),
+            })
+            .unwrap_or_else(|| t("Process list").into());
+
         let table_box = div()
             .id("proc-table")
             .role(Role::Group)
-            .aria_label(t("Process list"))
+            .aria_label(table_aria)
             .track_focus(&self.list_focus)
             .flex()
             .flex_col()
@@ -1070,52 +1233,141 @@ impl Render for Processes {
                 }
                 let key = event.keystroke.key.as_str();
                 match key {
-                    "escape" if this.selected_pid.is_some() => {
-                        this.selected_pid = None;
+                    "escape" if this.selected.is_some() || this.selected_row_key.is_some() => {
+                        this.selected = None;
+                        this.selected_row_key = None;
                         cx.stop_propagation();
                         cx.notify();
                     }
                     "down" | "up" | "home" | "end" => {
-                        let pids: Vec<(usize, u32)> = rows_for_keys
-                            .iter()
-                            .enumerate()
-                            .filter_map(|(i, r)| r.pid.map(|pid| (i, pid)))
-                            .collect();
-                        if pids.is_empty() {
+                        if rows_for_keys.is_empty() {
                             return;
                         }
                         let cur = this
-                            .selected_pid
-                            .and_then(|sel| pids.iter().position(|&(_, p)| p == sel));
+                            .selected_row_key
+                            .as_deref()
+                            .and_then(|sel| rows_for_keys.iter().position(|r| r.key == sel));
                         let next_idx = match (key, cur) {
                             ("home", _) => 0,
-                            ("end", _) => pids.len() - 1,
-                            ("down", Some(i)) => (i + 1).min(pids.len() - 1),
+                            ("end", _) => rows_for_keys.len() - 1,
+                            ("down", Some(i)) => (i + 1).min(rows_for_keys.len() - 1),
                             ("down", None) => 0,
                             ("up", Some(i)) => i.saturating_sub(1),
-                            ("up", None) => pids.len() - 1,
+                            ("up", None) => rows_for_keys.len() - 1,
                             _ => return,
                         };
-                        let (row_i, next_pid) = pids[next_idx];
-                        this.selected_pid = Some(next_pid);
+                        let row = &rows_for_keys[next_idx];
+                        this.selected_row_key = Some(row.key.clone());
+                        if let Some(pid) = row.pid {
+                            let live = this.store.read(cx).snap.clone();
+                            let source =
+                                this.current_source(live.as_ref().map(|s| s.processes.as_slice()));
+                            this.selected = source.iter().find(|p| p.pid == pid).map(ProcKey::of);
+                        } else {
+                            this.selected = None;
+                        }
                         this.list_scroll
-                            .scroll_to_item(row_i, ScrollStrategy::Center);
+                            .scroll_to_item(next_idx, ScrollStrategy::Center);
                         cx.stop_propagation();
                         cx.notify();
                     }
                     "left" | "right" if this.mode == Mode::Tree => {
-                        if let Some(sel) = this.selected_pid
+                        if let Some(sel) = &this.selected
                             && rows_for_keys
                                 .iter()
-                                .any(|r| r.pid == Some(sel) && r.kids.unwrap_or(0) > 0)
+                                .any(|r| r.pid == Some(sel.pid) && r.kids.unwrap_or(0) > 0)
                         {
-                            this.fold(sel, key == "right", cx);
+                            this.fold(sel.pid, key == "right", cx);
                             cx.stop_propagation();
                         }
                     }
                     _ => {}
                 }
             }))
+            .context_menu(move |mut menu, _, cx| {
+                let target = menu_entity.update(cx, |this, cx| this.take_menu_target(cx));
+                let Some(target) = target else {
+                    return menu;
+                };
+                let header = match target.pid {
+                    Some(pid) => format!("{} (PID {pid})", target.name),
+                    None => target.name.clone(),
+                };
+                let e_detail = menu_entity.clone();
+                let e_filter = menu_entity.clone();
+                let name_copy = target.name.clone();
+                let name_filter = target.name.clone();
+                let exe_copy = target.exe.clone();
+                let cmd_copy = target.cmd.clone();
+                let proc_key = target.proc_key.clone();
+                let pid = target.pid;
+                menu = menu
+                    .item(PopupMenuItem::label(header))
+                    .separator()
+                    .item(
+                        PopupMenuItem::new(t("View details"))
+                            .disabled(proc_key.is_none())
+                            .on_click(move |_, _, cx| {
+                                if let Some(key) = &proc_key {
+                                    e_detail.update(cx, |this, cx| {
+                                        let live = this.store.read(cx).snap.clone();
+                                        let source = this.current_source(
+                                            live.as_ref().map(|s| s.processes.as_slice()),
+                                        );
+                                        if resolve_proc(source, key).is_some() {
+                                            this.selected = Some(key.clone());
+                                            this.selected_row_key = Some(key.pid.to_string());
+                                        }
+                                        cx.notify();
+                                    });
+                                }
+                            }),
+                    )
+                    .item(PopupMenuItem::new(t("Filter by this name")).on_click(
+                        move |_, window, cx| {
+                            let name = name_filter.clone();
+                            e_filter.update(cx, |this, cx| {
+                                this.set_filter(name, window, cx);
+                            });
+                        },
+                    ))
+                    .separator()
+                    .item(
+                        PopupMenuItem::new(t("Copy name")).on_click(move |_, _, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(name_copy.clone()));
+                        }),
+                    )
+                    .item(
+                        PopupMenuItem::new(t("Copy PID"))
+                            .disabled(pid.is_none())
+                            .on_click(move |_, _, cx| {
+                                if let Some(pid) = pid {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(
+                                        pid.to_string(),
+                                    ));
+                                }
+                            }),
+                    )
+                    .item(
+                        PopupMenuItem::new(t("Copy path"))
+                            .disabled(pid.is_none() || exe_copy.is_none())
+                            .on_click(move |_, _, cx| {
+                                if let Some(exe) = &exe_copy {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(exe.clone()));
+                                }
+                            }),
+                    )
+                    .item(
+                        PopupMenuItem::new(t("Copy command line"))
+                            .disabled(cmd_copy.is_none())
+                            .on_click(move |_, _, cx| {
+                                if let Some(cmd) = &cmd_copy {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(cmd.clone()));
+                                }
+                            }),
+                    );
+                menu
+            })
             .child(header)
             .child(div().flex_1().min_h_0().child(if row_count == 0 {
                 div()
@@ -1147,11 +1399,8 @@ impl Render for Processes {
                 .children(detail)
         };
 
-        let hint = if self.mode == Mode::ByName {
-            Some(t("Turn off grouping to see one process's details."))
-        } else {
-            None
-        };
+        let hint = (self.mode == Mode::ByName)
+            .then(|| t("Turn off grouping to see one process's details."));
 
         div()
             .flex()
@@ -1171,10 +1420,20 @@ impl Render for Processes {
 #[cfg(test)]
 mod tests {
     use super::{
-        Mode, compute_rows, format_epoch, hidden_from_names, hidden_to_names, responsive_visible,
+        Mode, ProcKey, compute_rows, effective_sort, format_epoch, hidden_from_names,
+        hidden_to_names, prune_collapsed, resolve_proc, responsive_visible,
     };
-    use std::collections::HashSet;
-    use sysvane_ui_logic::table::{Col, Sort};
+    use std::collections::{HashMap, HashSet};
+    use std::rc::Rc;
+    use sysvane_ui_logic::table::{self, Col, Sort};
+
+    fn make_proc(pid: u32, start: Option<u64>, name: &str) -> sysvane_wire::Proc {
+        let mut p = sysvane_wire::sample().processes[0].clone();
+        p.pid = pid;
+        p.start = start;
+        p.name = name.into();
+        p
+    }
 
     #[test]
     fn round_trips_hidden_columns_and_skips_locked_or_unknown() {
@@ -1191,9 +1450,51 @@ mod tests {
     }
 
     #[test]
-    fn formats_epoch_timestamps() {
-        assert_eq!(format_epoch(0), "1970-01-01 00:00:00 UTC");
-        assert_eq!(format_epoch(1_700_000_000), "2023-11-14 22:13:20 UTC");
+    fn formats_local_time_without_utc_suffix() {
+        let text = format_epoch(1_700_000_000);
+        assert!(!text.contains("UTC"), "got {text}");
+        assert_eq!(text.len(), "2023-11-15 05:13:20".len());
+    }
+
+    #[test]
+    fn proc_key_rejects_reused_pid_and_prunes_collapsed() {
+        let old = make_proc(42, Some(100), "old.exe");
+        let reused = make_proc(42, Some(200), "new.exe");
+        let key = ProcKey::of(&old);
+        assert!(resolve_proc(std::slice::from_ref(&old), &key).is_some());
+        assert!(resolve_proc(std::slice::from_ref(&reused), &key).is_none());
+
+        let mut meta = HashMap::from([(42u32, key)]);
+        let mut collapsed = Rc::new(HashSet::from([42u32]));
+        prune_collapsed(&[reused], &mut meta, &mut collapsed);
+        assert!(meta.is_empty());
+        assert!(collapsed.is_empty());
+    }
+
+    #[test]
+    fn parent_lookup_reuses_table_parent_of() {
+        let mut child = make_proc(50, Some(100), "child.exe");
+        child.ppid = Some(10);
+        let reused_parent = make_proc(10, Some(200), "new-parent.exe");
+        let by_pid: HashMap<u32, &sysvane_wire::Proc> =
+            [(10, &reused_parent), (50, &child)].into_iter().collect();
+        assert!(table::parent_of(&child, &by_pid).is_none());
+    }
+
+    #[test]
+    fn effective_sort_falls_back_when_column_hidden_by_width() {
+        let sort = Sort {
+            col: Col::Pid,
+            desc: false,
+        };
+        assert_eq!(
+            effective_sort(sort, &[Col::Name, Col::Cpu, Col::Mem]).col,
+            Col::Cpu
+        );
+        assert_eq!(
+            effective_sort(sort, &[Col::Name, Col::Cpu, Col::Mem, Col::Pid]),
+            sort
+        );
     }
 
     #[test]
@@ -1210,15 +1511,16 @@ mod tests {
 
     #[test]
     fn keeps_row_order_stable_until_sort_or_filter_changes() {
-        let base = sysvane_wire::sample().processes[0].clone();
-        let make = |pid: u32, name: &str, cpu: f32| sysvane_wire::Proc {
-            pid,
-            name: name.into(),
-            cpu,
-            ..base.clone()
-        };
-        let tick1 = [make(1, "a.exe", 50.), make(2, "b.exe", 10.)];
-        let tick2 = [make(1, "a.exe", 5.), make(2, "b.exe", 90.)];
+        let tick1 = [
+            make_proc(1, Some(1), "a.exe"),
+            make_proc(2, Some(1), "b.exe"),
+        ];
+        let mut tick1 = tick1;
+        tick1[0].cpu = 50.;
+        tick1[1].cpu = 10.;
+        let mut tick2 = tick1.clone();
+        tick2[0].cpu = 5.;
+        tick2[1].cpu = 90.;
         let sort = Sort {
             col: Col::Cpu,
             desc: true,
@@ -1237,7 +1539,6 @@ mod tests {
             first.iter().map(|r| r.key.as_str()).collect::<Vec<_>>(),
             ["1", "2"]
         );
-        // Same sort & filter: values update, positions stay stable.
         let second = compute_rows(
             &tick2,
             "",
@@ -1252,7 +1553,6 @@ mod tests {
             ["1", "2"]
         );
         assert_eq!(second[1].cpu, 90.);
-        // Clearing sig forces a fresh sort: now PID 2 leads.
         sig.clear();
         let resorted = compute_rows(
             &tick2,
@@ -1271,14 +1571,12 @@ mod tests {
 
     #[test]
     fn handles_500_rows_with_unique_row_keys() {
-        let base = sysvane_wire::sample().processes[0].clone();
         let list: Vec<sysvane_wire::Proc> = (0..500u32)
-            .map(|i| sysvane_wire::Proc {
-                pid: 1000 + i,
-                name: format!("proc-{}.exe", i % 25),
-                cpu: (i % 97) as f32 * 0.5,
-                mem: u64::from(500 - i) << 20,
-                ..base.clone()
+            .map(|i| {
+                let mut p = make_proc(1000 + i, Some(1), &format!("proc-{}.exe", i % 25));
+                p.cpu = (i % 97) as f32 * 0.5;
+                p.mem = u64::from(500 - i) << 20;
+                p
             })
             .collect();
         let sort = Sort {
