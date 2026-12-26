@@ -1,7 +1,8 @@
 //! A stand-in core for UI work: serves made-up snapshots on the data pipe. Reads no hardware.
-//! `cargo run -p sysvane-gpui --example fake_core [-- --protocol 999] [--no-admin] [--delay-ms N]`
+//! `cargo run -p sysvane-gpui --example fake_core [-- --protocol 999] [--no-admin] [--bare] [--delay-ms N]`
 //! Commands it receives are printed and applied sequentially in memory; nothing touches real devices.
-//! It refuses to start while a real core owns the pipe.
+//! It refuses to start while a real core owns the pipe: set `SYSVANE_TEST_PIPE=name` for it and for
+//! a debug UI to use another pair.
 //! It has no window: redirect its output to read the commands, and stop it by its process.
 #![windows_subsystem = "windows"]
 
@@ -650,11 +651,14 @@ fn main() {
         .and_then(|i| args.get(i + 1)?.parse().ok())
         .unwrap_or(PROTOCOL);
     let admin = !args.iter().any(|a| a == "--no-admin");
+    // No battery, lighting or fans: what a machine without those drivers reports.
+    let bare = args.iter().any(|a| a == "--bare");
     let delay_ms: u64 = args
         .iter()
         .position(|a| a == "--delay-ms")
         .and_then(|i| args.get(i + 1)?.parse().ok())
         .unwrap_or(0);
+    let (data_pipe, command_pipe) = ui_pipes();
     let state = Arc::new(Mutex::new(FakeState::default()));
     // Single sequential worker thread so `--delay-ms` preserves command order like the real core.
     let (cmd_tx, cmd_rx) = mpsc::channel::<Command>();
@@ -671,7 +675,7 @@ fn main() {
     std::thread::spawn(move || {
         let mut first = FILE_FLAG_FIRST_PIPE_INSTANCE;
         loop {
-            if let Some(pipe) = accept(COMMAND_PIPE_NAME, PIPE_ACCESS_INBOUND | first) {
+            if let Some(pipe) = accept(&command_pipe, PIPE_ACCESS_INBOUND | first) {
                 let tx = cmd_tx.clone();
                 // One thread for each client, as the core does.
                 std::thread::spawn(move || {
@@ -688,7 +692,7 @@ fn main() {
     });
     let mut first = FILE_FLAG_FIRST_PIPE_INSTANCE;
     loop {
-        let client = accept(PIPE_NAME, PIPE_ACCESS_OUTBOUND | first);
+        let client = accept(&data_pipe, PIPE_ACCESS_OUTBOUND | first);
         first = 0;
         if let Some(mut pipe) = client {
             let st = Arc::clone(&state);
@@ -700,6 +704,11 @@ fn main() {
                     };
                     s.protocol = protocol;
                     s.host.admin = admin;
+                    if bare {
+                        s.batteries.clear();
+                        s.devices
+                            .retain(|d| !matches!(d.id, DeviceId::Rgb | DeviceId::Fan(_)));
+                    }
                     if !admin {
                         // The CPU sensors need administrator rights.
                         s.temps.retain(|t| t.kind == TempKind::Sensor);
