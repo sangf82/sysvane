@@ -1,13 +1,14 @@
 //! Fan monitoring and control page. Motherboard headers are read-only whenever
 //! `FanHeader::write_denied_reason` is set; only headers the core explicitly permits show controls.
 
-use super::{PageId, follow};
+use super::PageId;
+use super::rgb::{labeled_panel, selected_aria};
 use crate::i18n::{t, tf};
 use crate::store::Store;
 use crate::theme::strong_border;
 use crate::widgets::{HeldSlider, Scroll, SliderSpec, bar, error_line, muted, panel, row, said};
 use gpui_kit::component::button::{Button, ButtonVariants};
-use gpui_kit::component::{ActiveTheme, Disableable, Sizable};
+use gpui_kit::component::{ActiveTheme, Disableable, Selectable, Sizable};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use std::collections::HashMap;
@@ -81,6 +82,23 @@ fn find_header(snap: &Snapshot, device: &DeviceId, header_id: u8) -> Option<FanH
 
 fn clamp_duty(duty: u8, min_duty: u8) -> u8 {
     duty.clamp(min_duty.min(100), 100)
+}
+
+/// `ControlId::FanMode` applies to the whole controller chip: only allow switching to `Manual`
+/// when every header on the chip is writable, not a pump, and has a known mode.
+fn can_manual_chip(headers: &[FanHeader]) -> bool {
+    !headers.is_empty()
+        && headers
+            .iter()
+            .all(|h| h.write_denied_reason.is_none() && h.kind != FanKind::Pump && h.mode.is_some())
+}
+
+fn chip_mode(headers: &[FanHeader]) -> Option<FanMode> {
+    let first = headers.first()?.mode?;
+    headers
+        .iter()
+        .all(|h| h.mode == Some(first))
+        .then_some(first)
 }
 
 fn curve_canvas(curve: &[FanCurvePoint], min_duty: u8, cx: &App) -> impl IntoElement {
@@ -160,8 +178,8 @@ fn curve_canvas(curve: &[FanCurvePoint], min_duty: u8, cx: &App) -> impl IntoEle
 struct FanPage {
     store: Entity<Store>,
     scroll: Scroll,
-    /// Sliders only exist for headers whose `write_denied_reason` is `None`.
-    sliders: HashMap<(u8, u8), Entity<HeldSlider>>,
+    /// `(min_duty_pct, slider)` only for headers whose `write_denied_reason` is `None` and `duty_pct` is known.
+    sliders: HashMap<(u8, u8), (u8, Entity<HeldSlider>)>,
     errors: HashMap<u8, String>,
 }
 
@@ -180,6 +198,7 @@ impl FanPage {
         if let Some(snap) = store.read(cx).snap.clone() {
             page.sync_sliders(&snap, window, cx);
         }
+        // Single observer (no duplicate `follow`).
         let store_obs = store.clone();
         cx.observe_in(&store, window, move |this, _, window, cx| {
             let state = store_obs.read(cx);
@@ -192,7 +211,6 @@ impl FanPage {
             cx.notify();
         })
         .detach();
-        follow(&store, PageId::Fan, cx, |_, _, _| {});
         page
     }
 
@@ -203,17 +221,26 @@ impl FanPage {
                 continue;
             };
             for h in &dev.fans {
-                if h.write_denied_reason.is_some() {
+                if h.write_denied_reason.is_some()
+                    || h.kind == FanKind::Pump
+                    || h.mode.is_none()
+                    || h.duty_pct.is_none()
+                {
                     continue;
                 }
                 let key = (chip, h.id);
                 alive.push(key);
-                self.sliders.entry(key).or_insert_with(|| {
+                let min_u8 = h.min_duty_pct.min(100);
+                let needs_new = self
+                    .sliders
+                    .get(&key)
+                    .is_none_or(|(cached_min, _)| *cached_min != min_u8);
+                if needs_new {
                     let store = self.store.clone();
-                    let min = i64::from(h.min_duty_pct.min(100));
+                    let min = i64::from(min_u8);
                     let id = h.id;
                     let dev_id = DeviceId::Fan(chip);
-                    cx.new(|cx| {
+                    let entity = cx.new(|cx| {
                         HeldSlider::new(
                             store,
                             SliderSpec {
@@ -234,8 +261,9 @@ impl FanPage {
                             window,
                             cx,
                         )
-                    })
-                });
+                    });
+                    self.sliders.insert(key, (min_u8, entity));
+                }
             }
         }
         self.sliders.retain(|k, _| alive.contains(k));
@@ -264,13 +292,7 @@ impl FanPage {
         cx.notify();
     }
 
-    fn render_header(
-        &self,
-        chip: u8,
-        header: &FanHeader,
-        online: bool,
-        cx: &mut Context<Self>,
-    ) -> Stateful<Div> {
+    fn render_header(&self, chip: u8, header: &FanHeader, cx: &mut Context<Self>) -> Stateful<Div> {
         let writable = header.write_denied_reason.is_none();
         let duty = header.duty_pct.map(f64::from);
         let summary = format!(
@@ -285,7 +307,7 @@ impl FanPage {
         } else {
             t("Read-only")
         };
-        let slider = self.sliders.get(&(chip, header.id)).cloned();
+        let slider = self.sliders.get(&(chip, header.id)).map(|(_, s)| s.clone());
         let curve_summary = header
             .curve
             .iter()
@@ -293,182 +315,152 @@ impl FanPage {
             .collect::<Vec<_>>()
             .join(" · ");
 
-        panel(format!("fan-{chip}-{}-{}", header.id, header.name), cx)
+        labeled_panel(
+            SharedString::from(format!("fan-{chip}-{}", header.id)),
+            header.name.clone(),
+            cx,
+        )
+        .child(
+            row(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .font_weight(FontWeight::MEDIUM)
+                            .truncate()
+                            .child(header.name.clone()),
+                    )
+                    .child(muted(kind_label(header.kind), cx)),
+                div()
+                    .id(SharedString::from(format!(
+                        "fan-badge-{chip}-{}",
+                        header.id
+                    )))
+                    .role(Role::Status)
+                    .aria_label(badge_label)
+                    .px_2()
+                    .py_0p5()
+                    .rounded(cx.theme().radius)
+                    .bg(cx.theme().muted)
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(badge_label),
+            )
+            .flex_wrap(),
+        )
+        .child(
+            said(
+                SharedString::from(format!("fan-reading-{chip}-{}", header.id)),
+                summary,
+            )
+            .flex()
+            .flex_wrap()
+            .gap_4()
             .child(
-                row(
+                div().flex().flex_col().child(muted(t("Speed"), cx)).child(
                     div()
-                        .flex()
-                        .flex_wrap()
-                        .items_center()
-                        .gap_2()
-                        .min_w_0()
-                        .child(
-                            div()
-                                .font_weight(FontWeight::MEDIUM)
-                                .truncate()
-                                .child(header.name.clone()),
-                        )
-                        .child(muted(kind_label(header.kind), cx)),
-                    div()
-                        .id(SharedString::from(format!(
-                            "fan-badge-{chip}-{}",
-                            header.id
-                        )))
-                        .role(Role::Status)
-                        .aria_label(badge_label)
-                        .px_2()
-                        .py_0p5()
-                        .rounded(cx.theme().radius)
-                        .bg(cx.theme().muted)
-                        .text_xs()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(badge_label),
-                )
-                .flex_wrap(),
+                        .text_size(px(20.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .child(rpm_text(header.rpm)),
+                ),
             )
             .child(
+                div().flex().flex_col().child(muted(t("Duty"), cx)).child(
+                    div()
+                        .text_size(px(20.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .child(duty_text(header.duty_pct)),
+                ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .child(muted(t("Mode"), cx))
+                    .child(div().text_sm().child(mode_label(header.mode))),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .child(muted(t("Sensor"), cx))
+                    .child(div().text_sm().child(temp_source_label(header.temp_source))),
+            )
+            .when(header.profile.is_some(), |d| {
+                d.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .child(muted(t("Profile"), cx))
+                        .child(div().text_sm().child(profile_label(header.profile))),
+                )
+            }),
+        )
+        .when_some(duty, |d, v| d.child(bar(v, cx.theme().primary, cx)))
+        .when(header.min_duty_pct > 0, |d| {
+            d.child(muted(
+                tf(
+                    "Minimum duty: {n}%",
+                    &[("n", &header.min_duty_pct.to_string())],
+                ),
+                cx,
+            ))
+        })
+        .when_some(header.write_denied_reason.clone(), |d, reason| {
+            d.child(
                 said(
-                    SharedString::from(format!("fan-reading-{chip}-{}", header.id)),
-                    summary,
+                    SharedString::from(format!("fan-readonly-{chip}-{}", header.id)),
+                    reason.clone(),
                 )
-                .flex()
-                .flex_wrap()
-                .gap_4()
-                .child(
-                    div().flex().flex_col().child(muted(t("Speed"), cx)).child(
-                        div()
-                            .text_size(px(20.))
-                            .font_weight(FontWeight::MEDIUM)
-                            .child(rpm_text(header.rpm)),
-                    ),
-                )
-                .child(
-                    div().flex().flex_col().child(muted(t("Duty"), cx)).child(
-                        div()
-                            .text_size(px(20.))
-                            .font_weight(FontWeight::MEDIUM)
-                            .child(duty_text(header.duty_pct)),
-                    ),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .child(muted(t("Mode"), cx))
-                        .child(div().text_sm().child(mode_label(header.mode))),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .child(muted(t("Sensor"), cx))
-                        .child(div().text_sm().child(temp_source_label(header.temp_source))),
-                )
-                .when(header.profile.is_some(), |d| {
-                    d.child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .child(muted(t("Profile"), cx))
-                            .child(div().text_sm().child(profile_label(header.profile))),
-                    )
-                }),
+                .child(muted(reason, cx)),
             )
-            .when_some(duty, |d, v| d.child(bar(v, cx.theme().primary, cx)))
-            .when(header.min_duty_pct > 0, |d| {
-                d.child(muted(
-                    tf(
-                        "Minimum duty: {n}%",
-                        &[("n", &header.min_duty_pct.to_string())],
-                    ),
-                    cx,
-                ))
-            })
-            .when_some(header.write_denied_reason.clone(), |d, reason| {
-                d.child(
-                    said(
-                        SharedString::from(format!("fan-readonly-{chip}-{}", header.id)),
-                        reason.clone(),
-                    )
-                    .child(muted(reason, cx)),
-                )
-            })
-            .when(writable, |d| {
-                let is_manual = header.mode == Some(FanMode::Manual);
-                d.child(
+        })
+        .when(
+            writable && header.kind != FanKind::Pump && header.mode == Some(FanMode::Manual),
+            |d| match slider {
+                Some(sl) => d.child(
                     div()
-                        .flex()
-                        .flex_wrap()
-                        .items_center()
-                        .gap_2()
-                        .child(muted(t("Mode"), cx))
-                        .child({
-                            let b = Button::new(SharedString::from(format!(
-                                "fan-mode-bios-{chip}-{}",
-                                header.id
-                            )))
-                            .xsmall()
-                            .disabled(!online)
-                            .accessibility_label(t("BIOS"))
-                            .label(t("BIOS"))
-                            .on_click(cx.listener(
-                                move |this, _, _, cx| {
-                                    this.set_mode(chip, FanMode::Bios, cx);
-                                },
-                            ));
-                            if header.mode == Some(FanMode::Bios) {
-                                b.primary()
-                            } else {
-                                b.ghost()
-                            }
-                        })
-                        .child({
-                            let b = Button::new(SharedString::from(format!(
-                                "fan-mode-manual-{chip}-{}",
-                                header.id
-                            )))
-                            .xsmall()
-                            .disabled(!online)
-                            .accessibility_label(t("Manual"))
-                            .label(t("Manual"))
-                            .on_click(cx.listener(
-                                move |this, _, _, cx| {
-                                    this.set_mode(chip, FanMode::Manual, cx);
-                                },
-                            ));
-                            if is_manual { b.primary() } else { b.ghost() }
-                        }),
-                )
-                .when(is_manual, |d| d.children(slider))
-            })
-            .when(!header.curve.is_empty(), |d| {
-                d.child(
-                    div()
-                        .id(SharedString::from(format!(
-                            "fan-curve-{chip}-{}",
-                            header.id
-                        )))
-                        .role(Role::Image)
-                        .aria_label(tf("Fan curve: {points}", &[("points", &curve_summary)]))
                         .flex()
                         .flex_col()
                         .gap_1()
-                        .child(row(muted(t("Fan curve"), cx), muted("100%", cx)))
-                        .child(
-                            div()
-                                .relative()
-                                .h(px(96.))
-                                .w_full()
-                                .border_1()
-                                .border_color(strong_border(cx))
-                                .rounded(cx.theme().radius)
-                                .overflow_hidden()
-                                .child(curve_canvas(&header.curve, header.min_duty_pct, cx)),
-                        )
-                        .child(row(muted("20 °C", cx), muted("100 °C", cx)))
-                        .child(muted(curve_summary, cx)),
-                )
-            })
+                        .child(muted("%", cx))
+                        .child(sl),
+                ),
+                None => d.child(muted(t("Manual duty unavailable"), cx)),
+            },
+        )
+        .when(!header.curve.is_empty(), |d| {
+            d.child(
+                div()
+                    .id(SharedString::from(format!(
+                        "fan-curve-{chip}-{}",
+                        header.id
+                    )))
+                    .role(Role::Image)
+                    .aria_label(tf("Fan curve: {points}", &[("points", &curve_summary)]))
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(row(muted(t("Fan curve"), cx), muted("100%", cx)))
+                    .child(
+                        div()
+                            .relative()
+                            .h(px(96.))
+                            .w_full()
+                            .border_1()
+                            .border_color(strong_border(cx))
+                            .rounded(cx.theme().radius)
+                            .overflow_hidden()
+                            .child(curve_canvas(&header.curve, header.min_duty_pct, cx)),
+                    )
+                    .child(row(muted("20 °C", cx), muted("100 °C", cx)))
+                    .child(muted(curve_summary, cx)),
+            )
+        })
     }
 }
 
@@ -500,8 +492,74 @@ impl Render for FanPage {
             let header_cards: Vec<_> = dev
                 .fans
                 .iter()
-                .map(|h| self.render_header(chip, h, online, cx))
+                .map(|h| self.render_header(chip, h, cx))
                 .collect();
+            let any_writable = dev.fans.iter().any(|h| h.write_denied_reason.is_none());
+            let allow_manual = can_manual_chip(&dev.fans);
+            let mode = chip_mode(&dev.fans);
+            let mode_bar = any_writable.then(|| {
+                let is_bios = mode == Some(FanMode::Bios);
+                let is_manual = mode == Some(FanMode::Manual);
+                labeled_panel(
+                    SharedString::from(format!("fan-chip-mode-{chip}")),
+                    t("Controller mode"),
+                    cx,
+                )
+                .child(
+                    row(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_0p5()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .child(t("Controller mode")),
+                            )
+                            .child(muted(t("Mode applies to all headers on this controller."), cx)),
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child({
+                                let b = Button::new(SharedString::from(format!(
+                                    "fan-mode-bios-{chip}"
+                                )))
+                                .xsmall()
+                                .disabled(!online)
+                                .selected(is_bios)
+                                .accessibility_label(selected_aria(t("BIOS"), is_bios))
+                                .label(t("BIOS"))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.set_mode(chip, FanMode::Bios, cx);
+                                }));
+                                if is_bios { b.primary() } else { b.ghost() }
+                            })
+                            .child({
+                                let b = Button::new(SharedString::from(format!(
+                                    "fan-mode-manual-{chip}"
+                                )))
+                                .xsmall()
+                                .disabled(!online || !allow_manual)
+                                .selected(is_manual)
+                                .accessibility_label(selected_aria(t("Manual"), is_manual))
+                                .label(t("Manual"))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.set_mode(chip, FanMode::Manual, cx);
+                                }));
+                                if is_manual { b.primary() } else { b.ghost() }
+                            }),
+                    )
+                    .flex_wrap(),
+                )
+                .when(!allow_manual, |el| {
+                    el.child(muted(
+                        t("Manual mode is disabled because this controller has read-only, pump, or unknown-mode headers."),
+                        cx,
+                    ))
+                })
+            });
             let err = self
                 .errors
                 .get(&chip)
@@ -527,6 +585,7 @@ impl Render for FanPage {
                             )
                             .when_some(dev.model.clone(), |d, m| d.child(muted(m, cx))),
                     )
+                    .children(mode_bar)
                     .when(header_cards.is_empty(), |d| {
                         d.child(muted(t("No fan headers reported."), cx))
                     })
@@ -610,5 +669,40 @@ mod tests {
         assert_eq!(clamp_duty(120, 40), 100);
         assert_eq!(clamp_duty(65, 40), 65);
         assert_eq!(clamp_duty(50, 120), 100);
+    }
+
+    #[test]
+    fn blocks_chip_manual_mode_when_pump_readonly_or_unknown() {
+        use super::can_manual_chip;
+        use sysvane_wire::{FanHeader, FanKind, FanMode, FanTempSource};
+        let base = |kind, mode, deny: Option<&str>| FanHeader {
+            id: 0,
+            name: "F".into(),
+            kind,
+            rpm: Some(1000),
+            duty_pct: Some(50),
+            mode,
+            temp_source: FanTempSource::Cpu,
+            min_duty_pct: 20,
+            profile: None,
+            curve: vec![],
+            write_denied_reason: deny.map(str::to_string),
+        };
+        assert!(!can_manual_chip(&[]));
+        assert!(can_manual_chip(&[base(
+            FanKind::ChassisFan,
+            Some(FanMode::Bios),
+            None
+        )]));
+        assert!(!can_manual_chip(&[base(
+            FanKind::Pump,
+            Some(FanMode::Bios),
+            None
+        )]));
+        assert!(!can_manual_chip(&[base(FanKind::ChassisFan, None, None)]));
+        assert!(!can_manual_chip(&[
+            base(FanKind::ChassisFan, Some(FanMode::Bios), None),
+            base(FanKind::CpuFan, Some(FanMode::Bios), Some("ro")),
+        ]));
     }
 }
