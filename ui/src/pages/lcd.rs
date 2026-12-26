@@ -19,22 +19,201 @@ use gpui_kit::component::{ActiveTheme, Disableable, Sizable};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use std::collections::HashMap;
-use std::path::PathBuf;
-use std::sync::Arc;
-use std::time::Duration;
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use sysvane_wire::{ControlId, ControlValue, Device, DeviceId, DeviceStatus, LcdCard, Snapshot};
 
 // The panel is 1600×720; the core's preview stacks two 800×360 pictures (shown on top, bare below).
 const PANEL_W: f32 = 1600.;
 const PANEL_H: f32 = 720.;
+const PANEL_W_U32: u32 = 1600;
+const PANEL_H_U32: u32 = 720;
 const MAX_WIDTH: f32 = 960.;
 const MAX_PREVIEW_BYTES: u64 = 512 * 1024;
 const MAX_IMAGE_BYTES: u64 = 8 * 1024 * 1024;
+const MAX_IMAGE_DIM: u32 = 8192;
+const MAX_IMAGE_PIXELS: u64 = 36_000_000;
+const MAX_DECODE_ALLOC: u64 = 256 * 1024 * 1024;
+const JPEG_QUALITY: u8 = 92;
 const MIN_SIZE: i64 = 8;
 const MAX_SIZE: i64 = 400;
 const MAX_CAROUSEL: usize = 16;
 const LEASE_RENEW: Duration = Duration::from_secs(4);
 const PREVIEW_POLL: Duration = Duration::from_millis(200);
+
+static STAGED_BG: Mutex<Option<PathBuf>> = Mutex::new(None);
+
+fn cleanup_staged_bg() {
+    if let Ok(mut guard) = STAGED_BG.lock()
+        && let Some(prev) = guard.take()
+    {
+        let _ = std::fs::remove_file(prev);
+    }
+}
+
+/// Source and destination rectangles (in pixels) for the visible overlap between a placed image
+/// and the 1600×720 panel frame.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct CropRect {
+    sx: u32,
+    sy: u32,
+    sw: u32,
+    sh: u32,
+    dx: u32,
+    dy: u32,
+    dw: u32,
+    dh: u32,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+struct BgPlacement {
+    scale: f32,
+    dest_x: f32,
+    dest_y: f32,
+    drawn_w: f32,
+    drawn_h: f32,
+}
+
+fn bg_placement(
+    src_w: u32,
+    src_h: u32,
+    cover: bool,
+    zoom: f32,
+    panel_dx: f32,
+    panel_dy: f32,
+) -> BgPlacement {
+    let sw = src_w.max(1) as f32;
+    let sh = src_h.max(1) as f32;
+    let base = if cover {
+        (PANEL_W / sw).max(PANEL_H / sh)
+    } else {
+        (PANEL_W / sw).min(PANEL_H / sh)
+    };
+    let scale = base * zoom.clamp(0.25, 4.0);
+    let drawn_w = sw * scale;
+    let drawn_h = sh * scale;
+    let dest_x = (PANEL_W - drawn_w) / 2.0 + panel_dx;
+    let dest_y = (PANEL_H - drawn_h) / 2.0 + panel_dy;
+    BgPlacement {
+        scale,
+        dest_x,
+        dest_y,
+        drawn_w,
+        drawn_h,
+    }
+}
+
+/// Computes which part of `(src_w, src_h)` lands inside `[0..1600, 0..720]`.
+/// Returns `None` when the image is dragged completely outside the frame.
+fn visible_region(src_w: u32, src_h: u32, p: BgPlacement) -> Option<CropRect> {
+    if src_w == 0 || src_h == 0 || p.scale <= 0.0 {
+        return None;
+    }
+    let left = p.dest_x.max(0.0);
+    let top = p.dest_y.max(0.0);
+    let right = (p.dest_x + p.drawn_w).min(PANEL_W);
+    let bottom = (p.dest_y + p.drawn_h).min(PANEL_H);
+    if right <= left || bottom <= top {
+        return None;
+    }
+    let sx = (((left - p.dest_x) / p.scale).floor() as i64).clamp(0, src_w as i64 - 1) as u32;
+    let sy = (((top - p.dest_y) / p.scale).floor() as i64).clamp(0, src_h as i64 - 1) as u32;
+    let sx_end =
+        (((right - p.dest_x) / p.scale).ceil() as i64).clamp(sx as i64 + 1, src_w as i64) as u32;
+    let sy_end =
+        (((bottom - p.dest_y) / p.scale).ceil() as i64).clamp(sy as i64 + 1, src_h as i64) as u32;
+    let dx = (left.floor() as i64).clamp(0, PANEL_W_U32 as i64 - 1) as u32;
+    let dy = (top.floor() as i64).clamp(0, PANEL_H_U32 as i64 - 1) as u32;
+    let dw = (right.ceil() as i64 - dx as i64).clamp(1, (PANEL_W_U32 - dx) as i64) as u32;
+    let dh = (bottom.ceil() as i64 - dy as i64).clamp(1, (PANEL_H_U32 - dy) as i64) as u32;
+    Some(CropRect {
+        sx,
+        sy,
+        sw: sx_end - sx,
+        sh: sy_end - sy,
+        dx,
+        dy,
+        dw,
+        dh,
+    })
+}
+
+fn check_image_bounds(path: &Path) -> Result<(u32, u32), String> {
+    let meta = std::fs::metadata(path).map_err(|e| e.to_string())?;
+    if meta.len() > MAX_IMAGE_BYTES {
+        return Err("Image is larger than 8 MB.".into());
+    }
+    let reader = image::ImageReader::open(path)
+        .map_err(|e| e.to_string())?
+        .with_guessed_format()
+        .map_err(|e| e.to_string())?;
+    let (w, h) = reader.into_dimensions().map_err(|e| e.to_string())?;
+    if w == 0 || h == 0 || w > MAX_IMAGE_DIM || h > MAX_IMAGE_DIM {
+        return Err(format!(
+            "Image dimensions {w}×{h} exceed the {MAX_IMAGE_DIM}×{MAX_IMAGE_DIM} limit."
+        ));
+    }
+    if u64::from(w) * u64::from(h) > MAX_IMAGE_PIXELS {
+        return Err("Image has too many pixels.".into());
+    }
+    Ok((w, h))
+}
+
+fn encode_and_stage_bg(
+    path: &Path,
+    cover: bool,
+    zoom: f32,
+    panel_dx: f32,
+    panel_dy: f32,
+) -> Result<String, String> {
+    let (src_w, src_h) = check_image_bounds(path)?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_IMAGE_DIM);
+    limits.max_image_height = Some(MAX_IMAGE_DIM);
+    limits.max_alloc = Some(MAX_DECODE_ALLOC);
+
+    let mut reader = image::ImageReader::open(path)
+        .map_err(|e| e.to_string())?
+        .with_guessed_format()
+        .map_err(|e| e.to_string())?;
+    reader.limits(limits);
+    let src = reader.decode().map_err(|e| e.to_string())?.into_rgb8();
+
+    let mut canvas = image::RgbImage::new(PANEL_W_U32, PANEL_H_U32);
+    let placement = bg_placement(src_w, src_h, cover, zoom, panel_dx, panel_dy);
+    if let Some(r) = visible_region(src_w, src_h, placement) {
+        let cropped = image::imageops::crop_imm(&src, r.sx, r.sy, r.sw, r.sh).to_image();
+        let resized =
+            image::imageops::resize(&cropped, r.dw, r.dh, image::imageops::FilterType::Triangle);
+        image::imageops::overlay(&mut canvas, &resized, i64::from(r.dx), i64::from(r.dy));
+    }
+
+    let mut jpeg = Vec::with_capacity(128 * 1024);
+    let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, JPEG_QUALITY);
+    encoder.encode_image(&canvas).map_err(|e| e.to_string())?;
+    if jpeg.len() as u64 > MAX_IMAGE_BYTES || !jpeg.starts_with(&[0xff, 0xd8, 0xff]) {
+        return Err("Encoded background image is invalid or larger than 8 MB.".into());
+    }
+
+    cleanup_staged_bg();
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let staged =
+        std::env::temp_dir().join(format!("sysvane-lcd-bg-{}-{nanos}.jpg", std::process::id()));
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&staged)
+        .map_err(|e| e.to_string())?;
+    file.write_all(&jpeg).map_err(|e| e.to_string())?;
+    if let Ok(mut guard) = STAGED_BG.lock() {
+        *guard = Some(staged.clone());
+    }
+    Ok(staged.to_string_lossy().into_owned())
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Tab {
@@ -83,10 +262,14 @@ impl SelectItem for Choice {
 
 struct BgFit {
     path: PathBuf,
+    src_w: u32,
+    src_h: u32,
     zoom: f32,
-    offset_x: f32,
-    offset_y: f32,
+    /// Pan offset in panel pixels (1600×720 space).
+    panel_dx: f32,
+    panel_dy: f32,
     cover: bool,
+    encoding: bool,
     slider: Entity<SliderState>,
     dragging: Option<Point<Pixels>>,
 }
@@ -629,48 +812,110 @@ impl LcdPage {
             let Some(path) = task.await else {
                 return;
             };
-            let len = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-            if len > MAX_IMAGE_BYTES {
+            if is_gif(&path) {
+                let len = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+                if len > MAX_IMAGE_BYTES {
+                    let _ = this.update(cx, |this, cx| {
+                        this.error = Some("Image is larger than 8 MB.".into());
+                        cx.notify();
+                    });
+                    return;
+                }
                 let _ = this.update(cx, |this, cx| {
-                    this.error = Some("Image is larger than 8 MB.".into());
-                    cx.notify();
-                });
-                return;
-            }
-            let _ = this.update_in(cx, |this, window, cx| {
-                if is_gif(&path) {
                     this.send(
                         ControlId::ImportBackground,
                         ControlValue::Text(path.to_string_lossy().into_owned()),
                         cx,
                     );
-                } else {
-                    let slider = cx.new(|_| {
-                        SliderState::new()
-                            .min(0.5)
-                            .max(3.0)
-                            .step(0.05)
-                            .default_value(1.0)
+                });
+                return;
+            }
+            let check_path = path.clone();
+            let bounds = cx
+                .background_executor()
+                .spawn(async move { check_image_bounds(&check_path) })
+                .await;
+            let (src_w, src_h) = match bounds {
+                Ok(dims) => dims,
+                Err(err) => {
+                    let _ = this.update(cx, |this, cx| {
+                        this.error = Some(err);
+                        cx.notify();
                     });
-                    cx.subscribe_in(&slider, window, |this, _, event: &SliderEvent, _, cx| {
-                        if let Some(fit) = &mut this.fitting {
-                            let v = match event {
-                                SliderEvent::Change(r) | SliderEvent::Release(r) => r.end(),
-                            };
-                            fit.zoom = v;
-                            cx.notify();
-                        }
-                    })
-                    .detach();
-                    this.fitting = Some(BgFit {
-                        path,
-                        zoom: 1.0,
-                        offset_x: 0.0,
-                        offset_y: 0.0,
-                        cover: true,
-                        slider,
-                        dragging: None,
-                    });
+                    return;
+                }
+            };
+            let _ = this.update_in(cx, |this, window, cx| {
+                let slider = cx.new(|_| {
+                    SliderState::new()
+                        .min(0.5)
+                        .max(4.0)
+                        .step(0.05)
+                        .default_value(1.0)
+                });
+                cx.subscribe_in(&slider, window, |this, _, event: &SliderEvent, _, cx| {
+                    if let Some(fit) = &mut this.fitting {
+                        let v = match event {
+                            SliderEvent::Change(r) | SliderEvent::Release(r) => r.end(),
+                        };
+                        fit.zoom = v;
+                        cx.notify();
+                    }
+                })
+                .detach();
+                this.fitting = Some(BgFit {
+                    path,
+                    src_w,
+                    src_h,
+                    zoom: 1.0,
+                    panel_dx: 0.0,
+                    panel_dy: 0.0,
+                    cover: true,
+                    encoding: false,
+                    slider,
+                    dragging: None,
+                });
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn apply_bg_fit(&mut self, cx: &mut Context<Self>) {
+        let Some(fit) = &mut self.fitting else {
+            return;
+        };
+        if fit.encoding {
+            return;
+        }
+        fit.encoding = true;
+        self.error = None;
+        let path = fit.path.clone();
+        let cover = fit.cover;
+        let zoom = fit.zoom;
+        let panel_dx = fit.panel_dx;
+        let panel_dy = fit.panel_dy;
+        cx.notify();
+
+        let encoded = cx
+            .background_executor()
+            .spawn(async move { encode_and_stage_bg(&path, cover, zoom, panel_dx, panel_dy) });
+        cx.spawn(async move |this, cx| {
+            let result = encoded.await;
+            let _ = this.update(cx, |this, cx| match result {
+                Ok(staged_path) => {
+                    this.fitting = None;
+                    this.send(
+                        ControlId::ImportBackground,
+                        ControlValue::Text(staged_path),
+                        cx,
+                    );
+                }
+                Err(err) => {
+                    if let Some(fit) = &mut this.fitting {
+                        fit.encoding = false;
+                    }
+                    this.error = Some(err);
                     cx.notify();
                 }
             });
@@ -681,15 +926,16 @@ impl LcdPage {
     fn render_bg_editor(&self, fit: &BgFit, online: bool, cx: &mut Context<Self>) -> Stateful<Div> {
         let w = self.preview_width.clamp(240., 680.);
         let h = preview_height(w);
-        let zoom = fit.zoom;
-        let ox = fit.offset_x;
-        let oy = fit.offset_y;
-        let object_fit = if fit.cover {
-            ObjectFit::Cover
-        } else {
-            ObjectFit::Contain
-        };
-        let path_for_send = fit.path.clone();
+        let k = w / PANEL_W;
+        let placement = bg_placement(
+            fit.src_w,
+            fit.src_h,
+            fit.cover,
+            fit.zoom,
+            fit.panel_dx,
+            fit.panel_dy,
+        );
+        let busy = fit.encoding;
 
         div()
             .id("lcd-bg-editor")
@@ -707,6 +953,7 @@ impl LcdPage {
                 div()
                     .id("lcd-bg-canvas")
                     .relative()
+                    .mx_auto()
                     .w(px(w))
                     .max_w_full()
                     .h(px(h))
@@ -719,17 +966,20 @@ impl LcdPage {
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|this, e: &MouseDownEvent, _, _| {
-                            if let Some(fit) = &mut this.fitting {
+                            if let Some(fit) = &mut this.fitting
+                                && !fit.encoding
+                            {
                                 fit.dragging = Some(e.position);
                             }
                         }),
                     )
-                    .on_mouse_move(cx.listener(|this, e: &MouseMoveEvent, _, cx| {
+                    .on_mouse_move(cx.listener(move |this, e: &MouseMoveEvent, _, cx| {
                         if let Some(fit) = &mut this.fitting
                             && let Some(prev) = fit.dragging
                         {
-                            fit.offset_x += f32::from(e.position.x - prev.x);
-                            fit.offset_y += f32::from(e.position.y - prev.y);
+                            let inv_k = PANEL_W / w.max(1.);
+                            fit.panel_dx += f32::from(e.position.x - prev.x) * inv_k;
+                            fit.panel_dy += f32::from(e.position.y - prev.y) * inv_k;
                             fit.dragging = Some(e.position);
                             cx.notify();
                         }
@@ -745,15 +995,11 @@ impl LcdPage {
                     .child(
                         div()
                             .absolute()
-                            .left(px(ox - (w * (zoom - 1.)) / 2.))
-                            .top(px(oy - (h * (zoom - 1.)) / 2.))
-                            .w(px(w * zoom))
-                            .h(px(h * zoom))
-                            .child(
-                                img(fit.path.clone())
-                                    .size_full()
-                                    .object_fit(object_fit),
-                            ),
+                            .left(px(placement.dest_x * k))
+                            .top(px(placement.dest_y * k))
+                            .w(px(placement.drawn_w * k))
+                            .h(px(placement.drawn_h * k))
+                            .child(img(fit.path.clone()).size_full().object_fit(ObjectFit::Fill)),
                     ),
             )
             .child(
@@ -763,18 +1009,25 @@ impl LcdPage {
                     .items_center()
                     .gap_2()
                     .child(muted(t("Zoom"), cx))
-                    .child(div().w(px(180.)).child(Slider::new(&fit.slider).accessibility_label(t("Zoom")).disabled(!online)))
+                    .child(
+                        div().w(px(180.)).child(
+                            Slider::new(&fit.slider)
+                                .accessibility_label(t("Zoom"))
+                                .disabled(!online || busy),
+                        ),
+                    )
                     .child(
                         Button::new("lcd-bg-fill")
                             .xsmall()
+                            .disabled(busy)
                             .accessibility_label(t("Fill"))
                             .label(t("Fill"))
                             .on_click(cx.listener(|this, _, window, cx| {
                                 if let Some(fit) = &mut this.fitting {
                                     fit.cover = true;
                                     fit.zoom = 1.0;
-                                    fit.offset_x = 0.0;
-                                    fit.offset_y = 0.0;
+                                    fit.panel_dx = 0.0;
+                                    fit.panel_dy = 0.0;
                                     fit.slider.update(cx, |s, cx| s.set_value(1.0, window, cx));
                                     cx.notify();
                                 }
@@ -783,14 +1036,15 @@ impl LcdPage {
                     .child(
                         Button::new("lcd-bg-fit")
                             .xsmall()
+                            .disabled(busy)
                             .accessibility_label(t("Fit"))
                             .label(t("Fit"))
                             .on_click(cx.listener(|this, _, window, cx| {
                                 if let Some(fit) = &mut this.fitting {
                                     fit.cover = false;
                                     fit.zoom = 1.0;
-                                    fit.offset_x = 0.0;
-                                    fit.offset_y = 0.0;
+                                    fit.panel_dx = 0.0;
+                                    fit.panel_dy = 0.0;
                                     fit.slider.update(cx, |s, cx| s.set_value(1.0, window, cx));
                                     cx.notify();
                                 }
@@ -807,22 +1061,15 @@ impl LcdPage {
                         Button::new("lcd-bg-use")
                             .primary()
                             .small()
-                            .disabled(!online)
+                            .disabled(!online || busy)
                             .accessibility_label(t("Use this image"))
                             .label(t("Use this image"))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                let p = path_for_send.to_string_lossy().into_owned();
-                                this.fitting = None;
-                                this.send(
-                                    ControlId::ImportBackground,
-                                    ControlValue::Text(p),
-                                    cx,
-                                );
-                            })),
+                            .on_click(cx.listener(|this, _, _, cx| this.apply_bg_fit(cx))),
                     )
                     .child(
                         Button::new("lcd-bg-cancel")
                             .small()
+                            .disabled(busy)
                             .accessibility_label(t("Cancel"))
                             .label(t("Cancel"))
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -980,6 +1227,7 @@ impl LcdPage {
                     .aria_label(t("LCD preview"))
                     .track_focus(&self.preview_focus)
                     .relative()
+                    .mx_auto()
                     .w(px(w))
                     .max_w_full()
                     .h(px(h))
@@ -1572,7 +1820,9 @@ impl Render for LcdPage {
 #[cfg(test)]
 mod tests {
     // Not `super::*`: GPUI exports its own `test` macro.
-    use super::{clamp_card_move, clamp_carousel_secs, is_gif};
+    use super::{
+        CropRect, bg_placement, clamp_card_move, clamp_carousel_secs, is_gif, visible_region,
+    };
     use std::path::Path;
     use sysvane_wire::LcdCard;
 
@@ -1601,5 +1851,60 @@ mod tests {
         assert_eq!(clamp_carousel_secs(9999), 3600);
         assert!(is_gif(Path::new("loop.GIF")));
         assert!(!is_gif(Path::new("bg.png")));
+    }
+
+    #[test]
+    fn computes_crop_region_for_fill_fit_pan_and_offscreen() {
+        // Fill a 1600×1600 square onto 1600×720: center vertical crop of 720 rows.
+        let fill = bg_placement(1600, 1600, true, 1.0, 0.0, 0.0);
+        assert_eq!(
+            visible_region(1600, 1600, fill),
+            Some(CropRect {
+                sx: 0,
+                sy: 440,
+                sw: 1600,
+                sh: 720,
+                dx: 0,
+                dy: 0,
+                dw: 1600,
+                dh: 720,
+            })
+        );
+
+        // Fit a 1600×1600 square onto 1600×720: 720×720 centered horizontally.
+        let fit = bg_placement(1600, 1600, false, 1.0, 0.0, 0.0);
+        assert_eq!(
+            visible_region(1600, 1600, fit),
+            Some(CropRect {
+                sx: 0,
+                sy: 0,
+                sw: 1600,
+                sh: 1600,
+                dx: 440,
+                dy: 0,
+                dw: 720,
+                dh: 720,
+            })
+        );
+
+        // Panned halfway off the left edge.
+        let panned = bg_placement(1600, 720, true, 1.0, -800.0, 0.0);
+        assert_eq!(
+            visible_region(1600, 720, panned),
+            Some(CropRect {
+                sx: 800,
+                sy: 0,
+                sw: 800,
+                sh: 720,
+                dx: 0,
+                dy: 0,
+                dw: 800,
+                dh: 720,
+            })
+        );
+
+        // Dragged completely outside the panel frame.
+        let away = bg_placement(1600, 720, true, 1.0, 5000.0, 0.0);
+        assert_eq!(visible_region(1600, 720, away), None);
     }
 }

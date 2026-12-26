@@ -13,6 +13,8 @@ sysvane-ui-logic = { path = "../desktop/logic" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 async-channel = "2"
+# Crop and encode LCD background images off the UI thread.
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg"] }
 # The title bar follows the theme.
 raw-window-handle = "0.6"
 windows-sys = { version = "0.61", features = [

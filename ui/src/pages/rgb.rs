@@ -47,10 +47,6 @@ const COLORLESS_MODES: [&str; 14] = [
 ];
 const BUSY_FALLBACK: Duration = Duration::from_millis(2200);
 const NOTICE_TTL: Duration = Duration::from_secs(3);
-// Passed via constants so `i18n::tests::every_key_has_a_translation`'s raw scanner does not stumble on `\\`.
-const OPENRGB_INSTALL_HINT: &str =
-    "Install OpenRGB 1.0 or later to C:\\Program Files\\OpenRGB\\, then press Scan devices.";
-const NO_PROFILES_HINT: &str = "No lighting profiles yet. Copy an .orp file exported from OpenRGB into %ProgramData%\\SysVane\\rgb\\profiles\\, then press Scan.";
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Scope {
@@ -1255,7 +1251,10 @@ impl Render for RgbPage {
                         d.child(muted(t("Take control above before scanning devices."), cx))
                     })
                     .when(devices.is_empty(), |d| {
-                        d.child(muted(t(OPENRGB_INSTALL_HINT), cx))
+                        d.child(muted(
+                            t("Install OpenRGB 1.0 or later to C:\\Program Files\\OpenRGB\\, then press Scan devices."),
+                            cx,
+                        ))
                     })
                     .children(cards)
                     .into_any_element()
@@ -1310,7 +1309,12 @@ impl Render for RgbPage {
                             .flex_wrap(),
                         )
                     })
-                    .when(!has_profiles, |d| d.child(muted(t(NO_PROFILES_HINT), cx)))
+                    .when(!has_profiles, |d| {
+                        d.child(muted(
+                            t("No lighting profiles yet. Copy an .orp file exported from OpenRGB into %ProgramData%\\SysVane\\rgb\\profiles\\, then press Scan."),
+                            cx,
+                        ))
+                    })
                     .child(
                         div()
                             .flex()

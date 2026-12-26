@@ -8190,6 +8190,7 @@ version = "0.0.6"
 dependencies = [
  "async-channel",
  "gpui-kit",
+ "image",
  "raw-window-handle",
  "serde",
  "serde_json",
