@@ -425,10 +425,10 @@ impl FanPage {
                 Some(sl) => d.child(
                     div()
                         .flex()
-                        .flex_col()
+                        .items_start()
                         .gap_1()
-                        .child(muted("%", cx))
-                        .child(sl),
+                        .child(div().flex_1().min_w_0().child(sl))
+                        .child(muted("%", cx)),
                 ),
                 None => d.child(muted(t("Manual duty unavailable"), cx)),
             },
