@@ -272,14 +272,29 @@ pub fn arrange(mut list: Vec<Row>, sort: Sort, previous: Option<&[String]>) -> V
     known
 }
 
-/// Parent of `p` among `by_pid`, if it is still running. Windows reuses PIDs, so a "parent" that
-/// started after its child is a different process and does not count.
-fn parent_of<'a>(p: &wire::Proc, by_pid: &HashMap<u32, &'a wire::Proc>) -> Option<&'a wire::Proc> {
+/// Shared PID-reuse guard: Windows reuses PIDs, so a "parent" started after its child does not count.
+fn valid_parent(child: &wire::Proc, parent: &wire::Proc) -> bool {
+    !matches!((parent.start, child.start), (Some(a), Some(b)) if a > b)
+}
+
+/// Parent of `p` among `by_pid`, if it is still running.
+pub fn parent_of<'a>(
+    p: &wire::Proc,
+    by_pid: &HashMap<u32, &'a wire::Proc>,
+) -> Option<&'a wire::Proc> {
     let ppid = p.ppid.filter(|&ppid| ppid != p.pid)?;
     by_pid
         .get(&ppid)
         .copied()
-        .filter(|parent| !matches!((parent.start, p.start), (Some(a), Some(b)) if a > b))
+        .filter(|parent| valid_parent(p, parent))
+}
+
+/// Allocation-free single lookup using the same PID-reuse rule as [`parent_of`].
+pub fn parent_of_in<'a>(p: &wire::Proc, source: &'a [wire::Proc]) -> Option<&'a wire::Proc> {
+    let ppid = p.ppid.filter(|&ppid| ppid != p.pid)?;
+    source
+        .iter()
+        .find(|parent| parent.pid == ppid && valid_parent(p, parent))
 }
 
 struct Walk<'a> {

@@ -90,10 +90,9 @@ pub fn record_in_place(history: &mut History, s: &wire::Snapshot) {
         push(key::core(i), f64::from(*v));
     }
     for d in &s.disks {
-        push(
-            key::disk(&d.mount, "act"),
-            d.active_pct.map_or(0.0, f64::from),
-        );
+        if let Some(act) = d.active_pct {
+            push(key::disk(&d.mount, "act"), f64::from(act));
+        }
         push(key::disk(&d.mount, "r"), d.read_bps as f64);
         push(key::disk(&d.mount, "w"), d.write_bps as f64);
     }
@@ -142,6 +141,7 @@ mod tests {
     #[test]
     fn gone_disks_and_adapters_are_pruned() {
         let mut s = wire::sample();
+        s.disks[0].active_pct = Some(10.0);
         let mut h = History::new();
         record_in_place(&mut h, &s);
         let all = h.len();
@@ -224,7 +224,7 @@ mod tests {
         }
         assert_eq!(h[&key::core(0)], [10.0]);
         assert_eq!(h[&key::core(1)], [40.0]);
-        assert_eq!(h[&disk_act], [0.0]);
+        assert!(!h.contains_key(&disk_act));
         assert_eq!(h[&disk_r], [100.0]);
         assert_eq!(h[&net_rx], [300.0]);
         assert_eq!(h[&key::gpu(0)], [55.0]);
@@ -241,7 +241,7 @@ mod tests {
         assert_eq!(h[key::CPU].len(), 2);
         assert_eq!(h[key::CPU_MHZ], [4200.0]);
         assert_eq!(h[key::CPU_TEMP], [65.0]);
-        assert_eq!(h[&disk_act], [0.0]);
+        assert!(!h.contains_key(&disk_act));
         assert_eq!(h[&key::gpu_temp(0)], [70.0]);
         assert_eq!(h[&key::gpu_power(0)], [150.0]);
     }

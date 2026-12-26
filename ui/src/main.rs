@@ -51,7 +51,7 @@ fn main() {
             let store = store::start(
                 scheme,
                 lang,
-                saved.hidden_columns.clone(),
+                saved.effective_hidden_columns(),
                 saved.dismissed_quarantined.clone(),
                 prefs_file.clone(),
                 cx,
