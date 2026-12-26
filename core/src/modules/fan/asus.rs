@@ -39,40 +39,41 @@ const VENDOR_HIGH: u16 = 0x804F;
 const VENDOR_LOW: u16 = 0x004F;
 const NUVOTON: u16 = 0x5CA3;
 const CHIP_ID: u16 = 0x0058;
-const NCT6799_CHIP_ID: u8 = 0xC1;
+// The tables below are indexed by the chip's channel (NCT6701D has seven).
 /// 13-bit tachometer count, high byte then low.
-const TACH: [u16; 6] = [0x4B0, 0x4B2, 0x4B4, 0x4B6, 0x4B8, 0x4BA];
-/// PWM output, 0..=255. The sixth depends on the chip, so it is separate.
-const DUTY: [u16; 5] = [0x001, 0x003, 0x011, 0x013, 0x015];
-const NCT6799_DUTY_6: u16 = 0xA09;
-const FAN_MODE: [u16; 6] = [0x102, 0x202, 0x302, 0x802, 0x902, 0xA02];
+const TACH: [u16; 7] = [0x4B0, 0x4B2, 0x4B4, 0x4B6, 0x4B8, 0x4BA, 0x4CC];
+/// PWM output, 0..=255 (LibreHardwareMonitor's NCT6701D table).
+const DUTY: [u16; 7] = [0x001, 0x003, 0x011, 0x013, 0x015, 0x017, 0x029];
+const FAN_MODE: [u16; 7] = [0x102, 0x202, 0x302, 0x802, 0x902, 0xA02, 0xB02];
 const MAX_RPM: u32 = 10_000;
 
 struct Channel {
+    /// The chip's channel number, also the header id.
+    channel: u8,
     name: &'static str,
     kind: FanKind,
-    /// `FanType` of the BIOS policy methods; `None` when not known.
-    fan_type: Option<u8>,
+    /// `FanType` of the BIOS policy methods.
+    fan_type: u8,
 }
 
-const fn channel(name: &'static str, kind: FanKind, fan_type: Option<u8>) -> Channel {
+const fn channel(channel: u8, name: &'static str, kind: FanKind, fan_type: u8) -> Channel {
     Channel {
+        channel,
         name,
         kind,
         fan_type,
     }
 }
 
-// Both mappings are UNCONFIRMED on this board; the first read checks them before `ENABLED`.
-// Channel order is LibreHardwareMonitor's for the sister board B850M-PLUS II; `FanType` numbers
-// come from one third-party project (MathisBrProton/opengear, `cooling.rs`).
-const CHANNELS: [Channel; 6] = [
-    channel("CHA_FAN1", FanKind::ChassisFan, Some(1)),
-    channel("CPU_FAN", FanKind::CpuFan, Some(0)),
-    channel("CHA_FAN2", FanKind::ChassisFan, Some(2)),
-    channel("CHA_FAN3", FanKind::ChassisFan, Some(3)),
-    channel("CPU_OPT", FanKind::CpuFan, None),
-    channel("AIO_PUMP", FanKind::Pump, Some(4)),
+// Names and chip channels: this board's `AsusFanControlService` log (five fans; it writes their curves
+// to banks 2, 1, 3, 8 and 11). The `FanType` numbers are UNCONFIRMED: one third-party project
+// (MathisBrProton/opengear, `cooling.rs`), in the same order as the service's list.
+const CHANNELS: [Channel; 5] = [
+    channel(0, "CHA_FAN1", FanKind::ChassisFan, 1),
+    channel(1, "CPU_FAN", FanKind::CpuFan, 0),
+    channel(2, "CHA_FAN2", FanKind::ChassisFan, 2),
+    channel(3, "CHA_FAN3", FanKind::ChassisFan, 3),
+    channel(6, "AIO_PUMP", FanKind::Pump, 4),
 ];
 
 /// One line from the worker.
@@ -260,7 +261,7 @@ fn read_curve<T: Transport>(
 struct Reader<T> {
     bios: T,
     ticks: u32,
-    policies: [Policy; 6],
+    policies: [Policy; 5],
     last: Option<Report>,
 }
 
@@ -299,28 +300,24 @@ impl<T: Transport> Reader<T> {
         let known = vendor == NUVOTON;
         if policies {
             for (channel, policy) in CHANNELS.iter().zip(&mut self.policies) {
-                if let Some(fan_type) = channel.fan_type {
-                    *policy = match read_policy(&mut self.bios, fan_type) {
-                        Err(WmiError::Failed(_)) => Policy::default(),
-                        other => other?,
-                    };
-                }
+                *policy = match read_policy(&mut self.bios, channel.fan_type) {
+                    Err(WmiError::Failed(_)) => Policy::default(),
+                    other => other?,
+                };
             }
         }
-        let headers = (0u8..)
-            .zip(CHANNELS.iter().zip(&self.policies))
-            .map(|(id, (channel, policy))| {
-                let index = usize::from(id);
-                let duty_address = DUTY
-                    .get(index)
-                    .copied()
-                    .or_else(|| (chip_id == NCT6799_CHIP_ID).then_some(NCT6799_DUTY_6));
+        let headers = CHANNELS
+            .iter()
+            .zip(&self.policies)
+            .map(|(channel, policy)| {
+                let id = channel.channel;
                 let mut chip = Chip(&mut self.bios);
                 let rpm = known.then(|| chip.read_rpm(id).ok()).flatten();
                 let mode = known.then(|| chip.read_mode(id).ok()).flatten();
-                let duty_pct = duty_address
+                let duty_pct = DUTY
+                    .get(usize::from(id))
                     .filter(|_| known)
-                    .and_then(|a| register(&mut self.bios, a).ok())
+                    .and_then(|a| register(&mut self.bios, *a).ok())
                     .map(|raw| ((u32::from(raw) * 100 + 127) / 255) as u8);
                 FanHeader {
                     id,
@@ -532,18 +529,15 @@ mod tests {
 
     impl Default for FakeBios {
         fn default() -> Self {
-            let mut registers = HashMap::from([
-                (VENDOR_HIGH, 0x5C),
-                (VENDOR_LOW, 0xA3),
-                (CHIP_ID, u32::from(NCT6799_CHIP_ID)),
-            ]);
-            for i in 0..6 {
+            let mut registers =
+                HashMap::from([(VENDOR_HIGH, 0x5C), (VENDOR_LOW, 0xA3), (CHIP_ID, 0x12)]);
+            for i in 0..7 {
                 // 1350 counts = 1000 RPM.
                 registers.insert(TACH[i], 1350 >> 5);
                 registers.insert(TACH[i] + 1, 1350 & 0x1F);
                 registers.insert(FAN_MODE[i], 0x40);
             }
-            for address in DUTY.into_iter().chain([NCT6799_DUTY_6]) {
+            for address in DUTY {
                 registers.insert(address, 128);
             }
             Self {
@@ -606,7 +600,7 @@ mod tests {
     fn normal_data_fills_every_header() {
         let (headers, note) = headers(FakeBios::default());
         assert_eq!(note, None);
-        assert_eq!(headers.len(), 6);
+        assert_eq!(headers.len(), 5);
         let cpu = &headers[1];
         assert_eq!(cpu.name, "CPU_FAN (PWM)");
         assert_eq!((cpu.rpm, cpu.duty_pct), (Some(1000), Some(50)));
@@ -614,8 +608,9 @@ mod tests {
         assert_eq!(cpu.profile, Some(FanProfile::Standard));
         assert_eq!(cpu.temp_source, FanTempSource::Cpu);
         assert!(cpu.curve.is_empty(), "not the manual profile");
-        assert_eq!(headers[4].name, "CPU_OPT", "no FanType known");
-        assert_eq!(headers[5].duty_pct, Some(50));
+        let pump = &headers[4];
+        assert_eq!((pump.id, pump.kind), (6, FanKind::Pump), "seventh channel");
+        assert_eq!(pump.duty_pct, Some(50));
         assert!(headers.iter().all(|h| h.write_denied_reason.is_some()));
     }
 
@@ -662,12 +657,10 @@ mod tests {
         bios.registers.insert(TACH[1] + 1, 0x1F);
         bios.registers.insert(DUTY[0], 0xFFFF_FFFF);
         bios.registers.insert(FAN_MODE[0], 0xF0);
-        bios.registers.insert(CHIP_ID, 0x12);
         let (headers, _) = headers(bios);
         let first = &headers[0];
         assert_eq!((first.rpm, first.duty_pct, first.mode), (None, None, None));
         assert_eq!(headers[1].rpm, Some(0), "stopped");
-        assert_eq!(headers[5].duty_pct, None, "sixth register unknown");
     }
 
     #[test]
@@ -730,7 +723,7 @@ mod tests {
         .into_iter();
         let mut fan = AsusFan::new(Box::new(move || reports.next().flatten()));
         assert!(fan.start().is_ok());
-        assert_eq!(fan.snapshot_caps().fans.len(), 6);
+        assert_eq!(fan.snapshot_caps().fans.len(), 5);
         assert!(fan.tick().unwrap_err().contains("not answering"));
         assert!(fan.snapshot_caps().fans.is_empty(), "no frozen numbers");
         assert!(fan.tick().is_ok(), "same problem is not repeated");
