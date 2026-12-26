@@ -470,5 +470,18 @@
   "the core did not take it in time": "core không nhận kịp",
   "The command was dropped.": "Lệnh đã bị bỏ.",
   "No command pipe.": "Không có kênh gửi lệnh.",
-  "The log folder is missing or is not a regular folder.": "Thư mục nhật ký không có hoặc không phải thư mục thường."
+  "The log folder is missing or is not a regular folder.": "Thư mục nhật ký không có hoặc không phải thư mục thường.",
+  "{label}, selected": "{label}, đang chọn",
+  "{label}, not selected": "{label}, chưa chọn",
+  "Image is larger than 8 MB.": "Ảnh lớn hơn 8 MB.",
+  "Image dimensions {w}×{h} exceed the {max}×{max} limit.": "Kích thước ảnh {w}×{h} vượt quá giới hạn {max}×{max}.",
+  "Image has too many pixels.": "Ảnh có quá nhiều điểm ảnh.",
+  "Encoded background image is invalid or larger than 8 MB.": "Ảnh nền sau khi mã hóa không hợp lệ hoặc lớn hơn 8 MB.",
+  "Controller mode": "Chế độ bộ điều khiển",
+  "Mode applies to all headers on this controller.": "Chế độ này áp dụng cho tất cả đầu quạt trên bộ điều khiển.",
+  "Manual mode is disabled because this controller has read-only, pump, or unknown-mode headers.": "Chế độ thủ công bị khóa vì bộ điều khiển có đầu chỉ đọc, đầu bơm hoặc chưa rõ chế độ.",
+  "Manual duty unavailable": "Chưa đọc được mức quạt thủ công",
+  "Encoding…": "Đang mã hóa…",
+  "Could not access the temp folder: {why}": "Không truy cập được thư mục tạm: {why}",
+  "Could not read image: {why}": "Không đọc được ảnh: {why}"
 }

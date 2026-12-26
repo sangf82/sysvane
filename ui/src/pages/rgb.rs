@@ -1,16 +1,16 @@
 //! Same content as `desktop/src/components/Rgb.tsx`.
 
-use super::{PageId, follow};
-use crate::i18n::{t, tf};
+use super::PageId;
+use crate::i18n::{Lang, t, tf};
 use crate::store::Store;
 use crate::theme::strong_border;
-use crate::widgets::{HeldToggle, Scroll, control, error_line, muted, panel, row, said};
+use crate::widgets::{HeldToggle, Scroll, control, error_line, muted, panel, row};
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::select::{Select, SelectEvent, SelectItem, SelectState};
 use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
 use gpui_kit::component::spinner::Spinner;
-use gpui_kit::component::{ActiveTheme, Disableable, IndexPath, Sizable, WindowExt};
+use gpui_kit::component::{ActiveTheme, Disableable, IndexPath, Selectable, Sizable, WindowExt};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use std::collections::HashMap;
@@ -121,9 +121,9 @@ impl Draft {
 }
 
 #[derive(Clone, PartialEq, Eq)]
-struct Choice {
-    value: String,
-    label: SharedString,
+pub(super) struct Choice {
+    pub(super) value: String,
+    pub(super) label: SharedString,
 }
 
 impl SelectItem for Choice {
@@ -136,6 +136,208 @@ impl SelectItem for Choice {
     fn value(&self) -> &Self::Value {
         &self.value
     }
+}
+
+pub(super) fn selected_aria(label: &str, active: bool) -> String {
+    let key = if active {
+        "{label}, selected"
+    } else {
+        "{label}, not selected"
+    };
+    tf(key, &[("label", label)])
+}
+
+/// Pure hold state for `Select`: keeps a user's choice across stale snapshots, clears on match or
+/// timeout, and tells the caller whether `set_selected_value` should actually be called (so open
+/// menus never jump or reset scroll every second).
+#[derive(Default)]
+struct SelectHold {
+    held: Option<(String, Instant)>,
+    shown: Option<String>,
+    device: Option<String>,
+    ticket: u64,
+    held_ticket: Option<u64>,
+}
+
+const SELECT_PATIENCE: Duration = Duration::from_secs(3);
+
+impl SelectHold {
+    fn pick(&mut self, value: String, now: Instant) -> u64 {
+        self.ticket += 1;
+        self.held = Some((value.clone(), now));
+        self.held_ticket = Some(self.ticket);
+        self.shown = Some(value);
+        self.ticket
+    }
+
+    /// Returns `Some(revert_value)` when the failed pick was still current and needs resetting.
+    fn answered(&mut self, ticket: u64, ok: bool) -> Option<Option<String>> {
+        if self.held_ticket != Some(ticket) {
+            return None;
+        }
+        if ok {
+            return None;
+        }
+        self.held = None;
+        self.held_ticket = None;
+        let revert = self.device.clone();
+        if self.shown != revert {
+            self.shown = revert.clone();
+            Some(revert)
+        } else {
+            None
+        }
+    }
+
+    /// Updates `device` and returns `Some(new_value)` only when `set_selected_value` must run.
+    fn sync(&mut self, device: Option<String>, now: Instant) -> Option<Option<String>> {
+        self.device = device.clone();
+        if let Some((held_val, at)) = &self.held
+            && (device.as_deref() == Some(held_val.as_str())
+                || now.saturating_duration_since(*at) >= SELECT_PATIENCE)
+        {
+            self.held = None;
+            self.held_ticket = None;
+        }
+        let target = self.held.as_ref().map(|(v, _)| v.clone()).or(device);
+        if target != self.shown {
+            self.shown = target.clone();
+            Some(target)
+        } else {
+            None
+        }
+    }
+
+    /// Forces the dropdown back to the device value immediately (e.g. when a snapshot reports an error).
+    fn release(&mut self) -> Option<Option<String>> {
+        self.held = None;
+        self.held_ticket = None;
+        let target = self.device.clone();
+        if target != self.shown {
+            self.shown = target.clone();
+            Some(target)
+        } else {
+            None
+        }
+    }
+}
+
+/// Shared `Select` wrapper used by RGB, Monitor, and LCD pages so all three behave identically.
+pub(super) struct HeldSelect {
+    pub(super) state: Entity<SelectState<Vec<Choice>>>,
+    hold: SelectHold,
+    items_cache: Vec<(String, String)>,
+    pub(super) syncing: bool,
+}
+
+impl HeldSelect {
+    pub(super) fn new(
+        items: Vec<Choice>,
+        initial: Option<&str>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self {
+        let sel = initial.and_then(|v| selected_pos(&items, v));
+        let items_cache: Vec<(String, String)> = items
+            .iter()
+            .map(|c| (c.value.clone(), c.label.to_string()))
+            .collect();
+        let state = cx.new(|cx| SelectState::new(items, sel, window, cx));
+        let hold = SelectHold {
+            device: initial.map(str::to_string),
+            shown: initial.map(str::to_string),
+            ..Default::default()
+        };
+        Self {
+            state,
+            hold,
+            items_cache,
+            syncing: false,
+        }
+    }
+
+    pub(super) fn pick(&mut self, value: String) -> u64 {
+        self.hold.pick(value, Instant::now())
+    }
+
+    pub(super) fn answered(&mut self, ticket: u64, ok: bool, window: &mut Window, cx: &mut App) {
+        if let Some(target) = self.hold.answered(ticket, ok) {
+            self.apply_selected(target.as_deref(), window, cx);
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(super) fn release(&mut self, window: &mut Window, cx: &mut App) {
+        if let Some(target) = self.hold.release() {
+            self.apply_selected(target.as_deref(), window, cx);
+        }
+    }
+
+    pub(super) fn sync(
+        &mut self,
+        items: Vec<Choice>,
+        device_value: Option<&str>,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let next_cache: Vec<(String, String)> = items
+            .iter()
+            .map(|c| (c.value.clone(), c.label.to_string()))
+            .collect();
+        let items_changed = next_cache != self.items_cache;
+        if items_changed {
+            self.items_cache = next_cache;
+            self.syncing = true;
+            self.state
+                .update(cx, |s, cx| s.set_items(items, window, cx));
+            self.syncing = false;
+        }
+        let target = self
+            .hold
+            .sync(device_value.map(str::to_string), Instant::now());
+        if let Some(val) = target {
+            self.apply_selected(val.as_deref(), window, cx);
+        } else if items_changed {
+            // Restore selected index after replacing items (e.g. language switch) without jumping.
+            let keep = self.hold.shown.clone();
+            self.apply_selected(keep.as_deref(), window, cx);
+        }
+    }
+
+    fn apply_selected(&mut self, value: Option<&str>, window: &mut Window, cx: &mut App) {
+        self.syncing = true;
+        match value {
+            Some(v) => {
+                let owned = v.to_string();
+                self.state
+                    .update(cx, |s, cx| s.set_selected_value(&owned, window, cx));
+            }
+            None => {
+                self.state
+                    .update(cx, |s, cx| s.set_selected_index(None, window, cx));
+            }
+        }
+        self.syncing = false;
+    }
+}
+
+pub(super) fn labeled_panel(
+    id: impl Into<ElementId>,
+    aria_label: impl Into<SharedString>,
+    cx: &App,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .role(Role::Group)
+        .aria_label(aria_label)
+        .flex()
+        .flex_col()
+        .gap_3()
+        .min_w_0()
+        .p_4()
+        .border_1()
+        .border_color(cx.theme().border)
+        .rounded(cx.theme().radius_lg)
 }
 
 fn to_hex(s: &str) -> String {
@@ -214,7 +416,7 @@ fn rgb_on(snap: &Snapshot) -> bool {
 }
 
 struct DraftControls {
-    mode: Entity<SelectState<Vec<Choice>>>,
+    mode: HeldSelect,
     hex: Entity<InputState>,
     brightness: Entity<SliderState>,
     /// True while the user is typing in `hex`, so snapshot ticks do not jump the cursor.
@@ -227,6 +429,8 @@ struct RgbPage {
     enable: Entity<HeldToggle>,
     scope: Scope,
     core_scope: Scope,
+    scope_pending: Option<(Scope, Instant)>,
+    tab_focus: [FocusHandle; 3],
     error: Option<String>,
     pending: Option<(Target, u64)>,
     pending_gen: u64,
@@ -236,13 +440,14 @@ struct RgbPage {
     all_raw: String,
     all_draft: Draft,
     all_controls: DraftControls,
-    profile_select: Entity<SelectState<Vec<Choice>>>,
+    profile_select: HeldSelect,
     profiles_cache: Vec<String>,
     dev_drafts: HashMap<u8, Draft>,
     dev_controls: HashMap<u8, (Vec<String>, DraftControls)>,
     syncing: bool,
     epoch: Instant,
     visible: bool,
+    last_lang: Lang,
 }
 
 pub fn build(store: Entity<Store>, window: &mut Window, cx: &mut App) -> AnyView {
@@ -335,26 +540,51 @@ impl RgbPage {
             .or_else(|| profiles_cache.first().cloned())
             .unwrap_or_default();
         let p_items = profile_choices(&profiles_cache);
-        let p_sel = selected_pos(&p_items, &saved_profile);
-        let profile_select = cx.new(|cx| SelectState::new(p_items, p_sel, window, cx));
-        cx.subscribe_in(
-            &profile_select,
+        let profile_select = HeldSelect::new(
+            p_items,
+            (!saved_profile.is_empty()).then_some(saved_profile.as_str()),
             window,
-            |this, _, event: &SelectEvent<Vec<Choice>>, _, cx| {
-                if this.syncing {
+            cx,
+        );
+        cx.subscribe_in(
+            &profile_select.state,
+            window,
+            |this, _, event: &SelectEvent<Vec<Choice>>, window, cx| {
+                if this.syncing || this.profile_select.syncing {
                     return;
                 }
                 if let SelectEvent::Confirm(Some(value)) = event {
-                    this.send(
+                    let ticket = this.profile_select.pick(value.clone());
+                    let val = value.clone();
+                    this.error = None;
+                    let reply = this.store.read(cx).send(
+                        DeviceId::Rgb,
                         ControlId::Profile,
-                        ControlValue::Text(value.clone()),
-                        None,
-                        cx,
+                        ControlValue::Text(val),
                     );
+                    cx.spawn_in(window, async move |this, cx| {
+                        let ok = reply.await;
+                        let _ = this.update_in(cx, |this, window, cx| {
+                            this.profile_select.answered(ticket, ok.is_ok(), window, cx);
+                            if let Err(e) = ok {
+                                this.error = Some(e);
+                            }
+                            cx.notify();
+                        });
+                    })
+                    .detach();
+                    cx.notify();
                 }
             },
         )
         .detach();
+
+        let last_lang = store.read(cx).lang;
+        let tab_focus = [
+            cx.focus_handle().tab_stop(true),
+            cx.focus_handle().tab_stop(true),
+            cx.focus_handle().tab_stop(true),
+        ];
 
         let mut page = Self {
             store: store.clone(),
@@ -362,6 +592,8 @@ impl RgbPage {
             enable,
             scope: core_scope,
             core_scope,
+            scope_pending: None,
+            tab_focus,
             error: None,
             pending: None,
             pending_gen: 0,
@@ -378,32 +610,42 @@ impl RgbPage {
             syncing: false,
             epoch: Instant::now(),
             visible: true,
+            last_lang,
         };
 
         if let Some(s) = snap.as_deref() {
             page.sync_from_snapshot(s, window, cx);
         }
 
+        // Single observer combining visibility tracking and snapshot sync.
         let store_for_obs = store.clone();
         cx.observe_in(&store, window, move |this, _, window, cx| {
-            let Some(snap) = store_for_obs.read(cx).snap.clone() else {
+            let state = store_for_obs.read(cx);
+            let now_visible = super::shown(state, PageId::Rgb);
+            if now_visible != this.visible {
+                this.visible = now_visible;
+                if !now_visible {
+                    this.pending = None;
+                    this.saw_busy = false;
+                }
+            }
+            if !now_visible {
+                return;
+            }
+            let lang = state.lang;
+            let Some(snap) = state.snap.clone() else {
                 return;
             };
-            if !super::shown(store_for_obs.read(cx), PageId::Rgb) {
-                return;
+            if lang != this.last_lang {
+                this.last_lang = lang;
+                this.all_controls
+                    .mode
+                    .sync(mode_choices(), Some(&this.all_draft.mode), window, cx);
             }
             this.sync_from_snapshot(&snap, window, cx);
             cx.notify();
         })
         .detach();
-
-        follow(&store, PageId::Rgb, cx, |this, visible, _| {
-            this.visible = visible;
-            if !visible {
-                this.pending = None;
-                this.saw_busy = false;
-            }
-        });
 
         page
     }
@@ -415,17 +657,24 @@ impl RgbPage {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> DraftControls {
-        let sel = selected_pos(&modes, &draft.mode);
-        let mode = cx.new(|cx| SelectState::new(modes, sel, window, cx));
+        let mode = HeldSelect::new(modes, Some(&draft.mode), window, cx);
         cx.subscribe_in(
-            &mode,
+            &mode.state,
             window,
             move |this, _, event: &SelectEvent<Vec<Choice>>, _, cx| {
                 if this.syncing {
                     return;
                 }
+                let is_syncing = this.controls_mut(dev_index).is_some_and(|c| c.mode.syncing);
+                if is_syncing {
+                    return;
+                }
                 if let SelectEvent::Confirm(Some(value)) = event {
-                    this.update_draft(dev_index, |d| d.mode = value.clone(), cx);
+                    let v = value.clone();
+                    if let Some(ctrl) = this.controls_mut(dev_index) {
+                        ctrl.mode.pick(v.clone());
+                    }
+                    this.update_draft(dev_index, |d| d.mode = v, cx);
                 }
             },
         )
@@ -440,7 +689,7 @@ impl RgbPage {
         cx.subscribe_in(
             &hex,
             window,
-            move |this, state, event: &InputEvent, _, cx| match event {
+            move |this, state, event: &InputEvent, window, cx| match event {
                 InputEvent::Focus => {
                     if let Some(ctrl) = this.controls_mut(dev_index) {
                         ctrl.typing_hex = true;
@@ -452,7 +701,27 @@ impl RgbPage {
                     }
                     let clean = sanitize_hex(&state.read(cx).value());
                     if clean.len() == 6 {
-                        this.update_draft(dev_index, |d| d.hex = clean, cx);
+                        this.update_draft(dev_index, |d| d.hex = clean.clone(), cx);
+                        state.update(cx, |s, cx| s.set_value(clean, window, cx));
+                    } else {
+                        // Restore previous valid hex on invalid input.
+                        let fallback = match dev_index {
+                            None => Some(this.all_draft.hex.clone()),
+                            Some(i) => {
+                                this.dev_drafts.get(&i).map(|d| d.hex.clone()).or_else(|| {
+                                    this.store
+                                        .read(cx)
+                                        .snap
+                                        .as_deref()
+                                        .and_then(rgb_device)
+                                        .and_then(|d| d.rgb_devices.iter().find(|r| r.index == i))
+                                        .map(|r| to_hex(&r.color))
+                                })
+                            }
+                        };
+                        if let Some(prev) = fallback {
+                            state.update(cx, |s, cx| s.set_value(prev, window, cx));
+                        }
                     }
                 }
                 InputEvent::Change => {
@@ -551,11 +820,17 @@ impl RgbPage {
     fn sync_from_snapshot(&mut self, snap: &Snapshot, window: &mut Window, cx: &mut Context<Self>) {
         self.syncing = true;
 
-        // Scope follows the core when changed elsewhere.
+        // Scope follows the core when changed elsewhere or when a pending scope change timed out / failed.
         let core_scope = rgb_text(snap, &ControlId::RgbScope).map_or(Scope::All, Scope::from_str);
         if core_scope != self.core_scope {
             self.core_scope = core_scope;
             self.scope = core_scope;
+            self.scope_pending = None;
+        } else if let Some((wanted, at)) = self.scope_pending
+            && (wanted == core_scope || at.elapsed() >= SELECT_PATIENCE)
+        {
+            self.scope = core_scope;
+            self.scope_pending = None;
         }
 
         // All-devices draft re-reads only when the core's string changes.
@@ -564,11 +839,9 @@ impl RgbPage {
             self.all_raw = all_raw.to_string();
             let draft = parse_all(all_raw);
             self.all_draft = draft.clone();
-            let modes = mode_choices();
-            self.all_controls.mode.update(cx, |s, cx| {
-                s.set_items(modes, window, cx);
-                s.set_selected_value(&draft.mode, window, cx);
-            });
+            self.all_controls
+                .mode
+                .sync(mode_choices(), Some(&draft.mode), window, cx);
             if !self.all_controls.typing_hex {
                 self.all_controls.hex.update(cx, |s, cx| {
                     s.set_value(draft.hex.clone(), window, cx);
@@ -580,22 +853,13 @@ impl RgbPage {
         }
 
         if let Some(dev) = rgb_device(snap) {
-            // Profiles dropdown.
-            if dev.profiles != self.profiles_cache {
-                self.profiles_cache = dev.profiles.clone();
-                let items = profile_choices(&dev.profiles);
-                self.profile_select
-                    .update(cx, |s, cx| s.set_items(items, window, cx));
-            }
+            // Profiles dropdown via shared HeldSelect (never resets open menu every second).
+            self.profiles_cache = dev.profiles.clone();
+            let items = profile_choices(&dev.profiles);
             let saved_profile = rgb_text(snap, &ControlId::Profile)
                 .filter(|p| dev.profiles.iter().any(|x| x == p))
                 .or_else(|| dev.profiles.first().map(String::as_str));
-            if let Some(p) = saved_profile {
-                let p_str = p.to_string();
-                self.profile_select.update(cx, |s, cx| {
-                    s.set_selected_value(&p_str, window, cx);
-                });
-            }
+            self.profile_select.sync(items, saved_profile, window, cx);
 
             // Per-device drafts: drop entries once the core matches them.
             self.dev_drafts.retain(|idx, draft| {
@@ -620,15 +884,13 @@ impl RgbPage {
                     .unwrap_or_else(|| Draft::from_device(rd));
                 let has_draft = self.dev_drafts.contains_key(&rd.index);
                 if let Some((modes_cache, ctrl)) = self.dev_controls.get_mut(&rd.index) {
-                    if *modes_cache != rd.modes {
+                    let modes_changed = *modes_cache != rd.modes;
+                    if modes_changed {
                         *modes_cache = rd.modes.clone();
-                        let items = dev_mode_choices(rd);
-                        ctrl.mode.update(cx, |s, cx| s.set_items(items, window, cx));
                     }
                     if !has_draft {
-                        ctrl.mode.update(cx, |s, cx| {
-                            s.set_selected_value(&draft.mode, window, cx);
-                        });
+                        ctrl.mode
+                            .sync(dev_mode_choices(rd), Some(&draft.mode), window, cx);
                         if !ctrl.typing_hex {
                             ctrl.hex.update(cx, |s, cx| {
                                 s.set_value(draft.hex.clone(), window, cx);
@@ -637,6 +899,9 @@ impl RgbPage {
                         ctrl.brightness.update(cx, |s, cx| {
                             s.set_value(draft.brightness as f32, window, cx);
                         });
+                    } else if modes_changed {
+                        ctrl.mode
+                            .sync(dev_mode_choices(rd), Some(&draft.mode), window, cx);
                     }
                 } else {
                     let ctrl = Self::make_controls(
@@ -768,13 +1033,29 @@ impl RgbPage {
     }
 
     fn pick_scope(&mut self, next: Scope, cx: &mut Context<Self>) {
+        if !self.store.read(cx).online() {
+            return;
+        }
         self.scope = next;
-        self.send(
+        self.scope_pending = Some((next, Instant::now()));
+        self.error = None;
+        let reply = self.store.read(cx).send(
+            DeviceId::Rgb,
             ControlId::RgbScope,
             ControlValue::Text(next.as_str().to_string()),
-            None,
-            cx,
         );
+        cx.spawn(async move |this, cx| {
+            if let Err(e) = reply.await {
+                let _ = this.update(cx, |this, cx| {
+                    this.error = Some(e);
+                    this.scope = this.core_scope;
+                    this.scope_pending = None;
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+        cx.notify();
     }
 
     fn confirm_take_control(
@@ -869,9 +1150,11 @@ impl RgbPage {
                     .bg(swatch_color),
             )
             .child(
-                div()
-                    .w(px(108.))
-                    .child(Input::new(&controls.hex).disabled(!online)),
+                div().w(px(108.)).child(
+                    Input::new(&controls.hex)
+                        .aria_label(t("Color"))
+                        .disabled(!online),
+                ),
             )
             .child(
                 div()
@@ -885,26 +1168,28 @@ impl RgbPage {
                     .children(PRESETS.into_iter().map(|preset| {
                         let active = hex.eq_ignore_ascii_case(preset);
                         let color: Hsla = rgb(parse_rgb_u32(preset).unwrap_or(0)).into();
-                        let label = format!("#{preset}");
-                        div()
-                            .id(SharedString::from(format!("{id_prefix}-swatch-{preset}")))
-                            .role(Role::Button)
-                            .aria_label(label)
-                            .cursor_pointer()
-                            .size_6()
-                            .rounded(cx.theme().radius)
-                            .bg(color)
-                            .border_2()
-                            .border_color(if active {
-                                cx.theme().foreground
-                            } else {
-                                cx.theme().border
-                            })
-                            .when(online, |d| {
-                                d.on_click(cx.listener(move |this, _, window, cx| {
-                                    this.set_hex_preset(dev_index, preset, window, cx);
-                                }))
-                            })
+                        let label = selected_aria(&format!("#{preset}"), active);
+                        Button::new(SharedString::from(format!("{id_prefix}-swatch-{preset}")))
+                            .ghost()
+                            .xsmall()
+                            .disabled(!online)
+                            .selected(active)
+                            .accessibility_label(label)
+                            .child(
+                                div()
+                                    .size_5()
+                                    .rounded(cx.theme().radius)
+                                    .bg(color)
+                                    .border_2()
+                                    .border_color(if active {
+                                        cx.theme().foreground
+                                    } else {
+                                        cx.theme().border
+                                    }),
+                            )
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.set_hex_preset(dev_index, preset, window, cx);
+                            }))
                     })),
             )
     }
@@ -931,7 +1216,7 @@ impl RgbPage {
                 row(
                     div().flex_none().child(t("Mode")),
                     div().w(px(220.)).max_w_full().child(
-                        Select::new(&controls.mode)
+                        Select::new(&controls.mode.state)
                             .accessibility_label(t("Mode"))
                             .disabled(!online),
                     ),
@@ -978,7 +1263,10 @@ impl RgbPage {
             .p_1()
             .rounded(cx.theme().radius)
             .bg(cx.theme().muted)
-            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                if !this.store.read(cx).online() {
+                    return;
+                }
                 let dir: isize = match event.keystroke.key.as_str() {
                     "right" => 1,
                     "left" => -1,
@@ -989,21 +1277,30 @@ impl RgbPage {
                     .iter()
                     .position(|s| *s == this.scope)
                     .unwrap_or(0) as isize;
-                let next = Scope::ALL[((idx + dir + len) % len) as usize];
+                let next_i = ((idx + dir + len) % len) as usize;
+                let next = Scope::ALL[next_i];
+                window.focus(&this.tab_focus[next_i], cx);
                 this.pick_scope(next, cx);
                 cx.stop_propagation();
             }))
-            .children(Scope::ALL.into_iter().map(|scope| {
+            .children(Scope::ALL.into_iter().enumerate().map(|(i, scope)| {
                 let active = scope == current;
+                let focus = self.tab_focus[i].clone();
                 let btn = Button::new(SharedString::from(format!("rgb-tab-{}", scope.as_str())))
                     .small()
                     .disabled(!online)
-                    .accessibility_label(scope.label())
+                    .selected(active)
+                    .accessibility_label(selected_aria(scope.label(), active))
                     .label(scope.label())
-                    .on_click(cx.listener(move |this, _, _, cx| {
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        window.focus(&focus, cx);
                         this.pick_scope(scope, cx);
                     }));
-                if active { btn.primary() } else { btn.ghost() }
+                div().track_focus(&self.tab_focus[i]).child(if active {
+                    btn.primary()
+                } else {
+                    btn.ghost()
+                })
             }))
     }
 }
@@ -1016,8 +1313,32 @@ impl Render for RgbPage {
         let Some(snap) = store.snap.clone() else {
             return div().into_any_element();
         };
+        let Some(dev) = rgb_device(&snap) else {
+            let page = div()
+                .flex()
+                .flex_col()
+                .gap_4()
+                .p_6()
+                .w_full()
+                .max_w(px(MAX_WIDTH))
+                .mx_auto()
+                .child(
+                    div()
+                        .id("title")
+                        .role(Role::Heading)
+                        .aria_label(t("RGB lighting"))
+                        .text_2xl()
+                        .font_weight(FontWeight::MEDIUM)
+                        .child(t("RGB lighting")),
+                )
+                .child(
+                    panel(t("Lighting"), cx)
+                        .child(muted(t("No lighting device reported yet."), cx)),
+                );
+            return self.scroll.area(t("RGB lighting"), page).into_any_element();
+        };
+        let dev = Some(dev);
         let admin = snap.host.admin;
-        let dev = rgb_device(&snap);
         let on = rgb_on(&snap);
         let busy = dev.is_some_and(|d| d.busy);
         let working = busy || self.pending.is_some();
@@ -1199,30 +1520,32 @@ impl Render for RgbPage {
                             );
                         }));
                     cards.push(
-                        panel(format!("rgb-dev-{idx}-{}", rd.name), cx)
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_wrap()
-                                    .items_center()
-                                    .gap_2()
-                                    .child(muted(format!("#{idx}"), cx))
-                                    .child(
-                                        div()
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .child(rd.name.clone()),
-                                    ),
-                            )
-                            .child(self.render_controls(Some(idx), &draft, ctrl, online, cx))
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_wrap()
-                                    .items_center()
-                                    .gap_2()
-                                    .child(apply_btn)
-                                    .children(self.render_badge(&target, cx)),
-                            ),
+                        labeled_panel(
+                            SharedString::from(format!("rgb-dev-{idx}")),
+                            rd.name.clone(),
+                            cx,
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .gap_2()
+                                .child(muted(format!("#{idx}"), cx))
+                                .child(
+                                    div().font_weight(FontWeight::MEDIUM).child(rd.name.clone()),
+                                ),
+                        )
+                        .child(self.render_controls(Some(idx), &draft, ctrl, online, cx))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .gap_2()
+                                .child(apply_btn)
+                                .children(self.render_badge(&target, cx)),
+                        ),
                     );
                 }
                 div()
@@ -1301,7 +1624,7 @@ impl Render for RgbPage {
                             row(
                                 div().flex_none().child(t("Profile")),
                                 div().w(px(260.)).max_w_full().child(
-                                    Select::new(&self.profile_select)
+                                    Select::new(&self.profile_select.state)
                                         .accessibility_label(t("Profile"))
                                         .disabled(!online),
                                 ),
@@ -1420,13 +1743,7 @@ impl Render for RgbPage {
                         };
                         error_line("rgb-error", msg, cx)
                     })),
-            )
-            .when(dev.is_none(), |d| {
-                d.child(said("rgb-missing", t("No lighting device reported yet.")).child(muted(
-                    t("No lighting device reported yet."),
-                    cx,
-                )))
-            });
+            );
 
         self.scroll.area(t("RGB lighting"), page).into_any_element()
     }
@@ -1468,5 +1785,24 @@ mod tests {
         assert_eq!(sanitize_hex("#3ecf8e!!"), "3ECF8E");
         assert_eq!(parse_rgb_u32("3ECF8E"), Some(0x3ECF8E));
         assert_eq!(parse_rgb_u32("3ECF"), None);
+    }
+
+    #[test]
+    fn select_hold_avoids_reset_holds_stale_and_reverts_on_error() {
+        use std::time::{Duration, Instant};
+        let t0 = Instant::now();
+        let mut h = super::SelectHold::default();
+        assert_eq!(h.sync(Some("A".into()), t0), Some(Some("A".into())));
+        // Same snapshot value: must NOT emit a reset/scroll call.
+        assert_eq!(h.sync(Some("A".into()), t0 + Duration::from_secs(1)), None);
+        // User picks B: stale A must not overwrite B before timeout.
+        let ticket = h.pick("B".into(), t0 + Duration::from_secs(1));
+        assert_eq!(h.sync(Some("A".into()), t0 + Duration::from_secs(2)), None);
+        // Error immediately reverts to device value A.
+        assert_eq!(h.answered(ticket, false), Some(Some("A".into())));
+        // Matching snapshot clears hold cleanly.
+        let t2 = h.pick("C".into(), t0 + Duration::from_secs(3));
+        assert_eq!(h.sync(Some("C".into()), t0 + Duration::from_secs(4)), None);
+        assert_eq!(h.answered(t2, false), None);
     }
 }
