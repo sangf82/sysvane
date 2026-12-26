@@ -172,7 +172,8 @@ function Invoke-Reader([string]$Folder, [int]$Seconds, [string]$FakeName, [scrip
     finally {
         $hung = $false
         if (-not $child.HasExited) {
-            Set-Content -LiteralPath $stopFile 'stop'
+            # A full disk must not keep us from killing the child below.
+            try { Set-Content -LiteralPath $stopFile 'stop' } catch { Write-Warning "stop file: $_" }
             if (-not $child.WaitForExit($SettleLimit * 1000)) {
                 $child.Kill()
                 $child.WaitForExit(2000) | Out-Null
@@ -281,35 +282,54 @@ function ConvertTo-Rpm([int]$High, [int]$Low) {
     [int][math]::Floor(1350000 / $count)
 }
 
-function Invoke-ReadPlan {
-    $id = @($IdRegisters | ForEach-Object { Read-Register $_ })
-    $vendor = ($id[0] -shl 8) -bor $id[1]
-    $script:Data.chip = [ordered]@{ vendor = ('0x{0:X4}' -f $vendor); id = ('0x{0:X2}' -f $id[2]) }
-    # The NCT6701D need not answer Nuvoton's vendor id, so it is recorded and not required.
-    if (@($id | Where-Object { $_ -eq 0 }).Count -eq 3 -or @($id | Where-Object { $_ -eq 0xFF }).Count -eq 3) {
-        $script:Data.status = 'stopped: the chip does not answer'; return
-    }
+# All 0x00 or all 0xFF: nothing answered.
+function Test-Blank([int[]]$Bytes) {
+    @($Bytes | Where-Object { $_ -eq 0 }).Count -eq $Bytes.Count -or @($Bytes | Where-Object { $_ -eq 0xFF }).Count -eq $Bytes.Count
+}
 
+function Read-Channel($Channel, [int]$Pass) {
+    $high = Read-Register $Channel.tach
+    $low = Read-Register ($Channel.tach + 1)
+    $duty = Read-Register $Channel.duty
+    $mode = Read-Register $Channel.mode
+    $script:Data.readings += [ordered]@{
+        pass = $Pass; header = $Channel.name; channel = $Channel.channel
+        raw = [ordered]@{ tachHigh = $high; tachLow = $low; duty = $duty; mode = $mode }
+        rpm = ConvertTo-Rpm $high $low
+        dutyPercent = [int][math]::Floor(($duty * 100 + 127) / 255)
+        chipMode = $mode -shr 4
+    }
+    @($high, $low, $duty, $mode)
+}
+
+# 'read', 'no answer', or why the register part was cut short.
+function Invoke-RegisterPlan {
+    $id = @($IdRegisters | ForEach-Object { Read-Register $_ })
+    $script:Data.chip = [ordered]@{ vendor = ('0x{0:X4}' -f (($id[0] -shl 8) -bor $id[1])); id = ('0x{0:X2}' -f $id[2]) }
+    # The NCT6701D need not fill these. CPU_FAN settles it: ASUS's service wrote its mode (0x40) and the
+    # fan always has a duty, so a working read cannot give zeros there.
+    if (Test-Blank $id) {
+        $cpu = $Channels | Where-Object { $_.name -eq 'CPU_FAN' }
+        $bytes = @(foreach ($pass in 1..$Passes) { Read-Channel $cpu 0 })
+        if (Test-Blank $bytes) { return 'no answer' }
+    }
     foreach ($pass in 1..$Passes) {
         foreach ($c in $Channels) {
-            $high = Read-Register $c.tach
-            $low = Read-Register ($c.tach + 1)
-            $duty = Read-Register $c.duty
-            $mode = Read-Register $c.mode
-            $script:Data.readings += [ordered]@{
-                pass = $pass; header = $c.name; channel = $c.channel
-                raw = [ordered]@{ tachHigh = $high; tachLow = $low; duty = $duty; mode = $mode }
-                rpm = ConvertTo-Rpm $high $low
-                dutyPercent = [int][math]::Floor(($duty * 100 + 127) / 255)
-                chipMode = $mode -shr 4
-            }
+            $bytes = Read-Channel $c $pass
             # A named fan held at a fixed duty: give the chip back to the service at once.
-            if ($pass -eq 1 -and $null -ne $c.fanType -and ($mode -shr 4) -eq 0) {
-                $script:Data.status = "stopped: $($c.name) is in manual mode"; return
-            }
+            if ($pass -eq 1 -and $null -ne $c.fanType -and ($bytes[3] -shr 4) -eq 0) { return "manual: $($c.name)" }
         }
     }
+    'read'
+}
 
+function Invoke-ReadPlan {
+    $script:Data.registers = Invoke-RegisterPlan
+    if ($script:Data.registers -like 'manual*') {
+        $script:Data.status = "stopped: $($script:Data.registers.Substring(8)) is in manual mode"; return
+    }
+
+    # The BIOS policy is a different road (an SMI), so it is read whatever the registers said.
     foreach ($type in $FanTypes) {
         $p = Invoke-Bios 'GetFanPolicy' @{ FanType = [byte]$type }
         $script:Data.policies += [ordered]@{ fanType = $type; errorCode = $p.ErrorCode; mode = "$($p.Mode)"; profile = "$($p.Profile)"; source = "$($p.Source)"; lowLimit = $p.LowLimit }
@@ -328,7 +348,7 @@ function Invoke-ReadPlan {
 }
 
 function Invoke-ReaderRole {
-    $script:Data = [ordered]@{ status = 'started'; chip = $null; readings = @(); policies = @(); curves = @(); calls = @(); error = $null; hung = $false }
+    $script:Data = [ordered]@{ status = 'started'; chip = $null; registers = $null; readings = @(); policies = @(); curves = @(); calls = @(); error = $null; hung = $false }
     $script:Deadline = [datetime]::UtcNow.AddSeconds($ReadLimit)
     Save-Reader
     try {
@@ -339,7 +359,15 @@ function Invoke-ReaderRole {
                 'hang' { { Start-Sleep 60 } }
                 'slow' { { Add-Log 'begin'; Start-Sleep -Milliseconds 400; Add-Log 'end'; @{ Data = 0x40 } } }
                 'manual' { { @{ Data = 1 } } }
-                default { { @{ Data = 0 } } }
+                default {
+                    {
+                        param($Method, $Arguments)
+                        if ($Method -eq 'GetFanPolicy') { return @{ ErrorCode = 0; Mode = 'PWM'; Profile = 'Standard' } }
+                        # 'noid': only the identity registers are empty.
+                        $identity = $Arguments.Index -in 0x4F, 0x58 -and $Arguments.Bank -in 0, 0x80
+                        if ($Fake -eq 'noid' -and -not $identity) { @{ Data = 0x40 } } else { @{ Data = 0 } }
+                    }
+                }
             }
             $script:IsaLock = $null
         }
@@ -363,8 +391,10 @@ function Show-Plan {
     'Get-CimInstance -Namespace root/wmi -ClassName ASUSManagement   (list the instance)'
     $n = 0
     $line = { param($a) 'asio_hw_fun21 Bank=0x{0:X2} Index=0x{1:X2}' -f ($a -shr 8), ($a -band 0xFF) }
-    'Chip identity (stop here unless vendor is 0x5CA3):'
+    'Chip identity (recorded, not required):'
     foreach ($a in $IdRegisters) { $n++; '  ' + (& $line $a) }
+    "If all three are 0x00 or all 0xFF: first read CPU_FAN's four registers, $Passes passes. If those are"
+    'blank too, skip the other registers and go on to the BIOS policy.'
     "Registers, $Passes passes, each pass:"
     foreach ($c in $Channels) {
         foreach ($a in $c.tach, ($c.tach + 1), $c.duty, $c.mode) { '  {0}   # {1}' -f (& $line $a), $c.name }
@@ -375,7 +405,7 @@ function Show-Plan {
     'Only for a FanType whose answer is Profile=Manual:'
     '  GetManualFanCurve FanType=<that one> Mode=<the Mode it returned>'
     'A named fan in manual mode on the first pass stops the read. Channels 4 and 5 are only recorded.'
-    "$n calls, plus at most $($FanTypes.Count) GetManualFanCurve calls."
+    "$n calls ($($n + 4 * $Passes) with blank identity and a CPU_FAN that answers, $($IdRegisters.Count + 4 * $Passes + $FanTypes.Count) when nothing answers), plus at most $($FanTypes.Count) GetManualFanCurve calls."
 }
 
 # ---- Self-test ----
@@ -450,7 +480,14 @@ function Invoke-SelfTest {
         Set-Content -LiteralPath (Join-Path $folder 'service.txt') 'Running'
         $r = Invoke-PausedRead { Invoke-Reader $folder 20 'zero' { $null } } {}
         $data = & $readerData
-        Check 'a silent chip stops after the three identity reads' ($data.status -eq 'stopped: the chip does not answer' -and $data.chip.vendor -eq '0x0000' -and @($data.calls).Count -eq 3)
+        $registers = @($data.calls | Where-Object method -eq 'asio_hw_fun21')
+        Check 'nothing answers: identity, CPU_FAN only, then the BIOS policy' ($data.status -eq 'complete' -and $data.registers -eq 'no answer' -and
+            $registers.Count -eq 15 -and @($data.readings | Where-Object header -ne 'CPU_FAN').Count -eq 0 -and @($data.policies).Count -eq 5)
+
+        $r = Invoke-PausedRead { Invoke-Reader $folder 20 'noid' { $null } } {}
+        $data = & $readerData
+        Check 'blank identity but CPU_FAN answers: every channel is read' ($data.registers -eq 'read' -and $data.chip.vendor -eq '0x0000' -and
+            @($data.readings).Count -eq 24 -and @($data.calls).Count -eq 104)
 
         $r = Invoke-PausedRead { Invoke-Reader $folder 20 'manual' { $null } } {}
         $data = & $readerData
