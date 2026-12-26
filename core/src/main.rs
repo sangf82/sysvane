@@ -39,6 +39,7 @@ fn main() {
     match std::env::args().nth(1).as_deref().and_then(Mode::parse) {
         Some(Mode::GpuWorker) => return gpu::worker_main(),
         Some(Mode::TempWorker) => return cputemp::worker_main(),
+        Some(Mode::FanWorker) => return modules::fan::asus::worker_main(),
         Some(Mode::RegisterTask) => return install::run_register(),
         Some(Mode::UnregisterTask) => return install::run_unregister(),
         Some(Mode::ProbeScaling) => return probe_scaling(),
@@ -136,6 +137,7 @@ fn modules(hub: Arc<hub::Hub>) -> Vec<modules::Host> {
     );
     #[allow(unused_mut)]
     let mut all = vec![modules::Host::spawn(lcd), modules::Host::spawn(rgb)];
+    all.extend(modules::fan::asus::detect().map(modules::Host::spawn));
     #[cfg(debug_assertions)]
     all.push(modules::Host::spawn(modules::fake::Fake::new(
         modules::config::dir().join("fake.toml"),
