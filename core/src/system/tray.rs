@@ -2,7 +2,6 @@
 
 use crate::modules::devices::Devices;
 use std::ffi::OsStr;
-use std::process::Command;
 use std::sync::Arc;
 use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System};
 use sysvane_wire::{FLYOUT_ARG, UI_EXE};
@@ -58,7 +57,7 @@ fn launch_ui(flyout: bool) {
     else {
         return;
     };
-    let mut command = Command::new(exe);
+    let mut command = crate::system::win::hidden(exe);
     if flyout {
         command.arg(FLYOUT_ARG);
     }
@@ -117,7 +116,7 @@ fn export_diagnostics() -> Result<(), String> {
         ));
     }
     let zip = String::from_utf8_lossy(&out.stdout).trim().to_owned();
-    let _ = std::process::Command::new("explorer")
+    let _ = crate::system::win::hidden("explorer")
         .arg(format!("/select,{zip}"))
         .spawn();
     Ok(())
@@ -151,7 +150,7 @@ pub fn run(devices: Arc<Devices>) {
                 crate::system::log::error(&format!("autostart change failed: {err}"));
             }
         } else if e.id == logs_id {
-            let _ = std::process::Command::new("explorer")
+            let _ = crate::system::win::hidden("explorer")
                 .arg(crate::system::log::dir())
                 .spawn();
         } else if e.id == diag_id {

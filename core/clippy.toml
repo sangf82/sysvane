@@ -1,0 +1,4 @@
+# The core has no console, so Windows opens a terminal window for every console program it starts.
+disallowed-methods = [
+    { path = "std::process::Command::new", reason = "opens a terminal window; use system::win::hidden" },
+]

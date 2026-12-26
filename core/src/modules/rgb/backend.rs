@@ -11,14 +11,12 @@ use crate::system::trust;
 use std::ffi::OsString;
 use std::io::Read;
 use std::os::windows::fs::MetadataExt;
-use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Stdio};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
 
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 pub const NOT_INSTALLED: &str = "OpenRGB 1.0 or later is not installed";
 /// Default LED count used when an OpenRGB Addressable ARGB header has never been sized yet (0 LEDs).
 /// OpenRGB skips `SetMode` on 0-LED zones; sizing once writes OpenRGB's `sizes.ors` permanently.
@@ -83,12 +81,11 @@ impl Backend for OpenRgbCli {
         }
         let args = build_args(action);
         crate::system::log::info(&format!("rgb: openrgb {args:?}"));
-        let mut child = Command::new(&exe)
+        let mut child = crate::system::win::hidden(&exe)
             .args(&args)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
-            .creation_flags(CREATE_NO_WINDOW)
             .spawn()
             .map_err(|e| format!("cannot start OpenRGB: {e}"))?;
         let output = spawn_reader(child.stdout.take(), RUN_CAP);
@@ -100,12 +97,11 @@ impl Backend for OpenRgbCli {
         if stray_running() {
             return Err("OpenRGB is still running".to_owned());
         }
-        let mut child = Command::new(&exe)
+        let mut child = crate::system::win::hidden(&exe)
             .args(["--noautoconnect", "--list-detailed"])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
-            .creation_flags(CREATE_NO_WINDOW)
             .spawn()
             .map_err(|e| format!("cannot scan OpenRGB devices: {e}"))?;
         let Some(out) = child.stdout.take() else {
@@ -275,12 +271,11 @@ fn init_empty_addressable_zones(exe: &std::path::Path, zones: &[(u8, usize)]) {
         "rgb: initializing {} empty addressable zone(s) to {DEFAULT_ARGB_LEDS} LEDs: {args:?}",
         zones.len()
     ));
-    let Ok(mut child) = Command::new(exe)
+    let Ok(mut child) = crate::system::win::hidden(exe)
         .args(&args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
-        .creation_flags(CREATE_NO_WINDOW)
         .spawn()
     else {
         return;

@@ -476,5 +476,14 @@
   "Setting": "Thiết lập",
   "Unknown device": "Thiết bị chưa rõ tên",
   "Automatic updates are not available in this preview window yet.": "Tự động cập nhật chưa khả dụng trong cửa sổ xem trước này.",
-  "Low battery threshold percentage (1–50%).": "Ngưỡng phần trăm cảnh báo pin yếu (1–50%)."
+  "Low battery threshold percentage (1–50%).": "Ngưỡng phần trăm cảnh báo pin yếu (1–50%).",
+  "The command is over {n} bytes.": "Lệnh dài quá {n} byte.",
+  "Too many commands are waiting.": "Có quá nhiều lệnh đang chờ.",
+  "The core connection changed; the command was not sent.": "Kết nối tới core đã đổi; lệnh chưa được gửi.",
+  "The core is not taking commands.": "Core không nhận lệnh.",
+  "The command did not reach the core: {why}": "Lệnh không tới được core: {why}",
+  "the core did not take it in time": "core không nhận kịp",
+  "The command was dropped.": "Lệnh đã bị bỏ.",
+  "No command pipe.": "Không có kênh gửi lệnh.",
+  "The log folder is missing or is not a regular folder.": "Thư mục nhật ký không có hoặc không phải thư mục thường."
 }
