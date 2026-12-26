@@ -163,7 +163,7 @@ impl Store {
             let prefs = Prefs {
                 theme: self.scheme.name().into(),
                 lang: self.lang.name().into(),
-                hidden_columns: self.hidden_columns.clone(),
+                hidden_columns: Some(self.hidden_columns.clone()),
             };
             // Losing a preference is not worth a message.
             let _ = prefs.save(path);
