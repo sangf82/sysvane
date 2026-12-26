@@ -2,9 +2,10 @@
 //! Uses only existing `wire/` commands; previews `data_dir(admin)/lcd/preview.jpg` under the
 //! core's 10 s preview lease (renewed every 4 s, ended on leave).
 
-use super::{PageId, follow};
+use super::PageId;
+use super::rgb::{Choice, HeldSelect, selected_aria};
 use crate::host;
-use crate::i18n::{t, tf};
+use crate::i18n::{Lang, t, tf};
 use crate::store::Store;
 use crate::theme::strong_border;
 use crate::widgets::{
@@ -13,16 +14,19 @@ use crate::widgets::{
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::component::select::{Select, SelectEvent, SelectItem, SelectState};
+use gpui_kit::component::select::{Select, SelectEvent};
 use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
-use gpui_kit::component::{ActiveTheme, Disableable, Sizable};
+use gpui_kit::component::{ActiveTheme, Disableable, Selectable, Sizable};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
+use image::ImageDecoder as _;
+use image::metadata::Orientation;
 use std::collections::HashMap;
 use std::io::Write as _;
+use std::os::windows::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use sysvane_wire::{ControlId, ControlValue, Device, DeviceId, DeviceStatus, LcdCard, Snapshot};
 
 // The panel is 1600×720; the core's preview stacks two 800×360 pictures (shown on top, bare below).
@@ -31,6 +35,7 @@ const PANEL_H: f32 = 720.;
 const PANEL_W_U32: u32 = 1600;
 const PANEL_H_U32: u32 = 720;
 const MAX_WIDTH: f32 = 960.;
+const MAX_THEME_NAME_LEN: usize = 40;
 const MAX_PREVIEW_BYTES: u64 = 512 * 1024;
 const MAX_IMAGE_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_IMAGE_DIM: u32 = 8192;
@@ -42,14 +47,124 @@ const MAX_SIZE: i64 = 400;
 const MAX_CAROUSEL: usize = 16;
 const LEASE_RENEW: Duration = Duration::from_secs(4);
 const PREVIEW_POLL: Duration = Duration::from_millis(200);
+const PENDING_PATIENCE: Duration = Duration::from_secs(3);
+const STAGED_PREFIX: &str = "sysvane-lcd-bg-";
+/// Keep recently staged files so the core's async reader always has time to open them.
+const STAGED_MAX_AGE: Duration = Duration::from_secs(120);
+const REPARSE_POINT: u32 = 0x400;
 
-static STAGED_BG: Mutex<Option<PathBuf>> = Mutex::new(None);
+/// User-private staging folder `%LOCALAPPDATA%\SysVane\tmp`, matching `core/src/modules/lcd/display.rs`
+/// (`validate_local_image_path` + `non_admin_can_read`) without touching shared `%TEMP%`.
+fn staging_dir() -> Result<PathBuf, String> {
+    let base = sysvane_wire::data_dir(false);
+    ensure_real_dir(&base)?;
+    let tmp = base.join("tmp");
+    ensure_real_dir(&tmp)?;
+    Ok(tmp)
+}
 
-fn cleanup_staged_bg() {
-    if let Ok(mut guard) = STAGED_BG.lock()
-        && let Some(prev) = guard.take()
-    {
-        let _ = std::fs::remove_file(prev);
+fn ensure_real_dir(path: &Path) -> Result<(), String> {
+    if !path.exists() {
+        std::fs::create_dir_all(path).map_err(|e| {
+            tf(
+                "Could not access the temp folder: {why}",
+                &[("why", &e.to_string())],
+            )
+        })?;
+    }
+    let meta = std::fs::symlink_metadata(path).map_err(|e| {
+        tf(
+            "Could not access the temp folder: {why}",
+            &[("why", &e.to_string())],
+        )
+    })?;
+    if !meta.is_dir() || meta.file_attributes() & REPARSE_POINT != 0 {
+        return Err(tf(
+            "Could not access the temp folder: {why}",
+            &[("why", "not a regular folder")],
+        ));
+    }
+    Ok(())
+}
+
+/// Removes staged background JPEGs older than `STAGED_MAX_AGE` so we never delete a file the core
+/// has not opened yet. Safe to call on upload, drop, and app exit.
+pub fn cleanup_old_staged_bg() {
+    let Ok(dir) = staging_dir() else {
+        return;
+    };
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let now = SystemTime::now();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if !name.starts_with(STAGED_PREFIX) || !name.ends_with(".jpg") {
+            continue;
+        }
+        if let Ok(meta) = entry.metadata()
+            && meta.is_file()
+            && let Ok(modified) = meta.modified()
+            && now.duration_since(modified).unwrap_or_default() >= STAGED_MAX_AGE
+        {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
+/// Swaps `(w, h)` for 90°/270° EXIF orientations so preview and export agree.
+fn oriented_dimensions(w: u32, h: u32, orientation: Orientation) -> (u32, u32) {
+    match orientation {
+        Orientation::Rotate90
+        | Orientation::Rotate270
+        | Orientation::Rotate90FlipH
+        | Orientation::Rotate270FlipH => (h, w),
+        _ => (w, h),
+    }
+}
+
+/// Composites RGBA bytes onto `#000000` so transparent PNG areas become black instead of raw RGB junk.
+fn blend_over_black(rgba: &[u8]) -> Vec<u8> {
+    let mut rgb = Vec::with_capacity((rgba.len() / 4) * 3);
+    for px in rgba.as_chunks::<4>().0 {
+        let a = u16::from(px[3]);
+        rgb.push(((u16::from(px[0]) * a + 127) / 255) as u8);
+        rgb.push(((u16::from(px[1]) * a + 127) / 255) as u8);
+        rgb.push(((u16::from(px[2]) * a + 127) / 255) as u8);
+    }
+    rgb
+}
+
+/// Adjusts pan offset so zooming keeps the point at the center of the 1600×720 panel fixed.
+fn zoom_around_center(panel_dx: f32, panel_dy: f32, old_zoom: f32, new_zoom: f32) -> (f32, f32) {
+    if old_zoom <= 0.0 || new_zoom <= 0.0 {
+        return (panel_dx, panel_dy);
+    }
+    let ratio = new_zoom / old_zoom;
+    (panel_dx * ratio, panel_dy * ratio)
+}
+
+/// Generation counter guarding async image pick / decode / encode tasks against stale completions.
+#[derive(Default)]
+struct BgPickSeq {
+    current: u64,
+}
+
+impl BgPickSeq {
+    fn next(&mut self) -> u64 {
+        self.current += 1;
+        self.current
+    }
+
+    fn invalidate(&mut self) {
+        self.current += 1;
+    }
+
+    fn is_current(&self, seq: u64) -> bool {
+        self.current == seq
     }
 }
 
@@ -140,25 +255,59 @@ fn visible_region(src_w: u32, src_h: u32, p: BgPlacement) -> Option<CropRect> {
     })
 }
 
-fn check_image_bounds(path: &Path) -> Result<(u32, u32), String> {
-    let meta = std::fs::metadata(path).map_err(|e| e.to_string())?;
+fn decode_oriented_rgb(path: &Path) -> Result<image::RgbImage, String> {
+    let meta = std::fs::metadata(path)
+        .map_err(|e| tf("Could not read image: {why}", &[("why", &e.to_string())]))?;
     if meta.len() > MAX_IMAGE_BYTES {
-        return Err("Image is larger than 8 MB.".into());
+        return Err(t("Image is larger than 8 MB.").into());
     }
-    let reader = image::ImageReader::open(path)
-        .map_err(|e| e.to_string())?
+    let mut reader = image::ImageReader::open(path)
+        .map_err(|e| tf("Could not read image: {why}", &[("why", &e.to_string())]))?
         .with_guessed_format()
-        .map_err(|e| e.to_string())?;
-    let (w, h) = reader.into_dimensions().map_err(|e| e.to_string())?;
+        .map_err(|e| tf("Could not read image: {why}", &[("why", &e.to_string())]))?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_IMAGE_DIM);
+    limits.max_image_height = Some(MAX_IMAGE_DIM);
+    limits.max_alloc = Some(MAX_DECODE_ALLOC);
+    reader.limits(limits);
+
+    let mut decoder = reader
+        .into_decoder()
+        .map_err(|e| tf("Could not read image: {why}", &[("why", &e.to_string())]))?;
+    let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
+    let (raw_w, raw_h) = decoder.dimensions();
+    let (w, h) = oriented_dimensions(raw_w, raw_h, orientation);
     if w == 0 || h == 0 || w > MAX_IMAGE_DIM || h > MAX_IMAGE_DIM {
-        return Err(format!(
-            "Image dimensions {w}×{h} exceed the {MAX_IMAGE_DIM}×{MAX_IMAGE_DIM} limit."
+        return Err(tf(
+            "Image dimensions {w}×{h} exceed the {max}×{max} limit.",
+            &[
+                ("w", &w.to_string()),
+                ("h", &h.to_string()),
+                ("max", &MAX_IMAGE_DIM.to_string()),
+            ],
         ));
     }
     if u64::from(w) * u64::from(h) > MAX_IMAGE_PIXELS {
-        return Err("Image has too many pixels.".into());
+        return Err(t("Image has too many pixels.").into());
     }
-    Ok((w, h))
+
+    let mut img = image::DynamicImage::from_decoder(decoder)
+        .map_err(|e| tf("Could not read image: {why}", &[("why", &e.to_string())]))?;
+    img.apply_orientation(orientation);
+    let rgba = img.into_rgba8();
+    let (ow, oh) = rgba.dimensions();
+    let blended = blend_over_black(rgba.as_raw());
+    image::RgbImage::from_raw(ow, oh, blended)
+        .ok_or_else(|| t("Encoded background image is invalid or larger than 8 MB.").into())
+}
+
+fn validate_gif_file(path: &Path) -> Result<(), String> {
+    let meta = std::fs::metadata(path)
+        .map_err(|e| tf("Could not read image: {why}", &[("why", &e.to_string())]))?;
+    if meta.len() > MAX_IMAGE_BYTES {
+        return Err(t("Image is larger than 8 MB.").into());
+    }
+    Ok(())
 }
 
 fn encode_and_stage_bg(
@@ -168,18 +317,8 @@ fn encode_and_stage_bg(
     panel_dx: f32,
     panel_dy: f32,
 ) -> Result<String, String> {
-    let (src_w, src_h) = check_image_bounds(path)?;
-    let mut limits = image::Limits::default();
-    limits.max_image_width = Some(MAX_IMAGE_DIM);
-    limits.max_image_height = Some(MAX_IMAGE_DIM);
-    limits.max_alloc = Some(MAX_DECODE_ALLOC);
-
-    let mut reader = image::ImageReader::open(path)
-        .map_err(|e| e.to_string())?
-        .with_guessed_format()
-        .map_err(|e| e.to_string())?;
-    reader.limits(limits);
-    let src = reader.decode().map_err(|e| e.to_string())?.into_rgb8();
+    let src = decode_oriented_rgb(path)?;
+    let (src_w, src_h) = src.dimensions();
 
     let mut canvas = image::RgbImage::new(PANEL_W_U32, PANEL_H_U32);
     let placement = bg_placement(src_w, src_h, cover, zoom, panel_dx, panel_dy);
@@ -192,25 +331,36 @@ fn encode_and_stage_bg(
 
     let mut jpeg = Vec::with_capacity(128 * 1024);
     let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, JPEG_QUALITY);
-    encoder.encode_image(&canvas).map_err(|e| e.to_string())?;
+    encoder
+        .encode_image(&canvas)
+        .map_err(|e| tf("Could not read image: {why}", &[("why", &e.to_string())]))?;
     if jpeg.len() as u64 > MAX_IMAGE_BYTES || !jpeg.starts_with(&[0xff, 0xd8, 0xff]) {
-        return Err("Encoded background image is invalid or larger than 8 MB.".into());
+        return Err(t("Encoded background image is invalid or larger than 8 MB.").into());
     }
 
-    cleanup_staged_bg();
+    cleanup_old_staged_bg();
+    let dir = staging_dir()?;
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
-    let staged =
-        std::env::temp_dir().join(format!("sysvane-lcd-bg-{}-{nanos}.jpg", std::process::id()));
+    let staged = dir.join(format!("{STAGED_PREFIX}{}-{nanos}.jpg", std::process::id()));
     let mut file = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(&staged)
-        .map_err(|e| e.to_string())?;
-    file.write_all(&jpeg).map_err(|e| e.to_string())?;
-    if let Ok(mut guard) = STAGED_BG.lock() {
-        *guard = Some(staged.clone());
+        .map_err(|e| {
+            tf(
+                "Could not access the temp folder: {why}",
+                &[("why", &e.to_string())],
+            )
+        })?;
+    if let Err(e) = file.write_all(&jpeg) {
+        drop(file);
+        let _ = std::fs::remove_file(&staged);
+        return Err(tf(
+            "Could not access the temp folder: {why}",
+            &[("why", &e.to_string())],
+        ));
     }
     Ok(staged.to_string_lossy().into_owned())
 }
@@ -240,24 +390,6 @@ struct CardOver {
     x: i32,
     y: i32,
     size: u32,
-}
-
-#[derive(Clone, PartialEq, Eq)]
-struct Choice {
-    value: String,
-    label: SharedString,
-}
-
-impl SelectItem for Choice {
-    type Value = String;
-
-    fn title(&self) -> SharedString {
-        self.label.clone()
-    }
-
-    fn value(&self) -> &Self::Value {
-        &self.value
-    }
 }
 
 struct BgFit {
@@ -349,15 +481,17 @@ struct LcdPage {
     scroll: Scroll,
     enable: Entity<HeldToggle>,
     brightness: Option<Entity<HeldSlider>>,
-    theme_select: Entity<SelectState<Vec<Choice>>>,
-    themes_cache: Vec<String>,
+    theme_select: HeldSelect,
     last_theme: String,
     save_name_input: Entity<InputState>,
     secs_input: Entity<InputState>,
     size_input: Entity<InputState>,
     editing_secs: bool,
     editing_size: bool,
+    secs_pending: Option<(i64, Instant)>,
+    carousel_pending: Option<(Vec<String>, Instant)>,
     tab: Tab,
+    tab_focus: [FocusHandle; 3],
     selected_card: usize,
     drafts: HashMap<usize, CardOver>,
     dragging_card: Option<(usize, f32, f32)>,
@@ -367,11 +501,14 @@ struct LcdPage {
     preview_image: Option<Arc<Image>>,
     preview_width: f32,
     fitting: Option<BgFit>,
+    picking: bool,
+    bg_seq: BgPickSeq,
     error: Option<String>,
     visible: bool,
     syncing: bool,
     lease_seq: u64,
     poll_seq: u64,
+    last_lang: Lang,
 }
 
 pub fn build(store: Entity<Store>, window: &mut Window, cx: &mut App) -> AnyView {
@@ -390,16 +527,34 @@ impl LcdPage {
             )
         });
 
-        let theme_select = cx.new(|cx| SelectState::new(Vec::<Choice>::new(), None, window, cx));
+        let theme_select = HeldSelect::new(Vec::new(), None, window, cx);
         cx.subscribe_in(
-            &theme_select,
+            &theme_select.state,
             window,
-            |this, _, event: &SelectEvent<Vec<Choice>>, _, cx| {
-                if this.syncing {
+            |this, _, event: &SelectEvent<Vec<Choice>>, window, cx| {
+                if this.syncing || this.theme_select.syncing {
                     return;
                 }
                 if let SelectEvent::Confirm(Some(v)) = event {
-                    this.send(ControlId::Profile, ControlValue::Text(v.clone()), cx);
+                    let ticket = this.theme_select.pick(v.clone());
+                    this.error = None;
+                    let reply = this.store.read(cx).send(
+                        DeviceId::Lcd,
+                        ControlId::Profile,
+                        ControlValue::Text(v.clone()),
+                    );
+                    cx.spawn_in(window, async move |this, cx| {
+                        let res = reply.await;
+                        let _ = this.update_in(cx, |this, window, cx| {
+                            this.theme_select.answered(ticket, res.is_ok(), window, cx);
+                            if let Err(e) = res {
+                                this.error = Some(e);
+                            }
+                            cx.notify();
+                        });
+                    })
+                    .detach();
+                    cx.notify();
                 }
             },
         )
@@ -410,8 +565,13 @@ impl LcdPage {
         cx.subscribe_in(
             &save_name_input,
             window,
-            |this, _, event: &InputEvent, window, cx| {
+            |this, state, event: &InputEvent, window, cx| {
                 if matches!(event, InputEvent::Change) {
+                    let cur = state.read(cx).value();
+                    if cur.chars().count() > MAX_THEME_NAME_LEN {
+                        let trimmed: String = cur.chars().take(MAX_THEME_NAME_LEN).collect();
+                        state.update(cx, |s, cx| s.set_value(trimmed, window, cx));
+                    }
                     cx.notify();
                 }
                 if matches!(event, InputEvent::PressEnter { .. }) {
@@ -449,20 +609,27 @@ impl LcdPage {
         )
         .detach();
 
+        let last_lang = store.read(cx).lang;
         let mut page = Self {
             store: store.clone(),
             scroll: Scroll::new(cx),
             enable,
             brightness: None,
             theme_select,
-            themes_cache: Vec::new(),
             last_theme: String::new(),
             save_name_input,
             secs_input,
             size_input,
             editing_secs: false,
             editing_size: false,
+            secs_pending: None,
+            carousel_pending: None,
             tab: Tab::Theme,
+            tab_focus: [
+                cx.focus_handle().tab_stop(true),
+                cx.focus_handle().tab_stop(true),
+                cx.focus_handle().tab_stop(true),
+            ],
             selected_card: 0,
             drafts: HashMap::new(),
             dragging_card: None,
@@ -472,42 +639,56 @@ impl LcdPage {
             preview_image: None,
             preview_width: 640.,
             fitting: None,
+            picking: false,
+            bg_seq: BgPickSeq::default(),
             error: None,
             visible: true,
             syncing: false,
             lease_seq: 0,
             poll_seq: 0,
+            last_lang,
         };
 
         if let Some(snap) = store.read(cx).snap.clone() {
             page.sync_from_snapshot(&snap, window, cx);
         }
 
+        page.start_preview(cx);
+
+        // Single observer combining visibility transitions, language refresh, and snapshot sync.
         let store_obs = store.clone();
         cx.observe_in(&store, window, move |this, _, window, cx| {
             let state = store_obs.read(cx);
-            if !super::shown(state, PageId::Lcd) {
+            let now_visible = super::shown(state, PageId::Lcd);
+            let lang = state.lang;
+            let snap = state.snap.clone();
+            if now_visible != this.visible {
+                this.visible = now_visible;
+                if now_visible {
+                    this.start_preview(cx);
+                } else {
+                    this.stop_preview(cx);
+                    this.dragging_card = None;
+                    this.resizing_card = None;
+                    this.bg_seq.invalidate();
+                    this.picking = false;
+                }
+            }
+            if !now_visible {
                 return;
             }
-            if let Some(snap) = state.snap.clone() {
+            if lang != this.last_lang {
+                this.last_lang = lang;
+                this.save_name_input.update(cx, |s, cx| {
+                    s.set_placeholder(t("Name for the shown theme"), window, cx);
+                });
+            }
+            if let Some(snap) = snap {
                 this.sync_from_snapshot(&snap, window, cx);
             }
             cx.notify();
         })
         .detach();
-
-        page.start_preview(cx);
-
-        follow(&store, PageId::Lcd, cx, |this, visible, cx| {
-            this.visible = visible;
-            if visible {
-                this.start_preview(cx);
-            } else {
-                this.stop_preview(cx);
-                this.dragging_card = None;
-                this.resizing_card = None;
-            }
-        });
 
         page
     }
@@ -552,41 +733,43 @@ impl LcdPage {
         .detach();
 
         // Poll preview.jpg on a background executor so the UI thread never blocks on disk I/O.
+        // Skip reading disk when offline or when no LCD device is reported.
         cx.spawn(async move |this, cx| {
             loop {
-                let admin = this
+                let target = this
                     .update(cx, |this, cx| {
                         if !this.visible || this.poll_seq != poll {
                             return None;
                         }
-                        Some(
-                            this.store
-                                .read(cx)
-                                .snap
-                                .as_deref()
-                                .is_some_and(|s| s.host.admin),
-                        )
+                        let st = this.store.read(cx);
+                        let should_read =
+                            st.online() && st.snap.as_deref().and_then(lcd_device).is_some();
+                        let admin = st.snap.as_deref().is_some_and(|s| s.host.admin);
+                        Some((should_read, admin))
                     })
                     .ok()
                     .flatten();
-                let Some(admin) = admin else {
+                let Some((should_read, admin)) = target else {
                     break;
                 };
-                let bytes = cx
-                    .background_executor()
-                    .spawn(async move { read_preview_jpeg(admin) })
-                    .await;
-                if let Some(bytes) = bytes {
-                    let _ = this.update(cx, |this, cx| {
-                        if this.visible && this.poll_seq == poll && bytes != this.preview_bytes {
-                            this.preview_image = Some(Arc::new(Image::from_bytes(
-                                ImageFormat::Jpeg,
-                                bytes.clone(),
-                            )));
-                            this.preview_bytes = bytes;
-                            cx.notify();
-                        }
-                    });
+                if should_read {
+                    let bytes = cx
+                        .background_executor()
+                        .spawn(async move { read_preview_jpeg(admin) })
+                        .await;
+                    if let Some(bytes) = bytes {
+                        let _ = this.update(cx, |this, cx| {
+                            if this.visible && this.poll_seq == poll && bytes != this.preview_bytes
+                            {
+                                this.preview_image = Some(Arc::new(Image::from_bytes(
+                                    ImageFormat::Jpeg,
+                                    bytes.clone(),
+                                )));
+                                this.preview_bytes = bytes;
+                                cx.notify();
+                            }
+                        });
+                    }
                 }
                 cx.background_executor().timer(PREVIEW_POLL).await;
             }
@@ -610,6 +793,12 @@ impl LcdPage {
         let Some(d) = lcd_device(snap) else {
             return;
         };
+        let on = lcd_on(snap);
+        if !on && (self.picking || self.fitting.is_some()) {
+            self.bg_seq.invalidate();
+            self.picking = false;
+            self.fitting = None;
+        }
         self.syncing = true;
 
         // Brightness slider (only created when core exposes `brightness`).
@@ -633,20 +822,15 @@ impl LcdPage {
             }));
         }
 
-        // Theme list and active theme.
-        if d.profiles != self.themes_cache {
-            self.themes_cache = d.profiles.clone();
-            let items: Vec<Choice> = d
-                .profiles
-                .iter()
-                .map(|p| Choice {
-                    value: p.clone(),
-                    label: SharedString::from(p.clone()),
-                })
-                .collect();
-            self.theme_select
-                .update(cx, |s, cx| s.set_items(items, window, cx));
-        }
+        // Theme list and active theme via shared HeldSelect (never resets open menu every second).
+        let items: Vec<Choice> = d
+            .profiles
+            .iter()
+            .map(|p| Choice {
+                value: p.clone(),
+                label: SharedString::from(p.clone()),
+            })
+            .collect();
         let current_theme = lcd_text(snap, &ControlId::Profile)
             .filter(|t| d.profiles.iter().any(|p| p == t))
             .or_else(|| d.profiles.first().map(String::as_str))
@@ -657,9 +841,32 @@ impl LcdPage {
             self.drafts.clear();
             self.selected_card = 0;
         }
-        if !current_theme.is_empty() {
-            self.theme_select
-                .update(cx, |s, cx| s.set_selected_value(&current_theme, window, cx));
+        self.theme_select.sync(
+            items,
+            (!current_theme.is_empty()).then_some(current_theme.as_str()),
+            window,
+            cx,
+        );
+
+        // Clear carousel_pending when snapshot matches or timed out.
+        let snap_carousel: Vec<String> = lcd_text(snap, &ControlId::CarouselThemes)
+            .unwrap_or("")
+            .split(',')
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect();
+        if let Some((wanted, at)) = &self.carousel_pending
+            && (*wanted == snap_carousel || at.elapsed() >= PENDING_PATIENCE)
+        {
+            self.carousel_pending = None;
+        }
+
+        // Clear secs_pending when snapshot matches or timed out.
+        let snap_secs = lcd_int(snap, &ControlId::Carousel).unwrap_or(0);
+        if let Some((wanted, at)) = self.secs_pending
+            && (wanted == snap_secs || at.elapsed() >= PENDING_PATIENCE)
+        {
+            self.secs_pending = None;
         }
 
         // Drop card drafts once core reports matching coordinates.
@@ -674,23 +881,27 @@ impl LcdPage {
 
         // Sync numeric inputs when not focused.
         if !self.editing_secs {
-            let secs = lcd_int(snap, &ControlId::Carousel).unwrap_or(0).to_string();
+            let secs = self.secs_pending.map_or(snap_secs, |(w, _)| w).to_string();
             if self.secs_input.read(cx).value().as_ref() != secs {
                 self.secs_input
                     .update(cx, |s, cx| s.set_value(secs, window, cx));
             }
         }
         if !self.editing_size {
-            let size_text = self
-                .card_at(d, self.selected_card)
-                .map_or_else(String::new, |(_, _, s)| s.to_string());
-            if self.size_input.read(cx).value().as_ref() != size_text {
-                self.size_input
-                    .update(cx, |s, cx| s.set_value(size_text, window, cx));
-            }
+            self.sync_size_input(d, window, cx);
         }
 
         self.syncing = false;
+    }
+
+    fn sync_size_input(&mut self, d: &Device, window: &mut Window, cx: &mut Context<Self>) {
+        let size_text = self
+            .card_at(d, self.selected_card)
+            .map_or_else(String::new, |(_, _, s)| s.to_string());
+        if self.size_input.read(cx).value().as_ref() != size_text {
+            self.size_input
+                .update(cx, |s, cx| s.set_value(size_text, window, cx));
+        }
     }
 
     fn card_at(&self, d: &Device, idx: usize) -> Option<(i32, i32, u32)> {
@@ -776,18 +987,59 @@ impl LcdPage {
         self.editing_secs = false;
         let raw = self.secs_input.read(cx).value().trim().to_string();
         let Ok(n) = raw.parse::<i64>() else {
+            // Restore current value on invalid text.
+            let fallback = self
+                .secs_pending
+                .map(|(w, _)| w)
+                .or_else(|| {
+                    self.store
+                        .read(cx)
+                        .snap
+                        .as_deref()
+                        .and_then(|s| lcd_int(s, &ControlId::Carousel))
+                })
+                .unwrap_or(0);
+            self.secs_input
+                .update(cx, |s, cx| s.set_value(fallback.to_string(), window, cx));
             return;
         };
         let clamped = clamp_carousel_secs(n);
+        self.secs_pending = Some((clamped, Instant::now()));
         self.secs_input
             .update(cx, |s, cx| s.set_value(clamped.to_string(), window, cx));
-        self.send(ControlId::Carousel, ControlValue::Int(clamped), cx);
+        self.error = None;
+        let reply = self.store.read(cx).send(
+            DeviceId::Lcd,
+            ControlId::Carousel,
+            ControlValue::Int(clamped),
+        );
+        cx.spawn_in(window, async move |this, cx| {
+            if let Err(e) = reply.await {
+                let _ = this.update_in(cx, |this, window, cx| {
+                    this.error = Some(e);
+                    this.secs_pending = None;
+                    if let Some(snap) = this.store.read(cx).snap.clone() {
+                        let secs = lcd_int(&snap, &ControlId::Carousel).unwrap_or(0);
+                        this.secs_input
+                            .update(cx, |s, cx| s.set_value(secs.to_string(), window, cx));
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+        cx.notify();
     }
 
     fn commit_size(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.editing_size = false;
         let raw = self.size_input.read(cx).value().trim().to_string();
         let Ok(n) = raw.parse::<f32>() else {
+            if let Some(snap) = self.store.read(cx).snap.clone()
+                && let Some(d) = lcd_device(&snap)
+            {
+                self.sync_size_input(d, window, cx);
+            }
             return;
         };
         if let Some(snap) = self.store.read(cx).snap.clone()
@@ -795,57 +1047,86 @@ impl LcdPage {
             && let Some((x, y, _)) = self.card_at(d, self.selected_card)
         {
             self.move_card(d, self.selected_card, x as f32, y as f32, n);
-            self.size_input.update(cx, |s, cx| {
-                s.set_value(
-                    (n.round() as i64).clamp(MIN_SIZE, MAX_SIZE).to_string(),
-                    window,
-                    cx,
-                )
-            });
+            self.sync_size_input(d, window, cx);
             cx.notify();
         }
     }
 
     fn pick_image(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.picking || self.fitting.is_some() {
+            return;
+        }
+        let seq = self.bg_seq.next();
+        self.picking = true;
+        self.error = None;
+        cx.notify();
+
         let task = host::pick_image(cx);
         cx.spawn_in(window, async move |this, cx| {
             let Some(path) = task.await else {
+                let _ = this.update(cx, |this, cx| {
+                    if this.bg_seq.is_current(seq) {
+                        this.picking = false;
+                        cx.notify();
+                    }
+                });
                 return;
             };
             if is_gif(&path) {
-                let len = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-                if len > MAX_IMAGE_BYTES {
-                    let _ = this.update(cx, |this, cx| {
-                        this.error = Some("Image is larger than 8 MB.".into());
-                        cx.notify();
-                    });
-                    return;
-                }
+                let check_path = path.clone();
+                let res = cx
+                    .background_executor()
+                    .spawn(async move { validate_gif_file(&check_path) })
+                    .await;
                 let _ = this.update(cx, |this, cx| {
-                    this.send(
-                        ControlId::ImportBackground,
-                        ControlValue::Text(path.to_string_lossy().into_owned()),
-                        cx,
-                    );
+                    if !this.bg_seq.is_current(seq) {
+                        return;
+                    }
+                    this.picking = false;
+                    match res {
+                        Ok(()) => {
+                            let active = this.visible
+                                && this.store.read(cx).online()
+                                && this.store.read(cx).snap.as_deref().is_some_and(lcd_on);
+                            if active {
+                                this.send(
+                                    ControlId::ImportBackground,
+                                    ControlValue::Text(path.to_string_lossy().into_owned()),
+                                    cx,
+                                );
+                            }
+                        }
+                        Err(err) => {
+                            this.error = Some(err);
+                            cx.notify();
+                        }
+                    }
                 });
                 return;
             }
-            let check_path = path.clone();
-            let bounds = cx
+            let decode_path = path.clone();
+            let decoded = cx
                 .background_executor()
-                .spawn(async move { check_image_bounds(&check_path) })
+                .spawn(async move { decode_oriented_rgb(&decode_path).map(|img| img.dimensions()) })
                 .await;
-            let (src_w, src_h) = match bounds {
+            let (src_w, src_h) = match decoded {
                 Ok(dims) => dims,
                 Err(err) => {
                     let _ = this.update(cx, |this, cx| {
-                        this.error = Some(err);
-                        cx.notify();
+                        if this.bg_seq.is_current(seq) {
+                            this.picking = false;
+                            this.error = Some(err);
+                            cx.notify();
+                        }
                     });
                     return;
                 }
             };
             let _ = this.update_in(cx, |this, window, cx| {
+                if !this.bg_seq.is_current(seq) {
+                    return;
+                }
+                this.picking = false;
                 let slider = cx.new(|_| {
                     SliderState::new()
                         .min(0.5)
@@ -855,10 +1136,14 @@ impl LcdPage {
                 });
                 cx.subscribe_in(&slider, window, |this, _, event: &SliderEvent, _, cx| {
                     if let Some(fit) = &mut this.fitting {
-                        let v = match event {
+                        let new_zoom = match event {
                             SliderEvent::Change(r) | SliderEvent::Release(r) => r.end(),
                         };
-                        fit.zoom = v;
+                        let (nx, ny) =
+                            zoom_around_center(fit.panel_dx, fit.panel_dy, fit.zoom, new_zoom);
+                        fit.panel_dx = nx;
+                        fit.panel_dy = ny;
+                        fit.zoom = new_zoom;
                         cx.notify();
                     }
                 })
@@ -888,6 +1173,7 @@ impl LcdPage {
         if fit.encoding {
             return;
         }
+        let seq = self.bg_seq.next();
         fit.encoding = true;
         self.error = None;
         let path = fit.path.clone();
@@ -902,21 +1188,35 @@ impl LcdPage {
             .spawn(async move { encode_and_stage_bg(&path, cover, zoom, panel_dx, panel_dy) });
         cx.spawn(async move |this, cx| {
             let result = encoded.await;
-            let _ = this.update(cx, |this, cx| match result {
-                Ok(staged_path) => {
-                    this.fitting = None;
-                    this.send(
-                        ControlId::ImportBackground,
-                        ControlValue::Text(staged_path),
-                        cx,
-                    );
-                }
-                Err(err) => {
-                    if let Some(fit) = &mut this.fitting {
-                        fit.encoding = false;
+            let _ = this.update(cx, |this, cx| {
+                let still_valid = this.bg_seq.is_current(seq)
+                    && this.visible
+                    && this.fitting.is_some()
+                    && this.store.read(cx).online()
+                    && this.store.read(cx).snap.as_deref().is_some_and(lcd_on);
+                match result {
+                    Ok(staged_path) => {
+                        if !still_valid {
+                            let _ = std::fs::remove_file(&staged_path);
+                            return;
+                        }
+                        this.fitting = None;
+                        this.send(
+                            ControlId::ImportBackground,
+                            ControlValue::Text(staged_path),
+                            cx,
+                        );
                     }
-                    this.error = Some(err);
-                    cx.notify();
+                    Err(err) => {
+                        if !this.bg_seq.is_current(seq) {
+                            return;
+                        }
+                        if let Some(fit) = &mut this.fitting {
+                            fit.encoding = false;
+                        }
+                        this.error = Some(err);
+                        cx.notify();
+                    }
                 }
             });
         })
@@ -985,6 +1285,14 @@ impl LcdPage {
                         }
                     }))
                     .on_mouse_up(
+                        MouseButton::Left,
+                        cx.listener(|this, _: &MouseUpEvent, _, _| {
+                            if let Some(fit) = &mut this.fitting {
+                                fit.dragging = None;
+                            }
+                        }),
+                    )
+                    .on_mouse_up_out(
                         MouseButton::Left,
                         cx.listener(|this, _: &MouseUpEvent, _, _| {
                             if let Some(fit) = &mut this.fitting {
@@ -1062,17 +1370,25 @@ impl LcdPage {
                             .primary()
                             .small()
                             .disabled(!online || busy)
-                            .accessibility_label(t("Use this image"))
-                            .label(t("Use this image"))
+                            .accessibility_label(if busy {
+                                t("Encoding…")
+                            } else {
+                                t("Use this image")
+                            })
+                            .label(if busy {
+                                t("Encoding…")
+                            } else {
+                                t("Use this image")
+                            })
                             .on_click(cx.listener(|this, _, _, cx| this.apply_bg_fit(cx))),
                     )
                     .child(
                         Button::new("lcd-bg-cancel")
                             .small()
-                            .disabled(busy)
                             .accessibility_label(t("Cancel"))
                             .label(t("Cancel"))
                             .on_click(cx.listener(|this, _, _, cx| {
+                                this.bg_seq.invalidate();
                                 this.fitting = None;
                                 cx.notify();
                             })),
@@ -1117,7 +1433,7 @@ impl LcdPage {
         };
 
         let mut overlay_handles = Vec::new();
-        if handles {
+        if handles && self.preview_image.is_some() {
             for (i, card) in d.cards.iter().enumerate() {
                 let Some((cx_i, cy_i, size)) = self.card_at(d, i) else {
                     continue;
@@ -1236,7 +1552,10 @@ impl LcdPage {
                     .border_color(strong_border(cx))
                     .overflow_hidden()
                     .when(handles, |el| {
-                        el.on_key_down(cx.listener(move |this, e: &KeyDownEvent, _, cx| {
+                        el.on_key_down(cx.listener(move |this, e: &KeyDownEvent, window, cx| {
+                            if !this.store.read(cx).online() {
+                                return;
+                            }
                             let step = if e.keystroke.modifiers.shift { 10. } else { 1. };
                             let (dx, dy, ds) = match e.keystroke.key.as_str() {
                                 "w" => (0., -step, 0.),
@@ -1258,11 +1577,12 @@ impl LcdPage {
                                     y as f32 + dy,
                                     sz as f32 + ds,
                                 );
+                                this.sync_size_input(d, window, cx);
                                 cx.stop_propagation();
                                 cx.notify();
                             }
                         }))
-                        .on_mouse_move(cx.listener(move |this, e: &MouseMoveEvent, _, cx| {
+                        .on_mouse_move(cx.listener(move |this, e: &MouseMoveEvent, window, cx| {
                             if let Some((i, ox, oy)) = this.dragging_card {
                                 let x = ((f32::from(e.position.x) - ox) / w) * PANEL_W;
                                 let y = ((f32::from(e.position.y) - oy) / h) * PANEL_H;
@@ -1283,11 +1603,19 @@ impl LcdPage {
                                     let new_sz =
                                         (sz as f32 * (new_w / old_w.max(1.))).max(MIN_SIZE as f32);
                                     this.move_card(d, i, x as f32, y as f32, new_sz);
+                                    this.sync_size_input(d, window, cx);
                                     cx.notify();
                                 }
                             }
                         }))
                         .on_mouse_up(
+                            MouseButton::Left,
+                            cx.listener(|this, _: &MouseUpEvent, _, _| {
+                                this.dragging_card = None;
+                                this.resizing_card = None;
+                            }),
+                        )
+                        .on_mouse_up_out(
                             MouseButton::Left,
                             cx.listener(|this, _: &MouseUpEvent, _, _| {
                                 this.dragging_card = None;
@@ -1347,7 +1675,7 @@ impl LcdPage {
 
 impl Drop for LcdPage {
     fn drop(&mut self) {
-        // Best-effort release handled by `pages::follow` on navigation; the 10 s core lease expires otherwise.
+        cleanup_old_staged_bg();
     }
 }
 
@@ -1391,12 +1719,18 @@ impl Render for LcdPage {
         let failed = d.status == DeviceStatus::Failed || d.error.is_some();
         let active = on && !failed;
         let controls_ok = online && active;
-        let chosen: Vec<String> = lcd_text(&snap, &ControlId::CarouselThemes)
-            .unwrap_or("")
-            .split(',')
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .collect();
+        let chosen: Vec<String> = self
+            .carousel_pending
+            .as_ref()
+            .map(|(v, _)| v.clone())
+            .unwrap_or_else(|| {
+                lcd_text(&snap, &ControlId::CarouselThemes)
+                    .unwrap_or("")
+                    .split(',')
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .collect()
+            });
         let save_empty = self.save_name_input.read(cx).value().trim().is_empty();
         let sel = self.selected_card.min(d.cards.len().saturating_sub(1));
         let sel_at = self.card_at(d, sel);
@@ -1412,7 +1746,10 @@ impl Render for LcdPage {
             .p_1()
             .rounded(cx.theme().radius)
             .bg(cx.theme().muted)
-            .on_key_down(cx.listener(|this, e: &KeyDownEvent, _, cx| {
+            .on_key_down(cx.listener(move |this, e: &KeyDownEvent, window, cx| {
+                if !controls_ok {
+                    return;
+                }
                 let dir: isize = match e.keystroke.key.as_str() {
                     "right" => 1,
                     "left" => -1,
@@ -1420,25 +1757,31 @@ impl Render for LcdPage {
                 };
                 let len = Tab::ALL.len() as isize;
                 let idx = Tab::ALL.iter().position(|t| *t == this.tab).unwrap_or(0) as isize;
-                this.tab = Tab::ALL[((idx + dir + len) % len) as usize];
+                let next_i = ((idx + dir + len) % len) as usize;
+                this.tab = Tab::ALL[next_i];
+                window.focus(&this.tab_focus[next_i], cx);
                 cx.stop_propagation();
                 cx.notify();
             }))
-            .children(Tab::ALL.into_iter().map(|tab_id| {
+            .children(Tab::ALL.into_iter().enumerate().map(|(i, tab_id)| {
+                let active = self.tab == tab_id;
+                let focus = self.tab_focus[i].clone();
                 let btn = Button::new(SharedString::from(format!("lcd-tab-{tab_id:?}")))
                     .small()
                     .disabled(!controls_ok)
-                    .accessibility_label(tab_id.label())
+                    .selected(active)
+                    .accessibility_label(selected_aria(tab_id.label(), active))
                     .label(tab_id.label())
-                    .on_click(cx.listener(move |this, _, _, cx| {
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        window.focus(&focus, cx);
                         this.tab = tab_id;
                         cx.notify();
                     }));
-                if self.tab == tab_id {
+                div().track_focus(&self.tab_focus[i]).child(if active {
                     btn.primary()
                 } else {
                     btn.ghost()
-                }
+                })
             }));
 
         let tab_body: AnyElement = match self.tab {
@@ -1454,7 +1797,7 @@ impl Render for LcdPage {
                         row(
                             div().flex_none().child(t("Theme")),
                             div().w(px(240.)).max_w_full().child(
-                                Select::new(&self.theme_select)
+                                Select::new(&self.theme_select.state)
                                     .accessibility_label(t("Theme"))
                                     .disabled(!controls_ok),
                             ),
@@ -1501,7 +1844,9 @@ impl Render for LcdPage {
                             .gap_2()
                             .child(
                                 div().w(px(220.)).max_w_full().child(
-                                    Input::new(&self.save_name_input).disabled(!controls_ok),
+                                    Input::new(&self.save_name_input)
+                                        .aria_label(t("Theme name"))
+                                        .disabled(!controls_ok),
                                 ),
                             )
                             .child(
@@ -1528,7 +1873,12 @@ impl Render for LcdPage {
                             .child(
                                 Button::new("lcd-upload-image")
                                     .small()
-                                    .disabled(!controls_ok || !admin || self.fitting.is_some())
+                                    .disabled(
+                                        !controls_ok
+                                            || !admin
+                                            || self.picking
+                                            || self.fitting.is_some(),
+                                    )
                                     .accessibility_label(t("Upload image"))
                                     .label(t("Upload image"))
                                     .on_click(cx.listener(|this, _, window, cx| {
@@ -1575,18 +1925,25 @@ impl Render for LcdPage {
                                     } else {
                                         c.label.clone()
                                     };
+                                    let active = i == sel;
                                     let btn = Button::new(SharedString::from(format!(
                                         "lcd-pick-card-{i}"
                                     )))
                                     .xsmall()
                                     .disabled(!controls_ok)
-                                    .accessibility_label(label.clone())
+                                    .selected(active)
+                                    .accessibility_label(selected_aria(&label, active))
                                     .label(label)
-                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                    .on_click(cx.listener(move |this, _, window, cx| {
                                         this.selected_card = i;
+                                        if let Some(snap) = this.store.read(cx).snap.clone()
+                                            && let Some(d) = lcd_device(&snap)
+                                        {
+                                            this.sync_size_input(d, window, cx);
+                                        }
                                         cx.notify();
                                     }));
-                                    if i == sel { btn.primary() } else { btn.ghost() }
+                                    if active { btn.primary() } else { btn.ghost() }
                                 })),
                         )
                         .flex_wrap(),
@@ -1624,9 +1981,11 @@ impl Render for LcdPage {
                                 .items_center()
                                 .gap_2()
                                 .child(
-                                    div()
-                                        .w(px(92.))
-                                        .child(Input::new(&self.size_input).disabled(!controls_ok)),
+                                    div().w(px(92.)).child(
+                                        Input::new(&self.size_input)
+                                            .aria_label(t("Size"))
+                                            .disabled(!controls_ok),
+                                    ),
                                 )
                                 .child(muted(
                                     t("Font size in pixels, 8 to 400. Drag the corner of the selected card, or press - and =."),
@@ -1667,9 +2026,11 @@ impl Render for LcdPage {
                                 .items_center()
                                 .gap_2()
                                 .child(
-                                    div()
-                                        .w(px(92.))
-                                        .child(Input::new(&self.secs_input).disabled(!controls_ok)),
+                                    div().w(px(92.)).child(
+                                        Input::new(&self.secs_input)
+                                            .aria_label(t("Carousel seconds"))
+                                            .disabled(!controls_ok),
+                                    ),
                                 )
                                 .child(muted(t("0 is off, otherwise 5 to 3600"), cx)),
                         )
@@ -1699,18 +2060,24 @@ impl Render for LcdPage {
                                     .disabled(!controls_ok || capped)
                                     .accessibility_label(p.clone())
                                     .on_click(cx.listener(move |this, next: &bool, _, cx| {
-                                        let joined = all_themes
+                                        let base = this
+                                            .carousel_pending
+                                            .as_ref()
+                                            .map(|(v, _)| v.clone())
+                                            .unwrap_or_else(|| prev_chosen.clone());
+                                        let updated: Vec<String> = all_themes
                                             .iter()
                                             .filter(|q| {
                                                 if **q == target {
                                                     *next
                                                 } else {
-                                                    prev_chosen.iter().any(|c| c == *q)
+                                                    base.iter().any(|c| c == *q)
                                                 }
                                             })
                                             .cloned()
-                                            .collect::<Vec<_>>()
-                                            .join(",");
+                                            .collect();
+                                        let joined = updated.join(",");
+                                        this.carousel_pending = Some((updated, Instant::now()));
                                         this.send(
                                             ControlId::CarouselThemes,
                                             ControlValue::Text(joined),
@@ -1906,5 +2273,42 @@ mod tests {
         // Dragged completely outside the panel frame.
         let away = bg_placement(1600, 720, true, 1.0, 5000.0, 0.0);
         assert_eq!(visible_region(1600, 720, away), None);
+    }
+
+    #[test]
+    fn handles_exif_dimensions_alpha_blend_pick_seq_and_center_zoom() {
+        use super::{BgPickSeq, blend_over_black, oriented_dimensions, zoom_around_center};
+        use image::metadata::Orientation;
+
+        assert_eq!(
+            oriented_dimensions(4000, 3000, Orientation::Rotate90),
+            (3000, 4000)
+        );
+        assert_eq!(
+            oriented_dimensions(4000, 3000, Orientation::Rotate270FlipH),
+            (3000, 4000)
+        );
+        assert_eq!(
+            oriented_dimensions(4000, 3000, Orientation::Rotate180),
+            (4000, 3000)
+        );
+
+        // Fully transparent white pixel blends to pure black; 50% white blends near 128.
+        let rgb = blend_over_black(&[255, 255, 255, 0, 255, 255, 255, 128]);
+        assert_eq!(&rgb[..3], &[0, 0, 0]);
+        assert!((127..=129).contains(&rgb[3]));
+
+        // Generation counter invalidates older async tasks.
+        let mut seq = BgPickSeq::default();
+        let a = seq.next();
+        assert!(seq.is_current(a));
+        let b = seq.next();
+        assert!(!seq.is_current(a));
+        assert!(seq.is_current(b));
+        seq.invalidate();
+        assert!(!seq.is_current(b));
+
+        // Zooming 2× doubles offset from panel center so the centered pixel stays pinned.
+        assert_eq!(zoom_around_center(100.0, -50.0, 1.0, 2.0), (200.0, -100.0));
     }
 }
