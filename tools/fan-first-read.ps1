@@ -14,7 +14,7 @@ param(
     [switch]$DryRun,
     [switch]$SelfTest,
     # Internal: the roles this script starts itself in.
-    [ValidateSet('Main', 'Reader', 'Watchdog')][string]$Role = 'Main',
+    [ValidateSet('Main', 'Reader', 'Watchdog', 'TestParent')][string]$Role = 'Main',
     [int]$ParentPid,
     [string]$Fake,
     [switch]$Pause
@@ -31,15 +31,21 @@ $Channels = @(
     @{ channel = 2; name = 'CHA_FAN2'; fanType = 2; tach = 0x4B4; duty = 0x011; mode = 0x302 }
     @{ channel = 3; name = 'CHA_FAN3'; fanType = 3; tach = 0x4B6; duty = 0x013; mode = 0x802 }
     @{ channel = 6; name = 'AIO_PUMP'; fanType = 4; tach = 0x4CC; duty = 0x029; mode = 0xB02 }
+    # Recorded only: no header in ASUS's log. LibreHardwareMonitor puts the pump of the B850M-PLUS II on 5.
+    @{ channel = 4; name = 'channel 4'; tach = 0x4B8; duty = 0x015; mode = 0x902 }
+    @{ channel = 5; name = 'channel 5'; tach = 0x4BA; duty = 0x017; mode = 0xA02 }
 )
 $AllowedRegisters = $IdRegisters + @($Channels | ForEach-Object { $_.tach; $_.tach + 1; $_.duty; $_.mode })
 $FanTypes = @(0, 1, 2, 3, 4)
 $Passes = 3
 
-# Seconds. Stop + read + start stays under 60; the watchdog starts the service if we are still not done.
+# Seconds. Stopping, reading and waiting out a slow call take at most 52; the watchdog starts the
+# service if we are still not done.
 $StopLimit = 15
 $ReadLimit = 25
-$WatchdogLimit = 45
+$SettleLimit = 7    # for the reader to finish its current call (WMI times out after 5)
+$HangGrace = 5      # extra wait when a call never came back: it may still run inside the firmware
+$WatchdogLimit = 55
 $StartLimit = 30
 $HotCelsius = 85
 
@@ -83,9 +89,31 @@ function Restore-FanService([int]$Seconds = $StartLimit) {
     (& $script:SvcStatus) -eq 'Running'
 }
 
+# A service that lives in a file, for the self-test and the processes it starts.
+function Add-Log([string]$Line) { [IO.File]::AppendAllText((Join-Path $OutDir 'calls.log'), "$Line`n") }
+function Use-FileService {
+    $script:SvcStatus = { "$(Get-Content -LiteralPath (Join-Path $OutDir 'service.txt'))".Trim() }
+    $script:SvcStop = { Set-Content -LiteralPath (Join-Path $OutDir 'service.txt') 'Stopped' }
+    $script:SvcStart = { Add-Log 'START'; Set-Content -LiteralPath (Join-Path $OutDir 'service.txt') 'Running' }
+}
+
+# Starts the service once the parent is gone or late, but not while its reader is still in a call.
 function Invoke-Watchdog([int]$Parent, [int]$Seconds) {
     Wait-Process -Id $Parent -Timeout $Seconds -ErrorAction SilentlyContinue
-    Restore-FanService 60 | Out-Null
+    try {
+        $readers = @(Get-CimInstance Win32_Process -Filter "ParentProcessId=$Parent AND CommandLine LIKE '%-Role Reader%'" -OperationTimeoutSec 5)
+        foreach ($reader in $readers) {
+            # Without a parent the reader makes no further call, so it ends with the current one.
+            Wait-Process -Id $reader.ProcessId -Timeout $SettleLimit -ErrorAction SilentlyContinue
+            if (Get-Process -Id $reader.ProcessId -ErrorAction SilentlyContinue) {
+                Stop-Process -Id $reader.ProcessId -Force -ErrorAction SilentlyContinue
+                Start-Sleep $HangGrace
+            }
+        }
+    }
+    catch { Start-Sleep $SettleLimit }
+    # Long: a stop that hangs must still be followed by a start.
+    Restore-FanService 600 | Out-Null
 }
 
 function Get-CpuTemp {
@@ -116,28 +144,50 @@ function Start-Self([string[]]$Extra) {
 }
 
 # A hidden process with its own console, so closing our window does not take it down.
-function Start-Watchdog {
-    $arguments = ConvertTo-Arguments @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $PSCommandPath,
-        '-Role', 'Watchdog', '-ParentPid', "$PID")
+function Start-Watchdog([string[]]$Extra = @()) {
+    $arguments = ConvertTo-Arguments (@('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $PSCommandPath,
+        '-Role', 'Watchdog', '-ParentPid', "$PID") + $Extra)
     Start-Process -FilePath (Get-Process -Id $PID).Path -ArgumentList $arguments -WindowStyle Hidden | Out-Null
 }
 
-# Runs the reader in a child that is killed when it takes too long or the CPU gets hot.
+# Runs the reader in a child. However this function is left (end, time limit, hot CPU, error, Ctrl+C),
+# the child has ended before the caller starts the service again.
 function Invoke-Reader([string]$Folder, [int]$Seconds, [string]$FakeName, [scriptblock]$Temperature) {
+    $stopFile = Join-Path $Folder 'stop'
+    Remove-Item -LiteralPath $stopFile -ErrorAction SilentlyContinue
     $extra = @('-Role', 'Reader', '-OutDir', $Folder, '-ParentPid', "$PID")
     if ($FakeName) { $extra += '-Fake', $FakeName }
     $child = Start-Self $extra
     $clock = [Diagnostics.Stopwatch]::StartNew()
     $temps = @()
     $outcome = 'finished'
-    while (-not $child.WaitForExit(500)) {
-        $t = & $Temperature
-        if ($null -ne $t) { $temps += $t }
-        if ($null -ne $t -and $t -ge $HotCelsius) { $outcome = "killed: CPU at $t C" }
-        elseif ($clock.Elapsed.TotalSeconds -ge $Seconds) { $outcome = "killed: no end after $Seconds s" }
-        if ($outcome -ne 'finished') { $child.Kill(); $child.WaitForExit(2000) | Out-Null; break }
+    try {
+        while (-not $child.WaitForExit(500)) {
+            $t = & $Temperature
+            if ($null -ne $t) { $temps += $t }
+            if ($null -ne $t -and $t -ge $HotCelsius) { $outcome = "stopped: CPU at $t C"; break }
+            if ($clock.Elapsed.TotalSeconds -ge $Seconds) { $outcome = "stopped: no end after $Seconds s"; break }
+        }
     }
-    @{ outcome = $outcome; cpuCelsius = $temps }
+    finally {
+        $hung = $false
+        if (-not $child.HasExited) {
+            Set-Content -LiteralPath $stopFile 'stop'
+            if (-not $child.WaitForExit($SettleLimit * 1000)) {
+                $child.Kill()
+                $child.WaitForExit(2000) | Out-Null
+                $hung = $true
+            }
+        }
+        try { $hung = $hung -or (Get-Content -Raw -LiteralPath (Join-Path $Folder 'reader.json') | ConvertFrom-Json).hung }
+        catch { }
+        Remove-Item -LiteralPath $stopFile -ErrorAction SilentlyContinue
+        if ($hung) {
+            Write-Warning 'A BIOS call did not come back. Restart Windows when convenient.'
+            Start-Sleep $HangGrace
+        }
+    }
+    @{ outcome = $outcome; hung = [bool]$hung; cpuCelsius = $temps }
 }
 
 # Stop, read, and start again whatever happens. A service that was not running is left alone.
@@ -184,13 +234,21 @@ function Save-Reader {
 # The only way to the BIOS.
 function Invoke-Bios([string]$Method, [hashtable]$Arguments) {
     if ($AllowedMethods -cnotcontains $Method) { throw "$Method is not a read method" }
+    # Right before every call: nobody asked us to stop, and the service is still not running.
     if ($ParentPid -and -not (Get-Process -Id $ParentPid -ErrorAction SilentlyContinue)) { throw 'the parent is gone' }
+    if (Test-Path -LiteralPath (Join-Path $OutDir 'stop')) { throw 'the parent asked to stop' }
+    if ($script:Deadline -and [datetime]::UtcNow -ge $script:Deadline) { throw 'the time for reading is over' }
+    $status = & $script:SvcStatus
+    if ($status -ne 'Stopped' -and $status -ne 'Absent') { throw "$Service is $status again" }
     $clock = [Diagnostics.Stopwatch]::StartNew()
     $call = [ordered]@{ method = $Method; args = $Arguments; ms = $null; out = $null; error = $null }
+    # On disk before the call, so a hang or a crash shows which one it was.
+    $script:Data.calls += $call
+    Save-Reader
     try { $call.out = & $script:Bios $Method $Arguments }
     catch { $call.error = "$_" }
     $call.ms = [math]::Round($clock.Elapsed.TotalMilliseconds, 1)
-    $script:Data.calls += $call
+    if ($call.error -and $call.ms -ge 4500) { $script:Data.hung = $true }
     Save-Reader
     if ($call.error) { throw "$Method failed: $($call.error)" }
     $call.out
@@ -198,10 +256,13 @@ function Invoke-Bios([string]$Method, [hashtable]$Arguments) {
 
 function Read-Register([int]$Address) {
     if ($AllowedRegisters -notcontains $Address) { throw "register $Address is not in the list" }
-    # The lock that well-behaved monitoring programs share. Best effort: the BIOS does not take it.
+    # The lock that monitoring programs such as HWiNFO share. The BIOS does not take it, and ASUS's service
+    # most likely uses its own event (Global\ASUS_SIO_MUTEX) instead. That event is not held here: unlike a
+    # mutex it is not released when a process dies. What keeps the service away is that it is stopped.
     $held = $false
     if ($script:IsaLock) {
         try { $held = $script:IsaLock.WaitOne(500) } catch [Threading.AbandonedMutexException] { $held = $true }
+        if (-not $held) { throw 'another program is using the fan chip (ISA bus lock busy)' }
     }
     try {
         $out = Invoke-Bios 'asio_hw_fun21' @{ Bank = [byte]($Address -shr 8); Index = [byte]($Address -band 0xFF) }
@@ -214,6 +275,7 @@ function Read-Register([int]$Address) {
 
 function ConvertTo-Rpm([int]$High, [int]$Low) {
     $count = ($High -shl 5) -bor ($Low -band 0x1F)
+    if ($Low -band 0xE0) { return $null }
     if ($count -ge 0x1FFF) { return 0 }
     if ($count -lt 135) { return $null }
     [int][math]::Floor(1350000 / $count)
@@ -223,7 +285,10 @@ function Invoke-ReadPlan {
     $id = @($IdRegisters | ForEach-Object { Read-Register $_ })
     $vendor = ($id[0] -shl 8) -bor $id[1]
     $script:Data.chip = [ordered]@{ vendor = ('0x{0:X4}' -f $vendor); id = ('0x{0:X2}' -f $id[2]) }
-    if ($vendor -ne 0x5CA3) { $script:Data.status = 'stopped: unknown chip'; return }
+    # The NCT6701D need not answer Nuvoton's vendor id, so it is recorded and not required.
+    if (@($id | Where-Object { $_ -eq 0 }).Count -eq 3 -or @($id | Where-Object { $_ -eq 0xFF }).Count -eq 3) {
+        $script:Data.status = 'stopped: the chip does not answer'; return
+    }
 
     foreach ($pass in 1..$Passes) {
         foreach ($c in $Channels) {
@@ -237,6 +302,10 @@ function Invoke-ReadPlan {
                 rpm = ConvertTo-Rpm $high $low
                 dutyPercent = [int][math]::Floor(($duty * 100 + 127) / 255)
                 chipMode = $mode -shr 4
+            }
+            # A named fan held at a fixed duty: give the chip back to the service at once.
+            if ($pass -eq 1 -and $null -ne $c.fanType -and ($mode -shr 4) -eq 0) {
+                $script:Data.status = "stopped: $($c.name) is in manual mode"; return
             }
         }
     }
@@ -259,13 +328,19 @@ function Invoke-ReadPlan {
 }
 
 function Invoke-ReaderRole {
-    $script:Data = [ordered]@{ status = 'started'; chip = $null; readings = @(); policies = @(); curves = @(); calls = @(); error = $null }
+    $script:Data = [ordered]@{ status = 'started'; chip = $null; readings = @(); policies = @(); curves = @(); calls = @(); error = $null; hung = $false }
+    $script:Deadline = [datetime]::UtcNow.AddSeconds($ReadLimit)
     Save-Reader
     try {
         if ($Fake) {
-            # Self-test only: no WMI.
-            if ($Fake -eq 'hang') { $script:Bios = { Start-Sleep 60 } }
-            else { $script:Bios = { @{ Data = 0 } } }
+            # Self-test only: no WMI, and a service kept in a file.
+            Use-FileService
+            $script:Bios = switch ($Fake) {
+                'hang' { { Start-Sleep 60 } }
+                'slow' { { Add-Log 'begin'; Start-Sleep -Milliseconds 400; Add-Log 'end'; @{ Data = 0x40 } } }
+                'manual' { { @{ Data = 1 } } }
+                default { { @{ Data = 0 } } }
+            }
             $script:IsaLock = $null
         }
         else {
@@ -299,6 +374,7 @@ function Show-Plan {
     foreach ($t in $FanTypes) { $n++; "  GetFanPolicy FanType=$t" }
     'Only for a FanType whose answer is Profile=Manual:'
     '  GetManualFanCurve FanType=<that one> Mode=<the Mode it returned>'
+    'A named fan in manual mode on the first pass stops the read. Channels 4 and 5 are only recorded.'
     "$n calls, plus at most $($FanTypes.Count) GetManualFanCurve calls."
 }
 
@@ -315,21 +391,73 @@ function Invoke-SelfTest {
     $script:SvcStart = { $script:starts++; $script:fake = 'Running' }
     $folder = Join-Path ([IO.Path]::GetTempPath()) "fan selftest $PID"
     New-Item -ItemType Directory -Force $folder | Out-Null
+    $OutDir = $folder
+    $log = Join-Path $folder 'calls.log'
+    function Get-Log { if (Test-Path -LiteralPath $log) { @(Get-Content -LiteralPath $log) } else { @() } }
+    function Wait-Log([string]$Line, [int]$Count) {
+        $clock = [Diagnostics.Stopwatch]::StartNew()
+        while (@(Get-Log | Where-Object { $_ -eq $Line }).Count -lt $Count -and $clock.Elapsed.TotalSeconds -lt 30) { Start-Sleep -Milliseconds 100 }
+    }
+    # Nothing starts after the service is started, and every call that had started had ended.
+    function Test-NoOverlap {
+        $lines = Get-Log
+        $at = [array]::IndexOf($lines, 'START')
+        if ($at -lt 0) { return $false }
+        $before = @($lines | Select-Object -First $at)
+        $after = @($lines | Select-Object -Skip ($at + 1))
+        @($before -eq 'begin').Count -ge 3 -and @($before -eq 'begin').Count -eq @($before -eq 'end').Count -and
+        @($after -eq 'begin').Count -eq 0
+    }
     try {
         $r = Invoke-PausedRead { throw 'boom' } {}
         Check 'a failing read still restarts the service' ($script:fake -eq 'Running' -and $r.error -match 'boom' -and $script:starts -eq 1)
 
+        Use-FileService
+        $readerData = { Get-Content -Raw -LiteralPath (Join-Path $folder 'reader.json') | ConvertFrom-Json }
+        Set-Content -LiteralPath (Join-Path $folder 'service.txt') 'Running'
         $clock = [Diagnostics.Stopwatch]::StartNew()
         $r = Invoke-PausedRead { Invoke-Reader $folder 4 'hang' { $null } } {}
-        Check 'a hung BIOS call is killed and the service restarted' ($r.read.outcome -like 'killed*' -and $script:fake -eq 'Running' -and $clock.Elapsed.TotalSeconds -lt 20)
+        $data = & $readerData
+        Check 'a hung BIOS call is killed, waited out and the service restarted' ($r.read.outcome -like 'stopped*' -and $r.read.hung -and $r.serviceAfter -eq 'Running' -and $clock.Elapsed.TotalSeconds -lt 30)
+        Check 'the hung call is already on file' (@($data.calls).Count -eq 1 -and $null -eq $data.calls[0].ms)
 
-        $r = Invoke-PausedRead { Invoke-Reader $folder 20 'hang' { 90 } } {}
-        Check 'a hot CPU ends the read at once' ($r.read.outcome -like '*CPU at 90*' -and $script:fake -eq 'Running')
+        Remove-Item -LiteralPath $log
+        $r = Invoke-PausedRead { Invoke-Reader $folder 20 'slow' { if (@(Get-Log).Count -ge 6) { 90 } } } {}
+        Check 'a hot CPU ends the read, with no call overlapping the start' ($r.read.outcome -like '*CPU at 90*' -and -not $r.read.hung -and (Test-NoOverlap))
 
+        Remove-Item -LiteralPath $log
+        $r = Invoke-PausedRead { Invoke-Reader $folder 20 'slow' { if (@(Get-Log).Count -ge 6) { throw 'interrupted' } } } {}
+        Check 'Ctrl+C (an interrupted parent): no call overlaps the start' ($r.error -match 'interrupted' -and (Test-NoOverlap))
+
+        Remove-Item -LiteralPath $log
+        $parent = Start-Self @('-Role', 'TestParent', '-OutDir', $folder)
+        Wait-Log 'begin' 3
+        $parent.Kill()
+        Wait-Log 'START' 1
+        Start-Sleep 2
+        Check 'a killed parent: the watchdog starts the service after the last call' (Test-NoOverlap)
+
+        Remove-Item -LiteralPath $log
+        Set-Content -LiteralPath (Join-Path $folder 'service.txt') 'Stopped'
+        $reader = Start-Self @('-Role', 'Reader', '-OutDir', $folder, '-Fake', 'slow')
+        Wait-Log 'begin' 3
+        & $script:SvcStart
+        $reader.WaitForExit(20000) | Out-Null
+        $lines = Get-Log
+        $late = @($lines | Select-Object -Skip ([array]::IndexOf($lines, 'START') + 1))
+        Check 'no call starts once another program has started the service' (@($late -eq 'begin').Count -eq 0 -and (& $readerData).error -match 'Running again')
+
+        Set-Content -LiteralPath (Join-Path $folder 'service.txt') 'Running'
         $r = Invoke-PausedRead { Invoke-Reader $folder 20 'zero' { $null } } {}
-        $data = Get-Content -Raw -LiteralPath (Join-Path $folder 'reader.json') | ConvertFrom-Json
-        Check 'an unknown chip stops after the three identity reads' ($data.status -eq 'stopped: unknown chip' -and @($data.calls).Count -eq 3)
+        $data = & $readerData
+        Check 'a silent chip stops after the three identity reads' ($data.status -eq 'stopped: the chip does not answer' -and $data.chip.vendor -eq '0x0000' -and @($data.calls).Count -eq 3)
 
+        $r = Invoke-PausedRead { Invoke-Reader $folder 20 'manual' { $null } } {}
+        $data = & $readerData
+        Check 'an unknown vendor id goes on; a named fan in manual mode stops at once' ($data.status -eq 'stopped: CHA_FAN1 is in manual mode' -and @($data.calls).Count -eq 7)
+
+        $script:SvcStatus = { $script:fake }
+        $script:SvcStart = { $script:starts++; $script:fake = 'Running' }
         $script:fake = 'Stopped'; $script:starts = 0
         $r = Invoke-PausedRead { 'read' } { throw 'no watchdog expected' }
         Check 'a service that was stopped stays stopped' ($script:fake -eq 'Stopped' -and $script:starts -eq 0 -and $r.read -eq 'read')
@@ -341,7 +469,6 @@ function Invoke-SelfTest {
         Check 'the watchdog restarts the service when the parent is gone' ($script:fake -eq 'Running' -and $script:starts -eq 1)
 
         $script:Data = @{ calls = @() }
-        $OutDir = $folder
         $script:Bios = { throw 'must not be reached' }
         $refused = 0
         foreach ($m in 'SetFanPolicy', 'SetManualFanCurve', 'asio_hw_fun22', 'getfanpolicy') {
@@ -351,6 +478,7 @@ function Invoke-SelfTest {
         Check 'write methods and unlisted registers are refused' ($refused -eq 5 -and $script:Data.calls.Count -eq 0)
 
         $script:Bios = $script:CimBios
+        $script:fake = 'Stopped'
         function Invoke-CimMethod { [pscustomobject]@{ Data = 92; ReturnValue = $null; PSComputerName = 'x' } }
         $ok = (Read-Register 0x804F) -eq 92 -and -not $script:Data.calls[-1].out.Contains('PSComputerName')
         function Invoke-CimMethod { Write-Error 'WMI says no' }
@@ -366,7 +494,18 @@ function Invoke-SelfTest {
 }
 
 # ---- Entry ----
-if ($Role -eq 'Watchdog') { Invoke-Watchdog $ParentPid $WatchdogLimit; exit 0 }
+if ($Role -eq 'Watchdog') {
+    if ($Fake) { Use-FileService }
+    Invoke-Watchdog $ParentPid $WatchdogLimit; exit 0
+}
+if ($Role -eq 'TestParent') {
+    # Self-test only: the parent that gets killed.
+    Use-FileService
+    & $script:SvcStop
+    Start-Watchdog @('-OutDir', $OutDir, '-Fake', 'file')
+    Invoke-Reader $OutDir 20 'slow' { $null } | Out-Null
+    exit 0
+}
 if ($Role -eq 'Reader') { Invoke-ReaderRole; exit 0 }
 if ($DryRun) { Show-Plan; exit 0 }
 if ($SelfTest) { Invoke-SelfTest; exit 0 }
@@ -411,9 +550,13 @@ try {
     }
     $readerFile = Join-Path $OutDir 'reader.json'
     if (Test-Path -LiteralPath $readerFile) {
-        $report.reader = Get-Content -Raw -LiteralPath $readerFile | ConvertFrom-Json
-        if ($report.reader.status -ne 'complete') { $code = 1 }
-        Remove-Item -LiteralPath $readerFile
+        # A reader killed while writing leaves half a file: keep it, and still save the rest.
+        try {
+            $report.reader = Get-Content -Raw -LiteralPath $readerFile | ConvertFrom-Json
+            if ($report.reader.status -ne 'complete') { $code = 1 }
+            Remove-Item -LiteralPath $readerFile
+        }
+        catch { $code = 1; $report.readerUnreadable = "$readerFile : $_" }
     }
     $file = Join-Path $OutDir ('fan-first-read-{0:yyyyMMdd-HHmmss}.json' -f (Get-Date))
     $report | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath $file -Encoding UTF8

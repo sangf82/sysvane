@@ -58,6 +58,8 @@ pub enum WmiError {
     Absent,
     /// The caller is not an administrator.
     Denied,
+    /// ASUS's own fan service is using the chip, so no call was made.
+    Busy,
     Failed(String),
 }
 

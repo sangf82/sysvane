@@ -33,11 +33,14 @@ const FIRST_REPORT: Duration = Duration::from_secs(5);
 /// Register reads happen every this many worker ticks, BIOS policy reads (an SMI) far less often.
 const REGISTERS_EVERY: u32 = 2;
 const POLICY_EVERY: u32 = 60;
+/// Worker ticks between a failure and the next connection.
+const RETRY_AFTER: u32 = 30;
+/// ASUS's service writes the same chip (at boot and resume), and neither side locks the other out.
+const ASUS_SERVICE: &str = "AsusFanControlService";
 
 /// `bank << 8 | index`.
 const VENDOR_HIGH: u16 = 0x804F;
 const VENDOR_LOW: u16 = 0x004F;
-const NUVOTON: u16 = 0x5CA3;
 const CHIP_ID: u16 = 0x0058;
 // The tables below are indexed by the chip's channel (NCT6701D has seven).
 /// 13-bit tachometer count, high byte then low.
@@ -81,6 +84,7 @@ const CHANNELS: [Channel; 5] = [
 pub enum Report {
     Absent,
     Denied,
+    Busy,
     Failed(String),
     Read {
         headers: Vec<FanHeader>,
@@ -94,6 +98,7 @@ impl From<WmiError> for Report {
         match e {
             WmiError::Absent => Report::Absent,
             WmiError::Denied => Report::Denied,
+            WmiError::Busy => Report::Busy,
             WmiError::Failed(why) => Report::Failed(why),
         }
     }
@@ -130,7 +135,6 @@ fn register<T: Transport>(bios: &mut T, address: u16) -> Result<u8, WmiError> {
         &[("Bank", Arg::Byte(bank)), ("Index", Arg::Byte(index))],
         &["Data"],
     )?;
-    // The BIOS answers all ones when it cannot take its own lock.
     byte(&out[0]).ok_or_else(|| WmiError::Failed(format!("register {address:#05x} unreadable")))
 }
 
@@ -153,7 +157,11 @@ impl<T: Transport> FanReadBackend for Chip<'_, T> {
         let address = TACH.get(usize::from(header)).ok_or("no such header")?;
         let high = register(self.0, *address).map_err(|e| format!("{e:?}"))?;
         let low = register(self.0, *address + 1).map_err(|e| format!("{e:?}"))?;
-        let count = u32::from(high) << 5 | u32::from(low & 0x1F);
+        // The low byte holds five bits; anything above them is a bad read, not a stopped fan.
+        if low & 0xE0 != 0 {
+            return Err(format!("tachometer low byte {low:#04x}"));
+        }
+        let count = u32::from(high) << 5 | u32::from(low);
         match count {
             0x1FFF.. => Ok(0),
             // Too fast to be a fan.
@@ -257,18 +265,44 @@ fn read_curve<T: Transport>(
     })
 }
 
+/// Makes no call unless `quiet` says, right before it, that nobody else is using the chip.
+struct Guarded<T> {
+    bios: T,
+    quiet: fn() -> bool,
+    blocked: bool,
+}
+
+impl<T: Transport> Transport for Guarded<T> {
+    fn exec(
+        &mut self,
+        method: Method,
+        args: &[(&str, Arg)],
+        out: &[&str],
+    ) -> Result<Vec<Value>, WmiError> {
+        if self.blocked || !(self.quiet)() {
+            self.blocked = true;
+            return Err(WmiError::Busy);
+        }
+        self.bios.exec(method, args, out)
+    }
+}
+
 /// The worker's state between ticks.
 struct Reader<T> {
-    bios: T,
+    bios: Guarded<T>,
     ticks: u32,
     policies: [Policy; 5],
     last: Option<Report>,
 }
 
 impl<T: Transport> Reader<T> {
-    fn new(bios: T) -> Self {
+    fn new(bios: T, quiet: fn() -> bool) -> Self {
         Self {
-            bios,
+            bios: Guarded {
+                bios,
+                quiet,
+                blocked: false,
+            },
             ticks: 0,
             policies: Default::default(),
             last: None,
@@ -291,13 +325,14 @@ impl<T: Transport> Reader<T> {
     }
 
     fn read(&mut self, policies: bool) -> Result<Report, WmiError> {
-        // Read-only, and it says whether the registers below mean anything.
-        let vendor = u16::from_be_bytes([
+        // Recorded, not required: the NCT6701D need not answer Nuvoton's vendor id here
+        // (LibreHardwareMonitor skips that check). All zeros or all ones means nothing answered.
+        let identity = [
             register(&mut self.bios, VENDOR_HIGH)?,
             register(&mut self.bios, VENDOR_LOW)?,
-        ]);
-        let chip_id = register(&mut self.bios, CHIP_ID)?;
-        let known = vendor == NUVOTON;
+            register(&mut self.bios, CHIP_ID)?,
+        ];
+        let known = identity != [0; 3] && identity != [0xFF; 3];
         if policies {
             for (channel, policy) in CHANNELS.iter().zip(&mut self.policies) {
                 *policy = match read_policy(&mut self.bios, channel.fan_type) {
@@ -318,6 +353,8 @@ impl<T: Transport> Reader<T> {
                     .get(usize::from(id))
                     .filter(|_| known)
                     .and_then(|a| register(&mut self.bios, *a).ok())
+                    // A header whose other registers are unreadable has no duty either.
+                    .filter(|_| rpm.is_some() || mode.is_some())
                     .map(|raw| ((u32::from(raw) * 100 + 127) / 255) as u8);
                 FanHeader {
                     id,
@@ -337,12 +374,91 @@ impl<T: Transport> Reader<T> {
                 }
             })
             .collect();
-        let note = (!known).then(|| {
-            format!(
-                "Unknown fan chip (vendor {vendor:#06x}, id {chip_id:#04x}): speeds are not read"
-            )
-        });
+        // A call refused halfway is swallowed above; do not pass that off as a reading.
+        if std::mem::take(&mut self.bios.blocked) {
+            return Err(WmiError::Busy);
+        }
+        let note = (!known).then(|| "The fan chip does not answer: speeds are not read".to_owned());
         Ok(Report::Read { headers, note })
+    }
+}
+
+/// The connection to the BIOS: made only while the chip is free, and made again after a failure.
+struct Link<T> {
+    reader: Option<Reader<T>>,
+    quiet: fn() -> bool,
+    wait: u32,
+    failure: Report,
+}
+
+impl<T: Transport> Link<T> {
+    fn new(quiet: fn() -> bool) -> Self {
+        Self {
+            reader: None,
+            quiet,
+            wait: 0,
+            failure: Report::Absent,
+        }
+    }
+
+    fn tick(&mut self, connect: impl FnOnce() -> Result<T, WmiError>) -> Report {
+        if !(self.quiet)() {
+            // Start afresh afterwards: the service may have changed every setting.
+            self.reader = None;
+            return Report::Busy;
+        }
+        if self.wait > 0 {
+            self.wait -= 1;
+            return self.failure.clone();
+        }
+        let report = match &mut self.reader {
+            Some(reader) => reader.tick(),
+            None => match connect() {
+                Ok(bios) => self.reader.insert(Reader::new(bios, self.quiet)).tick(),
+                Err(e) => Report::from(e),
+            },
+        };
+        match &report {
+            Report::Read { .. } => {}
+            Report::Busy => self.reader = None,
+            Report::Absent | Report::Denied | Report::Failed(_) => {
+                self.reader = None;
+                self.wait = RETRY_AFTER;
+                self.failure = report.clone();
+            }
+        }
+        report
+    }
+}
+
+/// True only when `AsusFanControlService` is stopped or not installed. Every other state, and any
+/// failure to ask, is false.
+fn chip_is_free() -> bool {
+    use windows_sys::Win32::Foundation::{ERROR_SERVICE_DOES_NOT_EXIST, GetLastError};
+    use windows_sys::Win32::System::Services::{
+        CloseServiceHandle, OpenSCManagerW, OpenServiceW, QueryServiceStatus, SC_MANAGER_CONNECT,
+        SERVICE_QUERY_STATUS, SERVICE_STATUS, SERVICE_STOPPED,
+    };
+    let name = win::wide(ASUS_SERVICE);
+    // SAFETY: handles are checked for null and closed on every path; `name` is NUL-terminated and
+    // `status` is read only after QueryServiceStatus filled it.
+    unsafe {
+        let manager = OpenSCManagerW(std::ptr::null(), std::ptr::null(), SC_MANAGER_CONNECT);
+        if manager.is_null() {
+            return false;
+        }
+        let service = OpenServiceW(manager, name.as_ptr(), SERVICE_QUERY_STATUS);
+        let free = if service.is_null() {
+            GetLastError() == ERROR_SERVICE_DOES_NOT_EXIST
+        } else {
+            let mut status: SERVICE_STATUS = std::mem::zeroed();
+            let stopped = QueryServiceStatus(service, &mut status) != 0
+                && status.dwCurrentState == SERVICE_STOPPED;
+            CloseServiceHandle(service);
+            stopped
+        };
+        CloseServiceHandle(manager);
+        free
     }
 }
 
@@ -352,16 +468,8 @@ pub fn worker_main() {
     if !ENABLED {
         return;
     }
-    let mut reader: Option<Reader<Com>> = None;
-    worker::run(|| {
-        if reader.is_none() {
-            match Com::connect() {
-                Ok(bios) => reader = Some(Reader::new(bios)),
-                Err(e) => return Some(Report::from(e)),
-            }
-        }
-        reader.as_mut().map(Reader::tick)
-    });
+    let mut link = Link::new(chip_is_free);
+    worker::run(|| Some(link.tick(Com::connect)));
 }
 
 /// Where the driver gets the worker's newest report; `None` when there is no fresh one.
@@ -394,6 +502,13 @@ impl AsusFan {
             Some(Report::Absent) => (
                 Vec::new(),
                 Some("The ASUS fan interface is gone".to_owned()),
+            ),
+            Some(Report::Busy) => (
+                Vec::new(),
+                Some(format!(
+                    "Fan speeds are paused while {ASUS_SERVICE} (Armoury Crate) is running, \
+                     so that only one program uses the fan chip at a time"
+                )),
             ),
             Some(Report::Failed(why)) => (
                 Vec::new(),
@@ -589,8 +704,25 @@ mod tests {
         }
     }
 
+    fn free() -> bool {
+        true
+    }
+
+    thread_local! {
+        /// How many more times `counted` says the chip is free.
+        static FREE_FOR: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    }
+
+    fn counted() -> bool {
+        FREE_FOR.with(|left| {
+            let free = left.get() > 0;
+            left.set(left.get().saturating_sub(1));
+            free
+        })
+    }
+
     fn headers(bios: FakeBios) -> (Vec<FanHeader>, Option<String>) {
-        match Reader::new(bios).tick() {
+        match Reader::new(bios, free).tick() {
             Report::Read { headers, note } => (headers, note),
             other => panic!("{other:?}"),
         }
@@ -664,16 +796,85 @@ mod tests {
     }
 
     #[test]
-    fn an_unknown_chip_gives_no_speeds_and_says_why() {
+    fn a_silent_chip_gives_no_speeds_and_says_why() {
+        for silent in [0, 0xFF] {
+            let mut bios = FakeBios::default();
+            for address in [VENDOR_HIGH, VENDOR_LOW, CHIP_ID] {
+                bios.registers.insert(address, silent);
+            }
+            let (headers, note) = headers(bios);
+            assert!(
+                headers
+                    .iter()
+                    .all(|h| h.rpm.is_none() && h.duty_pct.is_none() && h.mode.is_none())
+            );
+            assert!(note.unwrap().contains("does not answer"));
+        }
+    }
+
+    #[test]
+    fn another_vendor_id_still_reads_speeds() {
         let mut bios = FakeBios::default();
+        bios.registers.insert(VENDOR_HIGH, 0);
         bios.registers.insert(VENDOR_LOW, 0);
         let (headers, note) = headers(bios);
-        assert!(
-            headers
-                .iter()
-                .all(|h| h.rpm.is_none() && h.duty_pct.is_none() && h.mode.is_none())
-        );
-        assert!(note.unwrap().contains("0x5c00"));
+        assert_eq!((note, headers[1].rpm), (None, Some(1000)));
+    }
+
+    #[test]
+    fn a_read_of_all_ones_is_blank_not_a_stopped_fan_at_full_duty() {
+        let mut bios = FakeBios::default();
+        for address in [TACH[1], TACH[1] + 1, DUTY[1], FAN_MODE[1]] {
+            bios.registers.insert(address, 0xFF);
+        }
+        let (headers, _) = headers(bios);
+        let cpu = &headers[1];
+        assert_eq!((cpu.rpm, cpu.duty_pct, cpu.mode), (None, None, None));
+    }
+
+    #[test]
+    fn nothing_is_called_while_the_asus_service_runs() {
+        FREE_FOR.set(0);
+        let mut link = Link::new(counted);
+        let report = link.tick(|| -> Result<FakeBios, WmiError> { panic!("no connection") });
+        assert_eq!(report, Report::Busy);
+
+        let mut fan = AsusFan::new(Box::new(|| Some(Report::Busy)));
+        assert!(fan.start().unwrap_err().contains(ASUS_SERVICE));
+        assert!(fan.snapshot_caps().fans.is_empty());
+    }
+
+    #[test]
+    fn a_service_that_starts_between_two_calls_stops_the_read() {
+        FREE_FOR.set(5);
+        let mut reader = Reader::new(FakeBios::default(), counted);
+        assert_eq!(reader.tick(), Report::Busy);
+        assert_eq!(reader.bios.bios.calls.len(), 5);
+    }
+
+    #[test]
+    fn a_failed_connection_is_made_again_after_a_pause() {
+        let mut link = Link::new(free);
+        let mut connects = 0;
+        for _ in 0..=RETRY_AFTER {
+            let report = link.tick(|| -> Result<FakeBios, WmiError> {
+                connects += 1;
+                Err(WmiError::Failed("gone".to_owned()))
+            });
+            assert_eq!(report, Report::Failed("gone".to_owned()));
+        }
+        assert_eq!(connects, 1);
+        let report = link.tick(|| {
+            connects += 1;
+            Ok(FakeBios::default())
+        });
+        assert!(matches!(report, Report::Read { .. }) && connects == 2);
+
+        // A failure of an open connection drops it too.
+        link.reader.as_mut().unwrap().bios.bios.fail = Some(|| WmiError::Failed("lost".to_owned()));
+        link.tick(|| panic!("cached tick"));
+        link.tick(|| panic!("still connected"));
+        assert!(link.reader.is_none() && link.wait > 0);
     }
 
     #[test]
@@ -682,32 +883,33 @@ mod tests {
             fail: Some(|| WmiError::Absent),
             ..Default::default()
         };
-        assert_eq!(Reader::new(absent).tick(), Report::Absent);
+        assert_eq!(Reader::new(absent, free).tick(), Report::Absent);
         let denied = FakeBios {
             fail: Some(|| WmiError::Denied),
             ..Default::default()
         };
-        assert_eq!(Reader::new(denied).tick(), Report::Denied);
+        assert_eq!(Reader::new(denied, free).tick(), Report::Denied);
     }
 
     #[test]
     fn the_reader_only_calls_read_methods_and_spaces_them_out() {
-        let mut reader = Reader::new(FakeBios {
+        let bios = FakeBios {
             profile: "Manual",
             ..Default::default()
-        });
+        };
+        let mut reader = Reader::new(bios, free);
         reader.tick();
-        let first = reader.bios.calls.len();
+        let first = reader.bios.bios.calls.len();
         reader.tick();
-        assert_eq!(reader.bios.calls.len(), first, "cached tick");
+        assert_eq!(reader.bios.bios.calls.len(), first, "cached tick");
         reader.tick();
         assert!(
-            !reader.bios.calls[first..].contains(&GET_FAN_POLICY),
+            !reader.bios.bios.calls[first..].contains(&GET_FAN_POLICY),
             "no SMI between policy reads"
         );
         assert!(
             call(&mut reader.bios, "SetFanPolicy", &[], &[]).is_err()
-                && !reader.bios.calls.contains(&"SetFanPolicy")
+                && !reader.bios.bios.calls.contains(&"SetFanPolicy")
         );
     }
 
