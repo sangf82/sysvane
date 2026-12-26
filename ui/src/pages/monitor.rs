@@ -578,14 +578,7 @@ impl MonitorPage {
             cx.new(|cx| {
                 HeldSlider::new(
                     store,
-                    SliderSpec {
-                        page: PageId::Monitor,
-                        device: DeviceId::Monitor(idx),
-                        control: id,
-                        label,
-                        min,
-                        max,
-                    },
+                    SliderSpec::new(PageId::Monitor, DeviceId::Monitor(idx), id, label, min, max),
                     move |s| find_monitor(s, idx).and_then(|d| dev_num(d, &read_id)),
                     window,
                     cx,

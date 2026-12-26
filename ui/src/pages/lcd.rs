@@ -807,14 +807,14 @@ impl LcdPage {
             self.brightness = Some(cx.new(|cx| {
                 HeldSlider::new(
                     store,
-                    SliderSpec {
-                        page: PageId::Lcd,
-                        device: DeviceId::Lcd,
-                        control: ControlId::Brightness,
-                        label: "LCD brightness",
-                        min: 0,
-                        max: 100,
-                    },
+                    SliderSpec::new(
+                        PageId::Lcd,
+                        DeviceId::Lcd,
+                        ControlId::Brightness,
+                        "LCD brightness",
+                        0,
+                        100,
+                    ),
                     |s| lcd_int(s, &ControlId::Brightness),
                     window,
                     cx,

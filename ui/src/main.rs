@@ -33,16 +33,28 @@ fn main() {
         .with_assets(gpui_kit::assets::Assets)
         .run(move |cx| {
             gpui_kit::init(cx);
+            // Required so closing the window during elevation can wait before exiting (R1).
+            cx.set_quit_mode(QuitMode::Explicit);
             cx.on_window_closed(|cx, _| {
                 if cx.windows().is_empty() {
-                    cx.quit();
+                    if let Some(done) = shell::elevation_done_rx(cx) {
+                        cx.spawn(async move |cx| {
+                            // Window is already closed; wait until `restart_elevated` returns (capped at 35 s).
+                            let _ = done.recv().await;
+                            cx.update(|cx| cx.quit());
+                        })
+                        .detach();
+                    } else {
+                        cx.quit();
+                    }
                 }
             })
             .detach();
             let store = store::start(
                 scheme,
                 lang,
-                saved.hidden_columns.clone(),
+                saved.effective_hidden_columns(),
+                saved.dismissed_quarantined.clone(),
                 prefs_file.clone(),
                 cx,
             );

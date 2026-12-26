@@ -243,14 +243,15 @@ impl FanPage {
                     let entity = cx.new(|cx| {
                         HeldSlider::new(
                             store,
-                            SliderSpec {
-                                page: PageId::Fan,
-                                device: dev_id.clone(),
-                                control: ControlId::FanSpeed(id),
-                                label: "Manual duty",
+                            SliderSpec::new(
+                                PageId::Fan,
+                                dev_id.clone(),
+                                ControlId::FanSpeed(id),
+                                "Manual duty",
                                 min,
-                                max: 100,
-                            },
+                                100,
+                            )
+                            .unit("%"),
                             move |s| {
                                 find_header(s, &dev_id, id)
                                     .and_then(|hdr| {
@@ -422,14 +423,7 @@ impl FanPage {
         .when(
             writable && header.kind != FanKind::Pump && header.mode == Some(FanMode::Manual),
             |d| match slider {
-                Some(sl) => d.child(
-                    div()
-                        .flex()
-                        .items_start()
-                        .gap_1()
-                        .child(div().flex_1().min_w_0().child(sl))
-                        .child(muted("%", cx)),
-                ),
+                Some(sl) => d.child(sl),
                 None => d.child(muted(t("Manual duty unavailable"), cx)),
             },
         )

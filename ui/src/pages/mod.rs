@@ -17,9 +17,8 @@ mod processes;
 mod rgb;
 mod settings;
 
-use crate::i18n::t;
 use crate::store::Store;
-use gpui_kit::component::{ActiveTheme, IconName};
+use gpui_kit::component::IconName;
 use gpui_kit::*;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Default, Debug)]
@@ -133,34 +132,6 @@ pub fn follow<V: 'static>(
         }
     })
     .detach();
-}
-
-struct Placeholder(&'static str);
-
-impl Render for Placeholder {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let title = t(self.0);
-        let text = t("Not built yet. Use the SysVane app for this page.");
-        div()
-            .id("placeholder")
-            .role(Role::Group)
-            .aria_label(format!("{title}. {text}"))
-            .p_6()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .child(
-                div()
-                    .text_2xl()
-                    .font_weight(FontWeight::MEDIUM)
-                    .child(title),
-            )
-            .child(div().text_color(cx.theme().muted_foreground).child(text))
-    }
-}
-
-fn placeholder(title: &'static str, cx: &mut App) -> AnyView {
-    cx.new(|_| Placeholder(title)).into()
 }
 
 #[cfg(test)]
