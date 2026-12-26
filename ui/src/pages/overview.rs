@@ -120,8 +120,15 @@ impl Overview {
             Some(resource) => {
                 let store = self.store.clone();
                 Button::new(SharedString::from(format!("open-{resource}")))
-                    .link()
-                    .label(title)
+                    .text()
+                    .accessibility_label(title.clone())
+                    // Not the link variant: its underline paints over Vietnamese dots below.
+                    .child(
+                        div()
+                            .border_b_1()
+                            .border_color(cx.theme().muted_foreground)
+                            .child(title),
+                    )
                     .on_click(move |_, _, cx| {
                         store.update(cx, |s, cx| {
                             s.open(PageId::Performance, resource.clone(), cx)
@@ -532,11 +539,14 @@ fn cores(cores: &[f32], width: f32, cx: &App) -> Stateful<Div> {
     div()
         .id("cores")
         .role(Role::Image)
-        .aria_label(format!(
-            "{} cores, busiest core {top}, {}. {}",
-            cores.len(),
-            pct(load.into()),
-            each.join(", ")
+        .aria_label(tf(
+            "{n} cores, busiest core {top}, {v}. {each}",
+            &[
+                ("n", &cores.len().to_string()),
+                ("top", &top.to_string()),
+                ("v", &pct(load.into())),
+                ("each", &each.join(", ")),
+            ],
         ))
         .flex()
         .flex_col()

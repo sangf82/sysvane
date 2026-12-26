@@ -12,16 +12,20 @@ use sensors::{collector, cputemp, gpu};
 use std::sync::Arc;
 use system::{install, power, tray};
 use system::{log, mode::Mode, win};
-use windows_sys::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError};
+use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, GetLastError};
 use windows_sys::Win32::System::Threading::CreateMutexW;
+
+fn mutex_means_running(handle_is_null: bool, err: u32) -> bool {
+    err == ERROR_ALREADY_EXISTS || (handle_is_null && err == ERROR_ACCESS_DENIED)
+}
 
 /// A second core would share the pipe and double the sampling, so it exits at once.
 fn already_running() -> bool {
     let name = win::wide("Local\\SysVane-core");
     // SAFETY: `name` is NUL-terminated. The handle is kept for the whole process life on purpose.
     unsafe {
-        CreateMutexW(std::ptr::null(), 0, name.as_ptr());
-        GetLastError() == ERROR_ALREADY_EXISTS
+        let handle = CreateMutexW(std::ptr::null(), 0, name.as_ptr());
+        mutex_means_running(handle.is_null(), GetLastError())
     }
 }
 
@@ -46,8 +50,14 @@ fn main() {
     log::init();
     log::info(concat!("core ", env!("CARGO_PKG_VERSION"), " started"));
     let hub = Arc::new(hub::Hub::default());
-    let devices =
-        devices::Devices::start(install::autostart_enabled(), modules(hub.clone()), monitors);
+    let registry = Arc::new(builtin_registry());
+    let devices = devices::Devices::start(
+        install::autostart_enabled(),
+        modules(hub.clone()),
+        monitors,
+        registry.clone(),
+    );
+    system::hotplug::watch(devices.clone(), registry);
     power::watch(devices.clone());
     let d = devices.clone();
     std::thread::spawn(move || commands::serve(d, sysvane_wire::COMMAND_PIPE_NAME));
@@ -94,6 +104,17 @@ fn monitors() -> Vec<modules::Host> {
         .collect()
 }
 
+/// Compiled-in registry of **dynamic HID** device drivers (ROG Omni, SteelSeries, future Aura HID).
+/// Fixed backends (monitors, WinUSB LCD, OpenRGB CLI) are spawned directly in `main`/`modules` so
+/// they never shadow dynamic HID matching (Neon B-1).
+fn builtin_registry() -> modules::registry::Registry {
+    let mut reg = modules::registry::Registry::new();
+    #[cfg(windows)]
+    reg.register(modules::rog_omni::driver_entry(modules::hid::WinHid));
+    reg.register(modules::steelseries::driver_entry(modules::hid::WinHid));
+    reg
+}
+
 /// The other compiled-in modules. The fake device exists in debug builds only. The LCD and RGB are always
 /// registered but stay off, and run nothing, until the owner enables them.
 fn modules(hub: Arc<hub::Hub>) -> Vec<modules::Host> {
@@ -120,4 +141,18 @@ fn modules(hub: Arc<hub::Hub>) -> Vec<modules::Host> {
         modules::config::dir().join("fake.toml"),
     )));
     all
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mutex_detects_already_exists_and_admin_owned_access_denied() {
+        assert!(mutex_means_running(false, ERROR_ALREADY_EXISTS));
+        assert!(mutex_means_running(true, ERROR_ALREADY_EXISTS));
+        assert!(mutex_means_running(true, ERROR_ACCESS_DENIED));
+        assert!(!mutex_means_running(false, ERROR_ACCESS_DENIED));
+        assert!(!mutex_means_running(false, 0));
+    }
 }

@@ -5,15 +5,13 @@ use super::{PageId, follow};
 use crate::i18n::{t, tf};
 use crate::store::Store;
 use crate::theme::strong_border;
-use crate::widgets::{Scroll, error_line, muted, said};
-use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants};
+use crate::widgets::{Scroll, muted, said};
+use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::menu::{ContextMenuExt, DropdownMenu, PopupMenuItem};
 use gpui_kit::component::popover::Popover;
-use gpui_kit::component::{
-    ActiveTheme, Disableable, Icon, IconName, Selectable, Sizable, WindowExt,
-};
+use gpui_kit::component::{ActiveTheme, Icon, IconName, Selectable, Sizable};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use std::collections::HashSet;
@@ -34,9 +32,6 @@ const BY_CPU: Sort = Sort {
     desc: true,
 };
 
-/// Hidden until the user picks columns: the tree shows the parent, and virtual size is rarely needed.
-const HIDDEN_FIRST: [Col; 2] = [Col::Ppid, Col::Virt];
-
 const QUICK: [(Col, bool, &str); 4] = [
     (Col::Cpu, true, "Most CPU first"),
     (Col::Cpu, false, "Least CPU first"),
@@ -56,6 +51,55 @@ const MODES: [(Mode, &str); 3] = [
     (Mode::ByName, "By name"),
     (Mode::Tree, "Tree"),
 ];
+
+fn col_name(col: Col) -> &'static str {
+    match col {
+        Col::Name => "name",
+        Col::Pid => "pid",
+        Col::Ppid => "ppid",
+        Col::User => "user",
+        Col::Cpu => "cpu",
+        Col::Mem => "mem",
+        Col::Virt => "virt",
+        Col::Read => "read",
+        Col::Write => "write",
+        Col::Run => "run",
+    }
+}
+
+fn parse_col(name: &str) -> Option<Col> {
+    match name {
+        "name" => Some(Col::Name),
+        "pid" => Some(Col::Pid),
+        "ppid" => Some(Col::Ppid),
+        "user" => Some(Col::User),
+        "cpu" => Some(Col::Cpu),
+        "mem" => Some(Col::Mem),
+        "virt" => Some(Col::Virt),
+        "read" => Some(Col::Read),
+        "write" => Some(Col::Write),
+        "run" => Some(Col::Run),
+        _ => None,
+    }
+}
+
+/// Converts saved column names into `Col` values, skipping unknown and locked columns.
+fn hidden_from_names(names: &[String]) -> Vec<Col> {
+    let mut out = Vec::new();
+    for name in names {
+        if let Some(col) = parse_col(name)
+            && !COLUMNS.iter().any(|c| c.id == col && c.locked)
+            && !out.contains(&col)
+        {
+            out.push(col);
+        }
+    }
+    out
+}
+
+fn hidden_to_names(cols: &[Col]) -> Vec<String> {
+    cols.iter().map(|&c| col_name(c).to_string()).collect()
+}
 
 fn col_width(id: Col) -> Option<f32> {
     match id {
@@ -138,7 +182,7 @@ fn compute_rows(
     }
 }
 
-/// Target for context menu / End task confirmation, resolved from the row's key (never index).
+/// Target for the context menu, resolved from the row's key (never index).
 #[derive(Clone)]
 struct MenuTarget {
     name: String,
@@ -154,8 +198,6 @@ struct Processes {
     mode: Mode,
     collapsed: HashSet<u32>,
     selected_pid: Option<u32>,
-    /// shortcut: hidden columns are kept in memory until `prefs.rs` gains save/load support.
-    hidden: Vec<Col>,
     paused: bool,
     held_list: Option<Rc<Vec<Proc>>>,
     order_sig: String,
@@ -164,11 +206,11 @@ struct Processes {
     cached_source_len: usize,
     cached_max_mem: u64,
     cache_snap_ptr: usize,
+    cache_hidden_names: Vec<String>,
     cache_dirty: bool,
     list_scroll: UniformListScrollHandle,
     detail_scroll: Scroll,
     list_focus: FocusHandle,
-    action_error: Option<String>,
 }
 
 pub fn build(store: Entity<Store>, window: &mut Window, cx: &mut App) -> AnyView {
@@ -198,7 +240,6 @@ pub fn build(store: Entity<Store>, window: &mut Window, cx: &mut App) -> AnyView
             mode: Mode::List,
             collapsed: HashSet::new(),
             selected_pid: None,
-            hidden: HIDDEN_FIRST.to_vec(),
             paused: false,
             held_list: None,
             order_sig: String::new(),
@@ -207,19 +248,23 @@ pub fn build(store: Entity<Store>, window: &mut Window, cx: &mut App) -> AnyView
             cached_source_len: 0,
             cached_max_mem: 1,
             cache_snap_ptr: 0,
+            cache_hidden_names: Vec::new(),
             cache_dirty: true,
             list_scroll: UniformListScrollHandle::new(),
             detail_scroll: Scroll::new(cx),
             list_focus: cx.focus_handle().tab_stop(true),
-            action_error: None,
         }
     })
     .into()
 }
 
 impl Processes {
-    fn active_sort(&self) -> Sort {
-        if self.hidden.contains(&self.sort.col) {
+    fn hidden_cols(&self, cx: &App) -> Vec<Col> {
+        hidden_from_names(&self.store.read(cx).hidden_columns)
+    }
+
+    fn active_sort(&self, hidden: &[Col]) -> Sort {
+        if hidden.contains(&self.sort.col) {
             BY_CPU
         } else {
             self.sort
@@ -227,14 +272,14 @@ impl Processes {
     }
 
     fn refresh_cache(&mut self, cx: &App) {
-        let (snap_ptr, live_ref) = {
+        let (snap_ptr, live_ref, hidden_names) = {
             let st = self.store.read(cx);
-            match &st.snap {
-                Some(snap) => (Rc::as_ptr(snap) as usize, Some(snap.clone())),
-                None => (0, None),
-            }
+            let ptr = st.snap.as_ref().map_or(0, |s| Rc::as_ptr(s) as usize);
+            (ptr, st.snap.clone(), st.hidden_columns.clone())
         };
-        let needs_update = self.cache_dirty || (!self.paused && snap_ptr != self.cache_snap_ptr);
+        let hidden_changed = hidden_names != self.cache_hidden_names;
+        let needs_update =
+            self.cache_dirty || hidden_changed || (!self.paused && snap_ptr != self.cache_snap_ptr);
         if !needs_update {
             return;
         }
@@ -246,7 +291,8 @@ impl Processes {
             .as_deref()
             .map_or(live.processes.as_slice(), Vec::as_slice);
         let query = self.filter.read(cx).value().to_string();
-        let by = self.active_sort();
+        let hidden = hidden_from_names(&hidden_names);
+        let by = self.active_sort(&hidden);
         let rows = compute_rows(
             source,
             &query,
@@ -260,6 +306,7 @@ impl Processes {
         self.cached_source_len = source.len();
         self.cached_rows = Rc::new(rows);
         self.cache_snap_ptr = snap_ptr;
+        self.cache_hidden_names = hidden_names;
         self.cache_dirty = false;
     }
 
@@ -267,11 +314,15 @@ impl Processes {
         if COLUMNS.iter().any(|c| c.id == col && c.locked) {
             return;
         }
-        if let Some(pos) = self.hidden.iter().position(|&c| c == col) {
-            self.hidden.remove(pos);
+        let mut hidden = self.hidden_cols(cx);
+        if let Some(pos) = hidden.iter().position(|&c| c == col) {
+            hidden.remove(pos);
         } else {
-            self.hidden.push(col);
+            hidden.push(col);
         }
+        let names = hidden_to_names(&hidden);
+        self.store
+            .update(cx, |s, cx| s.set_hidden_columns(names, cx));
         self.cache_dirty = true;
         cx.notify();
     }
@@ -315,56 +366,7 @@ impl Processes {
         cx.notify();
     }
 
-    fn confirm_end_task(
-        entity: Entity<Self>,
-        name: String,
-        pid: u32,
-        online: bool,
-        window: &mut Window,
-        cx: &mut App,
-    ) {
-        let title = tf("End {name}?", &[("name", &name)]);
-        let desc = format!(
-            "{} {}",
-            tf(
-                "PID {pid}. Unsaved work in this process may be lost.",
-                &[("pid", &pid.to_string())],
-            ),
-            t("Ending processes requires a core command that is not yet in the wire protocol.")
-        );
-        window.open_alert_dialog(cx, move |alert, _, _| {
-            let entity = entity.clone();
-            alert
-                .confirm()
-                .title(title.clone())
-                .description(desc.clone())
-                .show_cancel(true)
-                .cancel_text(t("Cancel"))
-                .ok_text(t("End task"))
-                .ok_variant(if online {
-                    ButtonVariant::Danger
-                } else {
-                    ButtonVariant::Secondary
-                })
-                .on_ok(move |_, _, cx| {
-                    entity.update(cx, |this, cx| {
-                        let still_online = this.store.read(cx).online();
-                        this.action_error = Some(
-                            if still_online {
-                                t("Ending processes is not supported by the core protocol yet.")
-                            } else {
-                                t("Core disconnected. Reconnecting.")
-                            }
-                            .into(),
-                        );
-                        cx.notify();
-                    });
-                    true
-                })
-        });
-    }
-
-    fn toolbar(&self, by: Sort, shown_count: usize, cx: &mut Context<Self>) -> Div {
+    fn toolbar(&self, by: Sort, hidden: &[Col], shown_count: usize, cx: &mut Context<Self>) -> Div {
         let count_text = if self.mode == Mode::ByName {
             format!("{shown_count} {}", t("groups"))
         } else {
@@ -382,7 +384,7 @@ impl Processes {
                 tf("By {c}", &[("c", col_label)])
             });
         let entity = cx.entity().clone();
-        let hidden = self.hidden.clone();
+        let hidden = hidden.to_vec();
         let top =
             div()
                 .flex()
@@ -515,13 +517,7 @@ impl Processes {
                     .accessibility_label(t("Pause updates. Values stay as they are."))
                     .on_click(cx.listener(|this, _, _, cx| this.toggle_pause(cx))),
             );
-        div()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .child(top)
-            .child(controls)
-            .children(self.action_error.clone().map(|e| error_line(e, cx)))
+        div().flex().flex_col().gap_2().child(top).child(controls)
     }
 
     fn header_row(&self, shown: &[&Column], by: Sort, cx: &mut Context<Self>) -> Div {
@@ -584,7 +580,6 @@ impl Processes {
         &self,
         p: &Proc,
         source: &[Proc],
-        online: bool,
         stacked: bool,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
@@ -620,9 +615,7 @@ impl Processes {
             p.cmd.clone()
         };
         let pid = p.pid;
-        let name = p.name.clone();
         let exe_copy = p.exe.clone();
-        let entity = cx.entity().clone();
         let body = div()
             .flex()
             .flex_col()
@@ -728,24 +721,7 @@ impl Processes {
                                     cx.write_to_clipboard(ClipboardItem::new_string(exe.clone()));
                                 }),
                         )
-                    })
-                    .child(
-                        Button::new("detail-end-task")
-                            .danger()
-                            .small()
-                            .disabled(!online)
-                            .label(t("End task…"))
-                            .on_click(move |_, window, cx| {
-                                Self::confirm_end_task(
-                                    entity.clone(),
-                                    name.clone(),
-                                    pid,
-                                    online,
-                                    window,
-                                    cx,
-                                );
-                            }),
-                    ),
+                    }),
             );
         div()
             .id("proc-detail-panel")
@@ -771,9 +747,9 @@ impl Processes {
 impl Render for Processes {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.refresh_cache(cx);
-        let (online, snap) = {
+        let (snap, hidden) = {
             let st = self.store.read(cx);
-            (st.online(), st.snap.clone())
+            (st.snap.clone(), hidden_from_names(&st.hidden_columns))
         };
         let Some(snap) = snap else {
             return div().into_any_element();
@@ -800,13 +776,13 @@ impl Render for Processes {
         };
         let shown: Vec<&Column> = COLUMNS
             .iter()
-            .filter(|c| !self.hidden.contains(&c.id) && responsive_visible(c.id, table_w))
+            .filter(|c| !hidden.contains(&c.id) && responsive_visible(c.id, table_w))
             .collect();
         let shown_ids: Vec<(Col, bool, Option<Bar>, Option<f32>)> = shown
             .iter()
             .map(|c| (c.id, c.right, c.bar, col_width(c.id)))
             .collect();
-        let by = self.active_sort();
+        let by = self.active_sort(&hidden);
         let rows = self.cached_rows.clone();
         let row_count = rows.len();
         let max_mem = self.cached_max_mem;
@@ -824,10 +800,10 @@ impl Render for Processes {
             Rc::new(source.iter().map(|p| (p.pid, p.cmd.clone())).collect());
 
         let header = self.header_row(&shown, by, cx);
-        let toolbar = self.toolbar(by, row_count, cx);
+        let toolbar = self.toolbar(by, &hidden, row_count, cx);
         let detail = selected_proc
             .as_ref()
-            .map(|p| self.detail_pane(p, source, online, stacked_detail, cx));
+            .map(|p| self.detail_pane(p, source, stacked_detail, cx));
 
         let rows_for_keys = rows.clone();
         let list = uniform_list("proc-rows", row_count, move |range, _, _| {
@@ -987,7 +963,6 @@ impl Render for Processes {
                         .on_click(move |_, window, cx| {
                             click_entity.update(cx, |this, cx| {
                                 this.selected_pid = row_pid;
-                                this.action_error = None;
                                 this.list_focus.focus(window, cx);
                                 cx.notify();
                             });
@@ -999,10 +974,8 @@ impl Render for Processes {
                             };
                             let e_detail = menu_entity.clone();
                             let e_filter = menu_entity.clone();
-                            let e_end = menu_entity.clone();
                             let name_copy = target.name.clone();
                             let name_filter = target.name.clone();
-                            let name_end = target.name.clone();
                             let exe_copy = target.exe.clone();
                             let cmd_copy = target.cmd.clone();
                             let pid = target.pid;
@@ -1065,24 +1038,6 @@ impl Render for Processes {
                                                 cx.write_to_clipboard(ClipboardItem::new_string(
                                                     cmd.clone(),
                                                 ));
-                                            }
-                                        }),
-                                )
-                                .separator()
-                                .item(
-                                    PopupMenuItem::new(t("End task…"))
-                                        .danger()
-                                        .disabled(!online || pid.is_none())
-                                        .on_click(move |_, window, cx| {
-                                            if let Some(pid) = pid {
-                                                Self::confirm_end_task(
-                                                    e_end.clone(),
-                                                    name_end.clone(),
-                                                    pid,
-                                                    online,
-                                                    window,
-                                                    cx,
-                                                );
                                             }
                                         }),
                                 );
@@ -1215,9 +1170,25 @@ impl Render for Processes {
 
 #[cfg(test)]
 mod tests {
-    use super::{Mode, compute_rows, format_epoch, responsive_visible};
+    use super::{
+        Mode, compute_rows, format_epoch, hidden_from_names, hidden_to_names, responsive_visible,
+    };
     use std::collections::HashSet;
     use sysvane_ui_logic::table::{Col, Sort};
+
+    #[test]
+    fn round_trips_hidden_columns_and_skips_locked_or_unknown() {
+        let raw = [
+            "name".to_string(),
+            "ppid".to_string(),
+            "virt".to_string(),
+            "ppid".to_string(),
+            "bogus".to_string(),
+        ];
+        let cols = hidden_from_names(&raw);
+        assert_eq!(cols, [Col::Ppid, Col::Virt]);
+        assert_eq!(hidden_to_names(&cols), ["ppid", "virt"]);
+    }
 
     #[test]
     fn formats_epoch_timestamps() {

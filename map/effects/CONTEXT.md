@@ -5,7 +5,7 @@ Open the listed cards **before** editing the area. Waterfalls live on the cards 
 | If you change… | Open first |
 |---|---|
 | `wire/src/*` or `desktop/src/wire.ts` | [wire-contract](../objects/wire/wire-contract.md), [command-dispatch](../processes/command-dispatch.md) |
-| `core/src/modules/mod.rs` (`Module` trait / `Host`) | [modules-host](../objects/core/modules-host.md), [command-dispatch](../processes/command-dispatch.md) |
+| `core/src/modules/mod.rs`, `device.rs`, `safety.rs`, `registry.rs`, `hid.rs` (`DeviceDriver` / `Host`) | [modules-host](../objects/core/modules-host.md), [command-dispatch](../processes/command-dispatch.md) |
 | `core/src/modules/monitor/*` (DDC, EDID, modes, gamma) | [monitor](../objects/core/monitor.md), [wire-contract](../objects/wire/wire-contract.md) |
 | `core/src/modules/lcd/*` (frame, WinUSB, display, render) | [lcd](../objects/core/lcd.md), [lcd-frame-send](../processes/lcd-frame-send.md) |
 | `core/src/modules/rgb/*` or `Rgb.tsx` | [rgb](../objects/core/rgb.md), [take-control-restore](../processes/take-control-restore.md), [system-runtime](../objects/runtime/system-runtime.md) |

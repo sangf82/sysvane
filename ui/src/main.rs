@@ -3,6 +3,7 @@
 
 mod bench;
 mod command;
+mod host;
 mod i18n;
 mod link;
 mod pages;
@@ -37,7 +38,13 @@ fn main() {
                 }
             })
             .detach();
-            let store = store::start(scheme, lang, prefs_file.clone(), cx);
+            let store = store::start(
+                scheme,
+                lang,
+                saved.hidden_columns.clone(),
+                prefs_file.clone(),
+                cx,
+            );
             let options = WindowOptions {
                 titlebar: Some(TitlebarOptions {
                     title: Some("SysVane".into()),

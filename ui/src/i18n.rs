@@ -66,6 +66,8 @@ impl Lang {
 
 /// The text in the chosen language.
 pub fn t(en: &'static str) -> &'static str {
+    // Catches keys that reach here through a variable, which the source scan cannot see.
+    debug_assert!(vi(en).is_some(), "not in locales/vi.json: {en:?}");
     if VIETNAMESE.load(Ordering::Relaxed) {
         vi(en).unwrap_or(en)
     } else {
@@ -131,7 +133,7 @@ mod tests {
     }
 
     /// The first argument of every `t(` and `tf(` call in `text`, when it is a literal.
-    fn keys(text: &str) -> Vec<&str> {
+    fn keys(text: &str) -> Vec<String> {
         let mut out = Vec::new();
         for call in ["t(", "tf("] {
             for (at, _) in text.match_indices(call) {
@@ -140,12 +142,35 @@ mod tests {
                     continue;
                 }
                 let rest = text[at + call.len()..].trim_start();
-                if let Some(key) = rest.strip_prefix('"').and_then(|r| r.split_once('"')) {
-                    out.push(key.0);
+                if let Some(literal) = rest.strip_prefix('"') {
+                    out.push(unescape(literal));
                 }
             }
         }
         out
+    }
+
+    /// A Rust string literal's text, from just after its opening quote to its closing one.
+    fn unescape(literal: &str) -> String {
+        let mut out = String::new();
+        let mut chars = literal.chars();
+        while let Some(c) = chars.next() {
+            match c {
+                '"' => break,
+                '\\' => match chars.next() {
+                    Some('n') => out.push('\n'),
+                    Some(other) => out.push(other),
+                    None => break,
+                },
+                c => out.push(c),
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn a_key_with_quotes_is_read_whole() {
+        assert_eq!(keys(r#"t("a \"b\" c")"#), [r#"a "b" c"#]);
     }
 
     #[test]
@@ -158,8 +183,8 @@ mod tests {
                 } else if !path.ends_with("i18n.rs") {
                     for key in keys(&std::fs::read_to_string(&path).unwrap()) {
                         *seen += 1;
-                        if vi(key).is_none() {
-                            missing.push(key.to_string());
+                        if vi(&key).is_none() {
+                            missing.push(key);
                         }
                     }
                 }

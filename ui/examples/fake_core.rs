@@ -99,6 +99,44 @@ fn snapshot(t: u64) -> Snapshot {
         })
         .collect();
     s.devices.clear();
+    // Charging, disconnected, and one the driver cannot read.
+    let battery = |id: &str, name: &str, kind, status, percent, charging| BatteryDevice {
+        id: id.into(),
+        name: name.into(),
+        kind,
+        connection: ConnectionKind::Wireless24,
+        status,
+        percent,
+        charging,
+        read_at_s: percent.map(|_| 1_790_000_000 + t),
+        low_threshold_pct: 20,
+    };
+    s.batteries = vec![
+        battery(
+            "fake:keyboard",
+            "Fake keyboard",
+            BatteryKind::Keyboard,
+            BatteryStatus::Ok,
+            Some(64),
+            Some(true),
+        ),
+        battery(
+            "fake:mouse",
+            "Fake mouse",
+            BatteryKind::Mouse,
+            BatteryStatus::Disconnected,
+            None,
+            None,
+        ),
+        battery(
+            "fake:headset",
+            "Fake headset",
+            BatteryKind::Headset,
+            BatteryStatus::Unreadable,
+            None,
+            None,
+        ),
+    ];
     s
 }
 

@@ -261,20 +261,23 @@ impl Render for Shell {
                     .into_any_element()
             }
         };
+        // A reused cached view adds nothing to the accessibility tree, so the sidebar is only
+        // cached while no UI Automation client is listening.
+        let sidebar = AnyView::from(self.sidebar.clone());
+        let sidebar = if window.is_a11y_active() {
+            sidebar.into_any_element()
+        } else {
+            sidebar
+                .cached(StyleRefinement::default().size_full())
+                .into_any_element()
+        };
         div()
             .flex()
             .size_full()
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
             .font_features(theme::tabular_numbers())
-            .child(
-                AnyView::from(self.sidebar.clone()).cached(
-                    StyleRefinement::default()
-                        .flex_none()
-                        .w(px(SIDEBAR))
-                        .h_full(),
-                ),
-            )
+            .child(div().flex_none().w(px(SIDEBAR)).h_full().child(sidebar))
             .child(
                 div()
                     .flex()

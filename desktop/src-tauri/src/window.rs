@@ -83,7 +83,8 @@ pub fn open_dashboard(app: AppHandle) {
     }
 }
 
-/// Opens `%ProgramData%\SysVane\logs` in Explorer as the current user. Path is fixed in Rust, never taken from the webview.
+/// Opens the active core's log folder (`%ProgramData%\SysVane\logs` when elevated,
+/// `%LOCALAPPDATA%\SysVane\logs` otherwise) in Explorer as the current user. Path is fixed in Rust, never taken from the webview.
 #[tauri::command]
 pub fn open_log_folder() -> Result<(), String> {
     use std::os::windows::fs::MetadataExt;
@@ -95,11 +96,7 @@ pub fn open_log_folder() -> Result<(), String> {
         }
         Ok(())
     };
-    let base = std::env::var_os("ProgramData").map_or_else(
-        || std::path::PathBuf::from(r"C:\ProgramData"),
-        std::path::PathBuf::from,
-    );
-    let sysvane = base.join("SysVane");
+    let sysvane = crate::relay::data_dir();
     is_real_dir(&sysvane)?;
     let dir = sysvane.join("logs");
     is_real_dir(&dir)?;

@@ -74,7 +74,7 @@ const text = (d: Device, id: ControlId) => {
   return typeof v === "string" ? v : undefined;
 };
 
-const isMonitor = (d: Device) => typeof d.id === "object";
+const isMonitor = (d: Device) => typeof d.id === "object" && "monitor" in d.id;
 const key = (d: Device) => JSON.stringify(d.id);
 const num = (d: Device, id: ControlId) => {
   const v = d.controls.find((c) => same(c.id, id))?.value;

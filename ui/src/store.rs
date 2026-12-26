@@ -67,7 +67,9 @@ pub struct Store {
     pub scheme: Scheme,
     /// Change it with `set_lang`.
     pub lang: Lang,
-    /// Where the theme and language are kept; `None` keeps nothing.
+    /// Columns the Processes page hides. Change them with `set_hidden_columns`.
+    pub hidden_columns: Vec<String>,
+    /// Where the preferences are kept; `None` keeps nothing.
     prefs: Option<PathBuf>,
     commands: Option<Commands>,
 }
@@ -149,11 +151,19 @@ impl Store {
         cx.notify();
     }
 
+    #[allow(dead_code)] // For the Processes page.
+    pub fn set_hidden_columns(&mut self, columns: Vec<String>, cx: &mut Context<Self>) {
+        self.hidden_columns = columns;
+        self.save();
+        cx.notify();
+    }
+
     fn save(&self) {
         if let Some(path) = &self.prefs {
             let prefs = Prefs {
                 theme: self.scheme.name().into(),
                 lang: self.lang.name().into(),
+                hidden_columns: self.hidden_columns.clone(),
             };
             // Losing a preference is not worth a message.
             let _ = prefs.save(path);
@@ -175,7 +185,7 @@ impl Store {
             queued?
                 .recv()
                 .await
-                .map_err(|_| "The command was dropped.".to_string())?
+                .map_err(|_| t("The command was dropped.").to_string())?
         }
     }
 
@@ -188,7 +198,10 @@ impl Store {
         if !self.online() {
             return Err(self.link.label());
         }
-        let commands = self.commands.as_ref().ok_or("No command pipe.")?;
+        let commands = self
+            .commands
+            .as_ref()
+            .ok_or_else(|| t("No command pipe."))?;
         commands.queue(&Command {
             protocol: PROTOCOL,
             device,
@@ -202,11 +215,18 @@ struct AppStore(#[allow(dead_code)] Entity<Store>);
 
 impl Global for AppStore {}
 
-pub fn start(scheme: Scheme, lang: Lang, prefs: Option<PathBuf>, cx: &mut App) -> Entity<Store> {
+pub fn start(
+    scheme: Scheme,
+    lang: Lang,
+    hidden_columns: Vec<String>,
+    prefs: Option<PathBuf>,
+    cx: &mut App,
+) -> Entity<Store> {
     lang.apply();
     let store = cx.new(|_| Store {
         scheme,
         lang,
+        hidden_columns,
         prefs,
         commands: Some(Commands::start(COMMAND_PIPE_NAME)),
         ..Store::default()

@@ -11,10 +11,13 @@ pub struct Prefs {
     pub theme: String,
     /// `Lang::name`.
     pub lang: String,
+    /// Column names the Processes page hides.
+    pub hidden_columns: Vec<String>,
 }
 
 pub fn path() -> Option<PathBuf> {
-    let base = std::env::var_os("LOCALAPPDATA")?;
+    // Empty would make the path relative to the current folder.
+    let base = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty())?;
     Some(Path::new(&base).join("SysVane").join("ui.json"))
 }
 
@@ -51,6 +54,7 @@ mod tests {
         let prefs = Prefs {
             theme: "dark".into(),
             lang: "vi".into(),
+            hidden_columns: vec!["pid".into()],
         };
         prefs.save(&file).unwrap();
         prefs.save(&file).unwrap();

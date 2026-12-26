@@ -29,7 +29,7 @@ const jump = (id: string) => (e: React.MouseEvent) => {
 };
 
 /** What the user can set from the window. Startup, fans and other core-owned settings arrive with the command channel (M3). */
-export function Settings({ host, update, recheck, devices }: { host: Snapshot["host"]; update: Update | null; recheck: () => Promise<Update | null>; devices: Snapshot["devices"] }) {
+export function Settings({ host, update, recheck, devices, elevating, onElevate }: { host: Snapshot["host"]; update: Update | null; recheck: () => Promise<Update | null>; devices: Snapshot["devices"]; elevating: boolean; onElevate: () => void }) {
   const core = devices.find((d) => d.id === "core");
   const autostart = core?.controls.find((c) => c.id === "autostart")?.value === true;
   const fake = devices.find((d) => d.id === "fake");
@@ -120,9 +120,15 @@ export function Settings({ host, update, recheck, devices }: { host: Snapshot["h
             <Setting
               id="admin"
               label={t("Administrator")}
-              desc={host.pawnio ? t("CPU temp: PawnIO ok") : t("CPU temp: PawnIO missing")}
+              desc={host.data_dir_error ? t("Data folder is not trusted: {why}", { why: host.data_dir_error }) : host.admin ? (host.pawnio ? t("CPU temp: PawnIO ok") : t("CPU temp: PawnIO missing")) : t("Administrator rights are needed to read CPU temperature and control devices. Settings changed in normal mode are saved separately.")}
             >
-              <span className="num">{host.admin ? t("Yes") : t("No")}</span>
+              {host.admin ? (
+                <span className="num">{t("Yes")}</span>
+              ) : (
+                <button className="btn" disabled={elevating} onClick={onElevate}>
+                  {elevating ? t("Restarting…") : t("Restart as administrator")}
+                </button>
+              )}
             </Setting>
             <Setting
               id="core-logs"
