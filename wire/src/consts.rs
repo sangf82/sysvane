@@ -4,6 +4,21 @@ use std::time::Duration;
 pub const PIPE_NAME: &str = r"\\.\pipe\sysvane-core";
 /// UI to core, one JSON `Command` per line. The core never answers on it: the result shows in the next snapshot.
 pub const COMMAND_PIPE_NAME: &str = r"\\.\pipe\sysvane-core-cmd";
+/// The data and command pipes of the GPUI UI and its stand-in core. A debug build takes another
+/// pair from `SYSVANE_TEST_PIPE`, to run beside a real core; a release build ignores it.
+pub fn ui_pipes() -> (String, String) {
+    let test = std::env::var("SYSVANE_TEST_PIPE").ok();
+    pipes_for(test.filter(|_| cfg!(debug_assertions)).as_deref())
+}
+
+fn pipes_for(test: Option<&str>) -> (String, String) {
+    match test.filter(|name| !name.is_empty()) {
+        // Always under the local pipe prefix: the variable cannot point the UI at another machine.
+        Some(name) => (format!(r"\\.\pipe\{name}"), format!(r"\\.\pipe\{name}-cmd")),
+        None => (PIPE_NAME.into(), COMMAND_PIPE_NAME.into()),
+    }
+}
+
 /// A command line longer than this is refused and its client dropped.
 pub const MAX_COMMAND_BYTES: usize = 512;
 pub const CORE_EXE: &str = "sysvane-core.exe";
@@ -58,6 +73,17 @@ pub fn data_dir_from(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_test_pipe_name_replaces_both_pipes() {
+        let real = (PIPE_NAME.to_string(), COMMAND_PIPE_NAME.to_string());
+        assert_eq!(pipes_for(None), real);
+        assert_eq!(pipes_for(Some("")), real);
+        assert_eq!(
+            pipes_for(Some("t1")),
+            (r"\\.\pipe\t1".to_string(), r"\\.\pipe\t1-cmd".to_string())
+        );
+    }
 
     #[test]
     fn elevated_and_unelevated_use_separate_data_dirs() {

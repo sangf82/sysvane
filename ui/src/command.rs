@@ -43,8 +43,8 @@ pub struct Commands {
 }
 
 impl Commands {
-    pub fn start(pipe: &'static str) -> Self {
-        Self::with_limit(pipe.to_string(), LIMIT)
+    pub fn start(pipe: impl Into<String>) -> Self {
+        Self::with_limit(pipe.into(), LIMIT)
     }
 
     fn with_limit(pipe: String, limit: Duration) -> Self {

@@ -12,9 +12,7 @@ use std::future::Future;
 use std::path::PathBuf;
 use std::rc::Rc;
 use sysvane_ui_logic::series::{self, History};
-use sysvane_wire::{
-    COMMAND_PIPE_NAME, Command, ControlId, ControlValue, DeviceId, PIPE_NAME, PROTOCOL, Snapshot,
-};
+use sysvane_wire::{Command, ControlId, ControlValue, DeviceId, PROTOCOL, Snapshot};
 
 /// Tries in a row without a pipe before a mismatched or unreadable core counts as gone.
 const GONE_AFTER: u32 = 3;
@@ -233,18 +231,19 @@ pub fn start(
     cx: &mut App,
 ) -> Entity<Store> {
     lang.apply();
+    let (data_pipe, command_pipe) = sysvane_wire::ui_pipes();
     let store = cx.new(|_| Store {
         scheme,
         lang,
         hidden_columns,
         dismissed_quarantined,
         prefs,
-        commands: Some(Commands::start(COMMAND_PIPE_NAME)),
+        commands: Some(Commands::start(command_pipe)),
         ..Store::default()
     });
     cx.set_global(AppStore(store.clone()));
     let (tx, rx) = link::mailbox();
-    std::thread::spawn(move || link::run(PIPE_NAME, tx));
+    std::thread::spawn(move || link::run(&data_pipe, tx));
     let weak = store.downgrade();
     cx.spawn(async move |cx| {
         while let Some(event) = rx.recv().await {
