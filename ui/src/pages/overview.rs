@@ -1,714 +1,416 @@
-//! Same content as `desktop/src/pages/Overview.tsx`.
+//! The home page: what is used every day, each tile opening its detail page. A tile without data
+//! is left out; charts live on the Performance page.
 
+use super::devices::{battery_color, battery_kind_label, battery_status_text, battery_summary};
+use super::rgb;
 use super::{PageId, follow};
 use crate::i18n::{t, tf};
 use crate::store::Store;
-use crate::theme::{heat, strong_border};
-use crate::widgets::{Scroll, bar, chart, graph, meter, muted, panel, row, said, stat};
+use crate::widgets::{HeldToggle, Scroll, bar, error_line, muted, row};
+use gpui_kit::component::ActiveTheme;
 use gpui_kit::component::button::{Button, ButtonVariants};
-use gpui_kit::component::tooltip::Tooltip;
-use gpui_kit::component::{ActiveTheme, Sizable};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use sysvane_ui_logic::format;
-use sysvane_ui_logic::metrics::{self, percent_of, res};
-use sysvane_ui_logic::series::{History, key};
-use sysvane_wire::{Gpu, Snapshot};
+use sysvane_ui_logic::metrics::{self, res};
+use sysvane_wire::{BatteryDevice, ControlId, DeviceId, FanKind, Gpu, Proc, Snapshot};
 
-/// Widths of the page content, as the container queries in `styles.css`.
-const THREE_COLUMNS: f32 = 1040.;
-const TWO_COLUMNS: f32 = 720.;
 const MAX_WIDTH: f32 = 1360.;
 /// The sidebar and the page padding.
 const AROUND: f32 = 188. + 48.;
+/// Below this content width the big numbers go two to a line and the cards one.
+const NARROW: f32 = 640.;
+const BUSIEST: usize = 5;
+
+/// A headline number: the temperature where one can be read, else the load.
+#[derive(Debug, PartialEq)]
+enum Reading {
+    Temp(f32),
+    Usage(f32),
+}
+
+impl Reading {
+    fn value(&self) -> String {
+        match *self {
+            Reading::Temp(c) => format::temp(c.into()),
+            Reading::Usage(u) => format::pct(u.into(), 0),
+        }
+    }
+
+    fn caption(&self) -> &'static str {
+        match self {
+            Reading::Temp(_) => t("Temperature"),
+            Reading::Usage(_) => t("Usage"),
+        }
+    }
+}
+
+fn cpu_reading(s: &Snapshot) -> Reading {
+    metrics::cpu_temp(&s.temps).map_or(Reading::Usage(s.cpu.usage), |t| Reading::Temp(t.celsius))
+}
+
+/// The first discrete GPU, else the first one, with its place in the list.
+fn main_gpu(gpus: &[Gpu]) -> Option<(usize, &Gpu)> {
+    let discrete = gpus.iter().enumerate().find(|(_, g)| !g.integrated);
+    discrete.or_else(|| gpus.iter().enumerate().next())
+}
+
+fn gpu_reading(g: &Gpu) -> Reading {
+    g.temp_c
+        .map_or(Reading::Usage(g.util as f32), |c| Reading::Temp(c as f32))
+}
+
+/// The CPU fan while it turns, else any turning fan, else a fan that reads 0. With its RPM.
+fn main_fan(s: &Snapshot) -> Option<(&str, u32)> {
+    let fans = || {
+        s.devices
+            .iter()
+            .flat_map(|d| &d.fans)
+            .filter_map(|f| Some((f, f.rpm?)))
+    };
+    fans()
+        .find(|(f, rpm)| f.kind == FanKind::CpuFan && *rpm > 0)
+        .or_else(|| fans().find(|(_, rpm)| *rpm > 0))
+        .or_else(|| fans().next())
+        .map(|(f, rpm)| (f.name.as_str(), rpm))
+}
+
+/// Heaviest first: by CPU, then by memory.
+fn busiest(processes: &[Proc], n: usize) -> Vec<&Proc> {
+    let mut list: Vec<&Proc> = processes.iter().collect();
+    list.sort_by(|a, b| {
+        b.cpu
+            .total_cmp(&a.cpu)
+            .then_with(|| b.mem.cmp(&a.mem))
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    list.truncate(n);
+    list
+}
 
 struct Overview {
     store: Entity<Store>,
     scroll: Scroll,
-    by_mem: bool,
-    descending: bool,
+    lights: Entity<HeldToggle>,
 }
 
 pub fn build(store: Entity<Store>, _window: &mut Window, cx: &mut App) -> AnyView {
     cx.new(|cx| {
         follow(&store, PageId::Overview, cx, |_, _, _| {});
+        let lights = cx.new(|cx| {
+            HeldToggle::new(
+                store.clone(),
+                PageId::Overview,
+                (DeviceId::Rgb, ControlId::Enable),
+                "Turn on the lighting profile",
+                cx,
+            )
+        });
         Overview {
             store,
             scroll: Scroll::new(cx),
-            by_mem: false,
-            descending: true,
+            lights,
         }
     })
     .into()
 }
 
-fn bytes(v: u64) -> String {
-    format::bytes(v as f64)
-}
-
-fn rate(v: u64) -> String {
-    format::rate(v as f64)
-}
-
-fn pct(v: f64) -> String {
-    format::pct(v, 0)
-}
-
-fn temp(c: f32) -> String {
-    format::temp(c.into())
-}
-
-fn of(a: String, b: String) -> String {
-    tf("{a} of {b}", &[("a", &a), ("b", &b)])
-}
-
-fn series<'a>(h: &'a History, key: &str) -> &'a [f64] {
-    h.get(key).map_or(&[], Vec::as_slice)
-}
-
-/// Two series on one scale: the first grows up from the middle, the second hangs below it.
-fn mirrored(up: &[f64], down: &[f64], max: f64, cx: &App) -> Div {
-    div()
-        .flex()
-        .flex_col()
-        .size_full()
-        .child(
-            div()
-                .flex_1()
-                .child(graph(up, max, false, cx.theme().primary)),
-        )
-        .child(
-            div()
-                .flex_1()
-                .border_t_1()
-                .border_color(cx.theme().border)
-                .child(graph(down, max, true, cx.theme().muted_foreground)),
-        )
-}
-
-/// A key square and a value, under or beside a plot.
-fn keyed(id: &'static str, color: Hsla, label: &str, value: String, cx: &App) -> Stateful<Div> {
-    said(id, format!("{label}: {value}"))
-        .flex()
-        .items_center()
-        .justify_between()
-        .gap_2()
-        .text_xs()
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap_1()
-                .child(
-                    div()
-                        .size_2()
-                        .rounded(px(2.))
-                        .border_1()
-                        .border_color(cx.theme().border)
-                        .bg(color),
-                )
-                .child(muted(label.to_string(), cx)),
-        )
-        .child(div().font_weight(FontWeight::MEDIUM).child(value))
-}
-
 impl Overview {
-    /// A panel heading whose title opens the matching Performance view.
-    fn head(&self, title: String, sub: String, resource: Option<String>, cx: &App) -> Div {
-        let title = SharedString::from(title);
-        let name: AnyElement = match resource {
-            Some(resource) => {
-                let store = self.store.clone();
-                Button::new(SharedString::from(format!("open-{resource}")))
-                    .text()
-                    .accessibility_label(title.clone())
-                    // Not the link variant: its underline paints over Vietnamese dots below.
-                    .child(
-                        div()
-                            .border_b_1()
-                            .border_color(cx.theme().muted_foreground)
-                            .child(title),
-                    )
-                    .on_click(move |_, _, cx| {
-                        store.update(cx, |s, cx| {
-                            s.open(PageId::Performance, resource.clone(), cx)
-                        })
-                    })
-                    .into_any_element()
-            }
-            None => div().child(title).into_any_element(),
-        };
-        row(
-            div()
-                .flex_none()
-                .font_weight(FontWeight::MEDIUM)
-                .child(name),
-            muted(sub, cx).min_w_0().truncate(),
-        )
-    }
-
-    /// `width` is the panel's inner width, for what fits under each core.
-    fn cpu(&self, s: &Snapshot, h: &History, width: f32, cx: &App) -> Stateful<Div> {
-        let cpu = &s.cpu;
-        let na = || t("n/a").to_string();
-        panel("CPU", cx)
-            .child(self.head("CPU".into(), cpu.name.clone(), Some(res::CPU.into()), cx))
+    /// A button over `content` that opens `page`. A screen reader hears `spoken` and nothing else
+    /// of the content, so it must say everything shown.
+    fn link(
+        &self,
+        id: &'static str,
+        spoken: String,
+        page: PageId,
+        resource: String,
+        content: impl IntoElement,
+        cx: &App,
+    ) -> Button {
+        let store = self.store.clone();
+        Button::new(id)
+            .ghost()
+            .w_full()
+            .h_auto()
+            .p_4()
+            .rounded(cx.theme().radius_lg)
+            .accessibility_label(spoken)
             .child(
                 div()
-                    .flex()
-                    .gap_4()
-                    .child(stat(t("Usage"), pct(cpu.usage.into()), cx))
-                    .child(stat(
-                        t("Clock speed"),
-                        cpu.mhz.map_or_else(na, |m| format::ghz(m as f64)),
-                        cx,
-                    ))
-                    .child(stat(
-                        t("Temperature"),
-                        metrics::cpu_temp(&s.temps).map_or_else(na, |t| temp(t.celsius)),
-                        cx,
-                    )),
-            )
-            .child(chart(
-                t("Usage"),
-                "100%".into(),
-                graph(series(h, key::CPU), 100., false, cx.theme().primary),
-                cx,
-            ))
-            .children((!cpu.cores.is_empty()).then(|| cores(&cpu.cores, width, cx)))
-    }
-
-    fn gpu(&self, g: &Gpu, i: usize, count: usize, h: &History, cx: &App) -> Stateful<Div> {
-        let title = if count > 1 {
-            let kind = if g.integrated {
-                t("Integrated")
-            } else {
-                t("Discrete")
-            };
-            format!("GPU {} · {kind}", i + 1)
-        } else {
-            "GPU".into()
-        };
-        let footer: Vec<String> = [
-            g.clock_gr_mhz
-                .map(|m| tf("Graphics clock {m} MHz", &[("m", &m.to_string())])),
-            metrics::gpu_fan(g).map(|f| tf("Fan {v}", &[("v", &f)])),
-        ]
-        .into_iter()
-        .flatten()
-        .collect();
-        let memory = (g.mem_total > 0).then(|| {
-            let used = percent_of(g.mem_used as f64, g.mem_total as f64);
-            let right = of(bytes(g.mem_used), bytes(g.mem_total));
-            meter(t("Dedicated memory"), used, right, cx)
-        });
-        let power = g
-            .power_w
-            .map(|w| match g.power_limit_w.filter(|l| *l > 0.) {
-                Some(limit) => meter(
-                    t("Power"),
-                    percent_of(w.into(), limit.into()),
-                    of(format!("{w:.0} W"), format!("{limit:.0} W")),
-                    cx,
-                ),
-                None => said("power", format!("{}: {w:.0} W", t("Power")))
-                    .child(row(t("Power"), div().child(format!("{w:.0} W"))).text_xs()),
-            });
-        panel(format!("GPU {}", i + 1), cx)
-            .child(self.head(title, g.name.clone(), Some(res::gpu(i)), cx))
-            .child(
-                div()
-                    .flex()
-                    .gap_4()
-                    .child(stat(t("Utilization"), pct(g.util.into()), cx))
-                    .child(stat(
-                        t("Temperature"),
-                        g.temp_c.map_or_else(|| t("n/a").into(), |c| temp(c as f32)),
-                        cx,
-                    )),
-            )
-            .child(chart(
-                t("Utilization"),
-                "100%".into(),
-                graph(series(h, &key::gpu(i)), 100., false, cx.theme().primary),
-                cx,
-            ))
-            .children(memory)
-            .children(power)
-            .children((!footer.is_empty()).then(|| {
-                let footer = footer.join(" · ");
-                said("gpu-footer", footer.clone()).child(muted(footer, cx))
-            }))
-    }
-
-    fn memory(&self, s: &Snapshot, h: &History, cx: &App) -> Stateful<Div> {
-        let m = &s.mem;
-        let total = m.total as f64;
-        let cached = m.cached.min(m.total.saturating_sub(m.used));
-        let free = m.total.saturating_sub(m.used + cached);
-        let parts = [
-            (t("In use"), "key-used", m.used, cx.theme().primary),
-            (
-                t("Cached"),
-                "key-cached",
-                cached,
-                cx.theme().muted_foreground,
-            ),
-            (t("Free"), "key-free", free, cx.theme().muted),
-        ];
-        let of = |a, b| of(bytes(a), bytes(b));
-        panel(t("Memory"), cx)
-            .child(self.head(
-                t("Memory").into(),
-                bytes(m.total),
-                Some(res::MEM.into()),
-                cx,
-            ))
-            .child(
-                div()
-                    .flex()
-                    .gap_4()
-                    .child(stat(t("In use"), pct(percent_of(m.used as f64, total)), cx))
-                    .child(stat(t("Used"), bytes(m.used), cx)),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_none()
-                    .h(px(14.))
-                    .border_1()
-                    .border_color(strong_border(cx))
-                    .rounded(px(4.))
-                    .overflow_hidden()
-                    .children(parts.map(|(_, _, v, color)| {
-                        div()
-                            .h_full()
-                            .w(relative(percent_of(v as f64, total) as f32 / 100.))
-                            .bg(color)
-                    })),
-            )
-            .child(
-                div().flex().flex_wrap().gap_3().children(
-                    parts.map(|(label, id, v, color)| keyed(id, color, label, bytes(v), cx)),
-                ),
-            )
-            .child(chart(
-                t("Memory in use"),
-                "100%".into(),
-                graph(series(h, key::MEM), 100., false, cx.theme().primary),
-                cx,
-            ))
-            .child(meter(
-                t("Committed"),
-                percent_of(m.commit_used as f64, m.commit_limit as f64),
-                of(m.commit_used, m.commit_limit),
-                cx,
-            ))
-            .children((m.swap_total > 0).then(|| {
-                let used = percent_of(m.swap_used as f64, m.swap_total as f64);
-                meter(t("Swap"), used, of(m.swap_used, m.swap_total), cx)
-            }))
-    }
-
-    fn disks(&self, s: &Snapshot, h: &History, cx: &App) -> Stateful<Div> {
-        panel(t("Disks"), cx)
-            .child(self.head(t("Disks").into(), String::new(), None, cx))
-            .children(s.disks.iter().map(|d| {
-                let r = series(h, &key::disk(&d.mount, "r"));
-                let w = series(h, &key::disk(&d.mount, "w"));
-                let top = r.iter().chain(w).copied().fold(1024. * 1024., f64::max);
-                let used = percent_of(d.used as f64, d.total as f64);
-                let active = d.active_pct.map_or_else(String::new, |a| {
-                    format!("{} {} · ", t("Active time"), pct(a.into()))
-                });
-                let name = tf("Disk {d}", &[("d", &metrics::disk_name(&d.mount))]);
-                let detail = format!("{active}{}", of(bytes(d.used), bytes(d.total)));
-                div()
-                    .id(SharedString::from(name.clone()))
-                    .role(Role::Group)
-                    .aria_label(format!("{name}: {detail}"))
                     .flex()
                     .flex_col()
-                    .flex_1()
-                    .min_h(px(72.))
-                    .gap_1()
-                    .child(self.head(name, detail, Some(res::disk(&d.mount)), cx))
-                    .child(bar(used, heat(used, 60., 85.), cx))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_1()
-                            .gap_3()
-                            .min_h(px(40.))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .relative()
-                                    .child(mirrored(r, w, top, cx).absolute()),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .justify_center()
-                                    .flex_none()
-                                    .w(px(128.))
-                                    .child(keyed(
-                                        "read",
-                                        cx.theme().primary,
-                                        t("Read"),
-                                        rate(d.read_bps),
-                                        cx,
-                                    ))
-                                    .child(keyed(
-                                        "write",
-                                        cx.theme().muted_foreground,
-                                        t("Write"),
-                                        rate(d.write_bps),
-                                        cx,
-                                    )),
-                            ),
-                    )
-            }))
-    }
-
-    fn network(&self, s: &Snapshot, h: &History, cx: &App) -> Stateful<Div> {
-        let (rx, tx) = metrics::net_totals(&s.nets);
-        let busiest = metrics::nets_by_traffic(&s.nets).first().copied();
-        let rxs = series(h, key::NET_RX);
-        let txs = series(h, key::NET_TX);
-        let top = rxs.iter().chain(txs).copied().fold(100. * 1024., f64::max);
-        panel(t("Network"), cx)
-            .child(self.head(
-                t("Network").into(),
-                busiest.map_or_else(String::new, |n| n.name.clone()),
-                busiest.map(|n| res::net(&n.name)),
-                cx,
-            ))
-            .child(
-                div()
-                    .flex()
-                    .gap_4()
-                    .child(stat(t("Receive"), format!("↓ {}", rate(rx)), cx))
-                    .child(stat(t("Send"), format!("↑ {}", rate(tx)), cx)),
-            )
-            .child(chart(
-                t("Throughput, receive above and send below"),
-                format::rate(top),
-                mirrored(rxs, txs, top, cx),
-                cx,
-            ))
-    }
-
-    fn sort_button(&self, mem: bool, label: &'static str, cx: &mut Context<Self>) -> Div {
-        let sorted = (self.by_mem == mem).then_some(self.descending);
-        let name = t(label);
-        let (arrow, spoken) = match sorted {
-            None => ("", t("Sort by {label}, not sorted")),
-            Some(true) => (" ↓", t("Sort by {label}, sorted descending")),
-            Some(false) => (" ↑", t("Sort by {label}, sorted ascending")),
-        };
-        let button = Button::new(label)
-            .ghost()
-            .xsmall()
-            .label(format!("{name}{arrow}"))
-            .accessibility_label(spoken.replace("{label}", name))
-            .on_click(cx.listener(move |this, _, _, cx| {
-                // A second click on the sorted column turns it round: least first.
-                this.descending = this.by_mem != mem || !this.descending;
-                this.by_mem = mem;
-                cx.notify();
-            }));
-        div()
-            .flex()
-            .justify_end()
-            .flex_none()
-            .w(relative(0.3))
-            .child(button)
-    }
-
-    fn processes(&self, s: &Snapshot, cx: &mut Context<Self>) -> Stateful<Div> {
-        let mut list: Vec<_> = s.processes.iter().collect();
-        list.sort_by(|a, b| {
-            let order = if self.by_mem {
-                a.mem.cmp(&b.mem)
-            } else {
-                a.cpu.total_cmp(&b.cpu)
-            };
-            let order = if self.descending {
-                order.reverse()
-            } else {
-                order
-            };
-            order.then_with(|| a.name.cmp(&b.name))
-        });
-        list.truncate(8);
-        let most = list.iter().map(|p| p.mem).max().unwrap_or(0).max(1);
-        let cpu_head = self.sort_button(false, "CPU", cx);
-        let mem_head = self.sort_button(true, "Memory", cx);
-        let value = |sorted: bool, share: f64, text: String, cx: &App| {
-            div()
-                .relative()
-                .flex()
-                .justify_end()
-                .flex_none()
-                .w(relative(0.3))
-                .children(sorted.then(|| {
-                    div()
-                        .absolute()
-                        .top_0()
-                        .bottom_0()
-                        .right_0()
-                        .w(relative(share.clamp(0., 100.) as f32 / 100.))
-                        .bg(cx.theme().primary.opacity(0.16))
-                }))
-                .child(
-                    div()
-                        .when(sorted, |d| d.font_weight(FontWeight::MEDIUM))
-                        .child(text),
-                )
-        };
-        panel(t("Top processes"), cx)
-            .child(self.head(
-                t("Top processes").into(),
-                tf("{n} running", &[("n", &s.processes.len().to_string())]),
-                None,
-                cx,
-            ))
-            .child(
-                div()
-                    .flex()
                     .gap_2()
-                    .child(div().flex_1().child(muted(t("Name"), cx)))
-                    .child(cpu_head)
-                    .child(mem_head),
+                    .w_full()
+                    .min_w_0()
+                    .items_start()
+                    .child(content),
             )
-            .children(list.into_iter().map(|p| {
-                let cpu = format::pct(p.cpu.into(), 1);
-                said(
-                    ("process", p.pid as usize),
-                    tf(
-                        "{name}: CPU {cpu}, memory {mem}",
-                        &[("name", &p.name), ("cpu", &cpu), ("mem", &bytes(p.mem))],
-                    ),
-                )
-                .flex()
-                .gap_2()
-                .py_1()
-                .border_b_1()
-                .border_color(cx.theme().muted)
-                .child(div().flex_1().min_w_0().truncate().child(p.name.clone()))
-                .child(value(!self.by_mem, p.cpu.into(), cpu, cx))
-                .child(value(
-                    self.by_mem,
-                    percent_of(p.mem as f64, most as f64),
-                    bytes(p.mem),
-                    cx,
-                ))
-            }))
+            .on_click(move |_, _, cx| store.update(cx, |s, cx| s.open(page, resource.clone(), cx)))
     }
-}
 
-/// Load of every logical core as a bar, so one pinned core shows at a glance.
-fn cores(cores: &[f32], width: f32, cx: &App) -> Stateful<Div> {
-    let (top, load) = cores
-        .iter()
-        .copied()
-        .enumerate()
-        .max_by(|a, b| a.1.total_cmp(&b.1))
-        .unwrap_or_default();
-    let bar_width = (width - 4. * (cores.len() as f32 - 1.)) / cores.len() as f32;
-    let step = if bar_width >= 16. {
-        1
-    } else if bar_width >= 9. {
-        2
-    } else {
-        4
-    };
-    let each: Vec<String> = cores
-        .iter()
-        .enumerate()
-        .map(|(i, &v)| {
-            tf(
-                "core {n} {v}",
-                &[("n", &i.to_string()), ("v", &pct(v.into()))],
-            )
-        })
-        .collect();
-    div()
-        .id("cores")
-        .role(Role::Image)
-        .aria_label(tf(
-            "{n} cores, busiest core {top}, {v}. {each}",
-            &[
-                ("n", &cores.len().to_string()),
-                ("top", &top.to_string()),
-                ("v", &pct(load.into())),
-                ("each", &each.join(", ")),
-            ],
-        ))
-        .flex()
-        .flex_col()
-        .gap_1()
-        .child(row(
-            muted(t("Cores"), cx),
-            muted(
-                tf(
-                    "Busiest core {n}, {v}",
-                    &[("n", &top.to_string()), ("v", &pct(load.into()))],
-                ),
-                cx,
-            ),
-        ))
-        .child(
-            div()
-                .flex()
-                .gap_1()
-                .children(cores.iter().enumerate().map(|(i, &v)| {
-                    let tip = SharedString::from(format!(
-                        "{}: {}",
-                        tf("Core {n}", &[("n", &i.to_string())]),
-                        pct(v.into())
-                    ));
-                    div()
-                        .id(("core", i))
-                        .flex()
-                        .flex_col()
-                        .flex_1()
-                        .min_w_0()
-                        .items_center()
-                        .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
-                        .child(
-                            div()
-                                .relative()
-                                .flex()
-                                .flex_col()
-                                .justify_end()
-                                .w_full()
-                                .h(px(56.))
-                                .rounded(px(2.))
-                                .overflow_hidden()
-                                .bg(cx.theme().muted)
-                                .child(
-                                    div()
-                                        .w_full()
-                                        .h(relative(v.clamp(0., 100.) / 100.))
-                                        .bg(heat(v.into(), 60., 85.)),
-                                )
-                                .children((bar_width >= 22.).then(|| {
-                                    // From 30% the fill covers the bottom line: dark text on
-                                    // it. Below, the top line is all track.
-                                    let on_fill = v >= 30.;
-                                    div()
-                                        .absolute()
-                                        .inset_0()
-                                        .flex()
-                                        .flex_col()
-                                        .items_center()
-                                        .text_size(px(11.))
-                                        .map(|d| {
-                                            if on_fill {
-                                                d.justify_end()
-                                                    .text_color(cx.theme().primary_foreground)
-                                            } else {
-                                                d.justify_start().text_color(cx.theme().foreground)
-                                            }
-                                        })
-                                        .child(format!("{v:.0}"))
-                                })),
-                        )
-                        .child(muted(
-                            if i % step == 0 {
-                                i.to_string()
-                            } else {
-                                " ".into()
-                            },
-                            cx,
-                        ))
-                })),
-        )
-}
-
-fn sensors(s: &Snapshot, cx: &App) -> Option<Stateful<Div>> {
-    // CPU and GPU temperatures sit in their own panels; this lists the rest.
-    let package = metrics::cpu_temp(&s.temps);
-    let rest: Vec<_> = s
-        .temps
-        .iter()
-        .filter(|t| !package.is_some_and(|p| std::ptr::eq(p, *t)))
-        .collect();
-    (!rest.is_empty()).then(|| {
-        panel(t("Other sensors"), cx)
+    #[allow(clippy::too_many_arguments)]
+    fn number(
+        &self,
+        id: &'static str,
+        title: &str,
+        value: String,
+        caption: String,
+        page: PageId,
+        resource: String,
+        cx: &App,
+    ) -> Div {
+        let spoken = format!("{title}: {value}, {caption}");
+        let content = div()
+            .flex()
+            .flex_col()
+            .items_start()
+            .w_full()
+            .min_w_0()
             .child(
                 div()
                     .font_weight(FontWeight::MEDIUM)
-                    .child(t("Other sensors")),
+                    .child(title.to_string()),
             )
-            .children(rest.into_iter().enumerate().map(|(i, t)| {
-                let value = f64::from(t.celsius);
+            .child(
                 div()
-                    .id(("sensor", i))
-                    .role(Role::Meter)
-                    .aria_label(format!("{}: {}", t.label, temp(t.celsius)))
-                    .flex()
-                    .items_center()
-                    .gap_3()
-                    .child(div().w(px(120.)).truncate().child(t.label.clone()))
-                    .child(div().flex_1().child(bar(value, heat(value, 75., 90.), cx)))
-                    .child(temp(t.celsius))
-            }))
-    })
+                    .text_size(px(30.))
+                    .line_height(px(40.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .child(value),
+            )
+            .child(muted(caption, cx).w_full().truncate().text_left());
+        card(cx).child(self.link(id, spoken, page, resource, content, cx))
+    }
+
+    fn numbers(&self, s: &Snapshot, cx: &App) -> Vec<Div> {
+        let cpu = cpu_reading(s);
+        let mut tiles = vec![self.number(
+            "home-cpu",
+            "CPU",
+            cpu.value(),
+            cpu.caption().into(),
+            PageId::Performance,
+            res::CPU.into(),
+            cx,
+        )];
+        if let Some((i, g)) = main_gpu(&s.gpus) {
+            let gpu = gpu_reading(g);
+            tiles.push(self.number(
+                "home-gpu",
+                "GPU",
+                gpu.value(),
+                format!("{} · {}", gpu.caption(), metrics::short_gpu_name(&g.name)),
+                PageId::Performance,
+                res::gpu(i),
+                cx,
+            ));
+        }
+        if s.mem.total > 0 {
+            let used = format::bytes(s.mem.used as f64);
+            let total = format::bytes(s.mem.total as f64);
+            tiles.push(self.number(
+                "home-ram",
+                "RAM",
+                format::pct(metrics::mem_percent(s), 0),
+                tf("{a} of {b}", &[("a", &used), ("b", &total)]),
+                PageId::Performance,
+                res::MEM.into(),
+                cx,
+            ));
+        }
+        if let Some((name, rpm)) = main_fan(s) {
+            tiles.push(self.number(
+                "home-fan",
+                t("Fans"),
+                rpm.to_string(),
+                format!("RPM · {name}"),
+                PageId::Fan,
+                String::new(),
+                cx,
+            ));
+        }
+        tiles
+    }
+
+    fn lighting(&self, s: &Snapshot, cx: &App) -> Option<Div> {
+        let device = rgb::rgb_device(s)?;
+        let lights = rgb::summary(s)?;
+        let title = t("RGB lighting");
+        let colors: Vec<String> = lights.colors.iter().map(|c| format!("#{c}")).collect();
+        let mut spoken = format!("{title}: {}", lights.mode);
+        if !colors.is_empty() {
+            spoken = format!("{spoken}, {}", colors.join(", "));
+        }
+        let content =
+            div()
+                .flex()
+                .flex_col()
+                .items_start()
+                .gap_2()
+                .w_full()
+                .min_w_0()
+                .child(div().font_weight(FontWeight::MEDIUM).child(title))
+                .child(muted(lights.mode, cx).w_full().truncate().text_left())
+                .when(!lights.colors.is_empty(), |d| {
+                    d.child(div().flex().flex_wrap().gap_2().children(
+                        lights.colors.iter().filter_map(|hex| {
+                            let color = u32::from_str_radix(hex, 16).ok()?;
+                            Some(
+                                div()
+                                    .size_5()
+                                    .rounded_full()
+                                    .border_1()
+                                    .border_color(cx.theme().border)
+                                    .bg(gpui_kit::rgb(color)),
+                            )
+                        }),
+                    ))
+                });
+        let toggle = device
+            .controls
+            .iter()
+            .any(|c| c.id == ControlId::Enable)
+            .then(|| div().px_4().pb_4().child(self.lights.clone()));
+        let error = device.error.clone().map(|e| {
+            div()
+                .px_4()
+                .pb_4()
+                .child(error_line("home-rgb-error", e, cx))
+        });
+        Some(
+            card(cx)
+                .child(self.link("home-rgb", spoken, PageId::Rgb, String::new(), content, cx))
+                .children(toggle)
+                .children(error),
+        )
+    }
+
+    fn batteries(&self, s: &Snapshot, cx: &App) -> Option<Div> {
+        if s.batteries.is_empty() {
+            return None;
+        }
+        let title = t("Battery");
+        let spoken: Vec<String> = s.batteries.iter().map(spoken_battery).collect();
+        let content = div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .w_full()
+            .min_w_0()
+            .child(div().font_weight(FontWeight::MEDIUM).child(title))
+            .children(s.batteries.iter().map(|b| battery_line(b, cx)));
+        let spoken = format!("{title}. {}", spoken.join(". "));
+        Some(card(cx).child(self.link(
+            "home-battery",
+            spoken,
+            PageId::Devices,
+            String::new(),
+            content,
+            cx,
+        )))
+    }
+
+    fn processes(&self, s: &Snapshot, cx: &App) -> Option<Div> {
+        let list = busiest(&s.processes, BUSIEST);
+        if list.is_empty() {
+            return None;
+        }
+        let title = t("Top processes");
+        let running = tf("{n} running", &[("n", &s.processes.len().to_string())]);
+        let mut spoken = vec![format!("{title}, {running}")];
+        let lines = list.iter().map(|p| {
+            let cpu = format::pct(p.cpu.into(), 1);
+            let mem = format::bytes(p.mem as f64);
+            spoken.push(tf(
+                "{name}: CPU {cpu}, memory {mem}",
+                &[("name", &p.name), ("cpu", &cpu), ("mem", &mem)],
+            ));
+            div()
+                .flex()
+                .gap_3()
+                .w_full()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_left()
+                        .child(p.name.clone()),
+                )
+                .child(div().flex_none().child(format!("{cpu} CPU")))
+                .child(div().flex_none().w(px(88.)).text_right().child(mem))
+        });
+        let content = div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .w_full()
+            .min_w_0()
+            .child(row(
+                div().font_weight(FontWeight::MEDIUM).child(title),
+                muted(running, cx),
+            ))
+            .children(lines);
+        let spoken = spoken.join(". ");
+        Some(card(cx).child(self.link(
+            "home-processes",
+            spoken,
+            PageId::Processes,
+            String::new(),
+            content,
+            cx,
+        )))
+    }
+}
+
+/// The frame of a tile.
+fn card(cx: &App) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .min_w_0()
+        .border_1()
+        .border_color(cx.theme().border)
+        .rounded(cx.theme().radius_lg)
+}
+
+fn spoken_battery(b: &BatteryDevice) -> String {
+    format!(
+        "{}, {}: {}",
+        b.name,
+        t(battery_kind_label(b.kind)),
+        battery_status_text(b)
+    )
+}
+
+fn battery_line(b: &BatteryDevice, cx: &App) -> Div {
+    let (pct, _, low) = battery_summary(b);
+    div()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .w_full()
+        .child(row(
+            div().min_w_0().truncate().child(b.name.clone()),
+            muted(battery_status_text(b), cx).flex_none(),
+        ))
+        .children(pct.map(|p| bar(p.into(), battery_color(b, low, cx), cx)))
 }
 
 impl Render for Overview {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let store = self.store.clone();
-        let store = store.read(cx);
-        let Some(s) = store.snap.clone() else {
+        let Some(s) = self.store.read(cx).snap.clone() else {
             return div().into_any_element();
         };
         let width = (f32::from(window.viewport_size().width) - AROUND).min(MAX_WIDTH - 48.);
-        // Columns a third, two thirds and the whole take out of six.
-        let (third, wide): (u16, u16) = if width + 48. > THREE_COLUMNS {
-            (2, 4)
-        } else if width + 48. > TWO_COLUMNS {
-            (3, 6)
-        } else {
-            (6, 6)
-        };
-        let cell = |span: u16, panel: Stateful<Div>| panel.col_span(span);
-        let count = s.gpus.len();
-        let cpu_span = if count == 1 { wide } else { 6 };
-        // Six columns with 16 px gaps; the panel pads 16 px on each side.
-        let columns = f32::from(cpu_span);
-        let cpu_width = (width - 16. * (6. / columns - 1.)) * (columns / 6.) - 32.;
-        // Built first: it needs `cx` mutably, the other panels borrow the history from it.
-        let processes = self.processes(&s, cx);
-        let h = &self.store.read(cx).history;
-        let sensors = sensors(&s, cx);
-        let mut grid = vec![cell(cpu_span, self.cpu(&s, h, cpu_width, cx))];
-        for (i, g) in s.gpus.iter().enumerate() {
-            // One GPU sits beside the CPU; several share their own line.
-            let span = if count > 1 && third != 6 { 3 } else { third };
-            grid.push(cell(span, self.gpu(g, i, count, h, cx)));
-        }
-        grid.push(cell(third, self.memory(&s, h, cx)));
-        grid.push(cell(third, self.disks(&s, h, cx)));
-        grid.push(cell(third, self.network(&s, h, cx)));
-        grid.push(cell(if sensors.is_some() { wide } else { 6 }, processes));
-        grid.extend(sensors.map(|p| cell(third, p)));
-
-        let host = &s.host;
-        let machine = tf(
-            "{host} · {os} (build {build})",
-            &[
-                ("host", &host.name),
-                ("os", &host.os_version),
-                ("build", &host.kernel),
-            ],
-        );
-        let up = format::dur(host.uptime_s as f64);
+        let narrow = width < NARROW;
+        let numbers = self.numbers(&s, cx);
+        let per_line = if narrow { 2 } else { numbers.len() as u16 };
+        let cards: Vec<Div> = [self.lighting(&s, cx), self.batteries(&s, cx)]
+            .into_iter()
+            .flatten()
+            .collect();
+        let beside = if narrow { 1 } else { cards.len().max(1) as u16 };
         let page = div()
             .flex()
             .flex_col()
@@ -717,26 +419,106 @@ impl Render for Overview {
             .w_full()
             .max_w(px(MAX_WIDTH))
             .mx_auto()
-            .child(row(
+            .child(
                 div()
-                    .child(
-                        div()
-                            .id("title")
-                            .role(Role::Heading)
-                            .aria_label(t("Overview"))
-                            .text_2xl()
-                            .font_weight(FontWeight::MEDIUM)
-                            .child(t("Overview")),
-                    )
-                    .child(said("machine", machine.clone()).child(muted(machine, cx))),
-                said("uptime", format!("{}: {up}", t("Up time")))
-                    .flex()
-                    .flex_col()
-                    .items_end()
-                    .child(muted(t("Up time"), cx))
-                    .child(div().text_size(px(22.)).child(up)),
-            ))
-            .child(div().grid().grid_cols(6).gap_4().children(grid));
-        self.scroll.area(t("Overview"), page).into_any_element()
+                    .id("title")
+                    .role(Role::Heading)
+                    .aria_label(t("Home"))
+                    .text_2xl()
+                    .font_weight(FontWeight::MEDIUM)
+                    .child(t("Home")),
+            )
+            .child(div().grid().grid_cols(per_line).gap_4().children(numbers))
+            .when(!cards.is_empty(), |d| {
+                d.child(div().grid().grid_cols(beside).gap_4().children(cards))
+            })
+            .children(self.processes(&s, cx));
+        self.scroll.area(t("Home"), page).into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    // Not `super::*`: GPUI exports its own `test` macro.
+    use super::{Reading, busiest, cpu_reading, gpu_reading, main_fan, main_gpu};
+    use sysvane_wire::{FanHeader, FanKind, Gpu, Proc, TempKind, sample};
+
+    #[test]
+    fn the_cpu_shows_its_temperature_and_else_its_usage() {
+        let mut s = sample();
+        s.cpu.usage = 40.;
+        s.temps.truncate(1);
+        s.temps[0].kind = TempKind::Cpu;
+        s.temps[0].celsius = 64.;
+        assert_eq!(cpu_reading(&s), Reading::Temp(64.));
+        s.temps[0].kind = TempKind::Sensor;
+        assert_eq!(cpu_reading(&s), Reading::Usage(40.));
+    }
+
+    #[test]
+    fn the_discrete_gpu_wins_over_the_first() {
+        let one = sample().gpus[0].clone();
+        let gpu = |integrated| Gpu {
+            integrated,
+            ..one.clone()
+        };
+        let pick = |list: &[Gpu]| main_gpu(list).map(|(i, _)| i);
+        assert_eq!(pick(&[gpu(true), gpu(false)]), Some(1));
+        assert_eq!(pick(&[gpu(true), gpu(true)]), Some(0));
+        assert_eq!(pick(&[]), None);
+        let mut cold = gpu(false);
+        (cold.temp_c, cold.util) = (None, 7);
+        assert_eq!(gpu_reading(&cold), Reading::Usage(7.));
+    }
+
+    #[test]
+    fn the_fan_shown_is_the_cpu_fan_that_turns() {
+        let mut s = sample();
+        let mut device = s.devices[0].clone();
+        device.fans = vec![];
+        let header = |name: &str, kind, rpm| FanHeader {
+            id: 0,
+            name: name.into(),
+            kind,
+            rpm,
+            duty_pct: None,
+            mode: None,
+            temp_source: sysvane_wire::FanTempSource::Cpu,
+            min_duty_pct: 0,
+            profile: None,
+            curve: vec![],
+            write_denied_reason: None,
+        };
+        s.devices = vec![device];
+        assert_eq!(main_fan(&s), None);
+        s.devices[0].fans = vec![
+            header("case", FanKind::ChassisFan, Some(900)),
+            header("cpu", FanKind::CpuFan, Some(1200)),
+        ];
+        assert_eq!(main_fan(&s), Some(("cpu", 1200)));
+        s.devices[0].fans[1].rpm = Some(0);
+        assert_eq!(main_fan(&s), Some(("case", 900)));
+        s.devices[0].fans[0].rpm = None;
+        assert_eq!(main_fan(&s), Some(("cpu", 0)));
+        s.devices[0].fans[1].rpm = None;
+        assert_eq!(main_fan(&s), None);
+    }
+
+    #[test]
+    fn the_busiest_processes_come_first() {
+        let one = sample().processes[0].clone();
+        let proc = |name: &str, cpu, mem| Proc {
+            name: name.into(),
+            cpu,
+            mem,
+            ..one.clone()
+        };
+        let list = [
+            proc("idle", 0., 10),
+            proc("big", 0., 900),
+            proc("hot", 50., 1),
+        ];
+        let names: Vec<&str> = busiest(&list, 2).iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(names, ["hot", "big"]);
     }
 }

@@ -60,7 +60,7 @@ macro_rules! page {
 
 /// The navigation, in the order shown.
 pub static PAGES: &[Page] = &[
-    page!("", Overview, "Overview", LayoutDashboard, overview),
+    page!("", Overview, "Home", LayoutDashboard, overview),
     page!(
         "Activity",
         Performance,

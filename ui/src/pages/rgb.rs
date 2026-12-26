@@ -182,8 +182,71 @@ fn parse_all(s: &str) -> Draft {
     }
 }
 
-fn rgb_device(snap: &Snapshot) -> Option<&Device> {
+pub(super) fn rgb_device(snap: &Snapshot) -> Option<&Device> {
     snap.devices.iter().find(|d| d.id == DeviceId::Rgb)
+}
+
+/// What the lights are set to, for the home page.
+#[derive(Debug, PartialEq)]
+pub(super) struct Lights {
+    pub mode: String,
+    /// `RRGGBB` of every colour in use, each once.
+    pub colors: Vec<String>,
+}
+
+/// `None` without a lighting driver, or while it has no controller, no profile and is off.
+pub(super) fn summary(snap: &Snapshot) -> Option<Lights> {
+    let dev = rgb_device(snap)?;
+    let on = rgb_on(snap);
+    if !on && dev.rgb_devices.is_empty() && dev.profiles.is_empty() {
+        return None;
+    }
+    let mode_label = |mode: &str| {
+        MODES
+            .iter()
+            .find(|(value, _)| value.eq_ignore_ascii_case(mode))
+            .map_or_else(|| mode.to_string(), |(_, label)| t(label).to_string())
+    };
+    let just = |mode: String| Lights {
+        mode,
+        colors: vec![],
+    };
+    if !on {
+        return Some(just(t("Off").into()));
+    }
+    let scope = rgb_text(snap, &ControlId::RgbScope).map_or(Scope::All, Scope::from_str);
+    if scope == Scope::Profile {
+        let name = rgb_text(snap, &ControlId::Profile).unwrap_or_default();
+        let name = name.strip_suffix(".orp").unwrap_or(name);
+        return Some(just(format!("{}: {name}", t("Profile"))));
+    }
+    // One setting for all, or what each controller has.
+    let set: Vec<(String, String)> = match rgb_text(snap, &ControlId::RgbAll) {
+        Some(all) if scope == Scope::All => {
+            let draft = parse_all(all);
+            vec![(draft.mode, draft.hex)]
+        }
+        _ => dev
+            .rgb_devices
+            .iter()
+            .map(|d| (d.mode.clone(), to_hex(&d.color)))
+            .collect(),
+    };
+    let mut modes: Vec<String> = Vec::new();
+    let mut colors: Vec<String> = Vec::new();
+    for (mode, hex) in set {
+        let label = mode_label(&mode);
+        if !modes.contains(&label) {
+            modes.push(label);
+        }
+        if !is_colorless(&mode) && parse_rgb_u32(&hex).is_some() && !colors.contains(&hex) {
+            colors.push(hex);
+        }
+    }
+    (!modes.is_empty()).then(|| Lights {
+        mode: modes.join(", "),
+        colors,
+    })
 }
 
 fn rgb_text<'a>(snap: &'a Snapshot, id: &ControlId) -> Option<&'a str> {
@@ -1566,7 +1629,58 @@ impl Render for RgbPage {
 #[cfg(test)]
 mod tests {
     // Not `super::*`: GPUI exports its own `test` macro.
-    use super::{is_colorless, is_off, parse_all, parse_rgb_u32, sanitize_hex};
+    use super::{is_colorless, is_off, parse_all, parse_rgb_u32, sanitize_hex, summary};
+    use sysvane_wire::{Control, ControlId, ControlValue, DeviceId, RgbDevice, sample};
+
+    #[test]
+    fn the_summary_names_only_colours_that_are_lit() {
+        let mut s = sample();
+        let control = |id, value| Control { id, value };
+        let text = |v: &str| ControlValue::Text(v.into());
+        let one = s
+            .devices
+            .iter()
+            .flat_map(|d| &d.rgb_devices)
+            .next()
+            .unwrap()
+            .clone();
+        let device = |mode: &str, color: &str| RgbDevice {
+            mode: mode.into(),
+            color: color.into(),
+            ..one.clone()
+        };
+        let mut dev = s.devices[0].clone();
+        dev.id = DeviceId::Rgb;
+        dev.profiles = vec![];
+        dev.rgb_devices = vec![];
+        dev.controls = vec![control(ControlId::Enable, ControlValue::Bool(false))];
+        s.devices = vec![dev];
+        assert_eq!(summary(&s), None);
+
+        let set = |s: &mut sysvane_wire::Snapshot, scope: &str| {
+            s.devices[0].controls = vec![
+                control(ControlId::Enable, ControlValue::Bool(true)),
+                control(ControlId::RgbScope, text(scope)),
+                control(ControlId::RgbAll, text("static,ff0000,80")),
+                control(ControlId::Profile, text("Night.orp")),
+            ];
+        };
+        let colors = |s: &sysvane_wire::Snapshot| summary(s).unwrap().colors;
+        set(&mut s, "all");
+        assert_eq!(colors(&s), ["FF0000"]);
+        set(&mut s, "profile");
+        assert_eq!(summary(&s).unwrap().mode, "Profile: Night");
+        assert!(colors(&s).is_empty());
+        set(&mut s, "per_device");
+        assert_eq!(summary(&s), None);
+        s.devices[0].rgb_devices = vec![
+            device("Static", "00ff00"),
+            device("Rainbow", "123456"),
+            device("Static", "00FF00"),
+        ];
+        assert_eq!(colors(&s), ["00FF00"]);
+        assert_eq!(summary(&s).unwrap().mode, "Static, Rainbow");
+    }
 
     #[test]
     fn parses_all_devices_payload_with_defaults() {

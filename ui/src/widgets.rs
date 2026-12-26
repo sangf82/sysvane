@@ -3,7 +3,7 @@
 use crate::i18n::{t, t_str, tf};
 use crate::pages::{self, PageId};
 use crate::store::Store;
-use crate::theme::{heat, strong_border};
+use crate::theme::strong_border;
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::select::{SelectItem, SelectState};
 use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
@@ -164,22 +164,6 @@ pub fn said(id: impl Into<ElementId>, text: impl Into<SharedString>) -> Stateful
     div().id(id).role(Role::Label).aria_value(text.into())
 }
 
-pub fn stat(label: &'static str, value: impl Into<SharedString>, cx: &App) -> Stateful<Div> {
-    let value = value.into();
-    said(label, format!("{label}: {value}"))
-        .flex()
-        .flex_col()
-        .flex_1()
-        .min_w_0()
-        .child(muted(label, cx))
-        .child(
-            div()
-                .text_size(px(22.))
-                .font_weight(FontWeight::MEDIUM)
-                .child(value),
-        )
-}
-
 pub fn bar(value: f64, color: Hsla, cx: &App) -> Div {
     div()
         .h(px(6.))
@@ -193,21 +177,6 @@ pub fn bar(value: f64, color: Hsla, cx: &App) -> Div {
                 .w(relative(value.clamp(0., 100.) as f32 / 100.))
                 .bg(color),
         )
-}
-
-pub fn meter(label: &'static str, value: f64, right: String, cx: &App) -> Stateful<Div> {
-    div()
-        .id(label)
-        .role(Role::Meter)
-        .aria_label(format!("{label}: {right}"))
-        .aria_numeric_value(value)
-        .aria_min_numeric_value(0.)
-        .aria_max_numeric_value(100.)
-        .flex()
-        .flex_col()
-        .gap_1()
-        .child(row(label, div().child(right)).text_xs())
-        .child(bar(value, heat(value, 60., 85.), cx))
 }
 
 /// History line with a soft fill, newest sample at the right edge. `flip` hangs it from the top.

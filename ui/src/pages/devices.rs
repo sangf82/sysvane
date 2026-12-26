@@ -138,7 +138,7 @@ fn connection_kind_label(kind: ConnectionKind) -> &'static str {
     }
 }
 
-fn battery_kind_label(kind: BatteryKind) -> &'static str {
+pub(super) fn battery_kind_label(kind: BatteryKind) -> &'static str {
     match kind {
         BatteryKind::Keyboard => "Keyboard",
         BatteryKind::Mouse => "Mouse",
@@ -181,7 +181,7 @@ fn known_label(label: &str) -> Option<&'static str> {
 }
 
 /// Pure formatting summary for a battery reading; distinguishes genuine 0% from unknown/disconnected.
-fn battery_summary(b: &BatteryDevice) -> (Option<u8>, &'static str, bool) {
+pub(super) fn battery_summary(b: &BatteryDevice) -> (Option<u8>, &'static str, bool) {
     match b.status {
         BatteryStatus::Disconnected => (None, "Disconnected", false),
         BatteryStatus::Unreadable => (None, "Unknown", false),
@@ -201,7 +201,26 @@ fn battery_summary(b: &BatteryDevice) -> (Option<u8>, &'static str, bool) {
     }
 }
 
-fn battery_color(b: &BatteryDevice, low: bool, cx: &App) -> Hsla {
+/// The reading and state in words.
+pub(super) fn battery_status_text(b: &BatteryDevice) -> String {
+    let (pct, state_key, _) = battery_summary(b);
+    match (b.status, pct) {
+        (BatteryStatus::Ok, Some(p)) if !state_key.is_empty() => {
+            format!("{p}% · {}", t(state_key))
+        }
+        (BatteryStatus::Ok, Some(p)) => format!("{p}%"),
+        (BatteryStatus::Sleeping, Some(p)) => format!(
+            "{} · {}",
+            tf("{p}% (last known)", &[("p", &p.to_string())]),
+            t("Sleeping")
+        ),
+        (BatteryStatus::Sleeping, None) => t("Sleeping").into(),
+        (BatteryStatus::Disconnected, _) => t("Disconnected").into(),
+        _ => t("Unknown").into(),
+    }
+}
+
+pub(super) fn battery_color(b: &BatteryDevice, low: bool, cx: &App) -> Hsla {
     if b.status == BatteryStatus::Ok && b.charging == Some(true) {
         rgb(PRIMARY).into()
     } else if low {
@@ -701,23 +720,10 @@ impl Devices {
     }
 
     fn battery_card(&self, b: &BatteryDevice, cx: &App) -> Stateful<Div> {
-        let (pct, state_key, low) = battery_summary(b);
+        let (pct, _, low) = battery_summary(b);
         let conn = t(connection_kind_label(b.connection));
         let kind = t(battery_kind_label(b.kind));
-        let status_text = match (b.status, pct) {
-            (BatteryStatus::Ok, Some(p)) if !state_key.is_empty() => {
-                format!("{p}% · {}", t(state_key))
-            }
-            (BatteryStatus::Ok, Some(p)) => format!("{p}%"),
-            (BatteryStatus::Sleeping, Some(p)) => format!(
-                "{} · {}",
-                tf("{p}% (last known)", &[("p", &p.to_string())]),
-                t("Sleeping")
-            ),
-            (BatteryStatus::Sleeping, None) => t("Sleeping").into(),
-            (BatteryStatus::Disconnected, _) => t("Disconnected").into(),
-            _ => t("Unknown").into(),
-        };
+        let status_text = battery_status_text(b);
         let dot_color = match b.status {
             BatteryStatus::Ok if low => cx.theme().danger,
             BatteryStatus::Ok => rgb(PRIMARY).into(),
