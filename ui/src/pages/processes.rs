@@ -247,6 +247,37 @@ fn compute_rows(
     }
 }
 
+/// How a context menu open request was triggered.
+#[derive(Clone, Debug, PartialEq)]
+enum MenuOrigin<T> {
+    /// Keyboard (`Shift+F10`): no mouse-down preceded the open.
+    None,
+    /// Right-click landed on a specific row.
+    Row(T),
+    /// Right-click landed on empty table space below rows.
+    Missed,
+}
+
+/// Pure decision for what target the context menu should show.
+fn decide_menu_target<T>(origin: MenuOrigin<T>, selected: Option<T>) -> Option<T> {
+    match origin {
+        MenuOrigin::Row(target) => Some(target),
+        MenuOrigin::Missed => None,
+        MenuOrigin::None => selected,
+    }
+}
+
+/// Formats the `Parent` field of the detail panel without allocating a `HashMap`.
+fn parent_label(p: &Proc, source: &[Proc]) -> String {
+    match p.ppid {
+        Some(ppid) => format!(
+            "{} ({ppid})",
+            table::parent_of_in(p, source).map_or_else(|| t("exited"), |x| x.name.as_str())
+        ),
+        None => t("none").into(),
+    }
+}
+
 /// Snapshot of the row targeted by the table-level context menu at open time.
 #[derive(Clone)]
 struct MenuTarget {
@@ -266,7 +297,7 @@ struct Processes {
     collapsed_meta: HashMap<u32, ProcKey>,
     selected: Option<ProcKey>,
     selected_row_key: Option<String>,
-    pending_menu_target: Option<MenuTarget>,
+    pending_menu: MenuOrigin<MenuTarget>,
     columns_open: bool,
     sort_open: bool,
     paused: bool,
@@ -317,7 +348,7 @@ pub fn build(store: Entity<Store>, window: &mut Window, cx: &mut App) -> AnyView
             collapsed_meta: HashMap::new(),
             selected: None,
             selected_row_key: None,
-            pending_menu_target: None,
+            pending_menu: MenuOrigin::None,
             columns_open: false,
             sort_open: false,
             paused: false,
@@ -387,13 +418,15 @@ impl Processes {
             .as_deref()
             .map_or(live.processes.as_slice(), Vec::as_slice);
 
-        // Clear dead/reused selection and collapsed entries.
-        if let Some(sel) = &self.selected
-            && resolve_proc(source, sel).is_none()
-        {
-            self.selected = None;
-            if self.mode != Mode::ByName {
-                self.selected_row_key = None;
+        // Clear dead/reused selection and keep `selected_row_key` synced when switching back from ByName.
+        if let Some(sel) = &self.selected {
+            if resolve_proc(source, sel).is_none() {
+                self.selected = None;
+                if self.mode != Mode::ByName {
+                    self.selected_row_key = None;
+                }
+            } else if self.mode != Mode::ByName {
+                self.selected_row_key = Some(sel.pid.to_string());
             }
         }
         prune_collapsed(source, &mut self.collapsed_meta, &mut self.collapsed);
@@ -505,14 +538,16 @@ impl Processes {
     }
 
     fn take_menu_target(&mut self, cx: &App) -> Option<MenuTarget> {
-        if let Some(target) = self.pending_menu_target.take() {
-            return Some(target);
-        }
-        let row = self
-            .selected_row_key
-            .as_deref()
-            .and_then(|k| self.cached_rows.iter().find(|r| r.key == k))?;
-        Some(self.menu_target_for_row(row, cx))
+        let origin = std::mem::replace(&mut self.pending_menu, MenuOrigin::None);
+        let selected = if matches!(origin, MenuOrigin::None) {
+            self.selected_row_key
+                .as_deref()
+                .and_then(|k| self.cached_rows.iter().find(|r| r.key == k))
+                .map(|row| self.menu_target_for_row(row, cx))
+        } else {
+            None
+        };
+        decide_menu_target(origin, selected)
     }
 
     fn toolbar(&self, by: Sort, table_w: f32, shown_count: usize, cx: &mut Context<Self>) -> Div {
@@ -799,15 +834,7 @@ impl Processes {
         stacked: bool,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
-        let by_pid: HashMap<u32, &Proc> = source.iter().map(|x| (x.pid, x)).collect();
-        let parent = table::parent_of(p, &by_pid);
-        let parent_text = match p.ppid {
-            Some(ppid) => format!(
-                "{} ({ppid})",
-                parent.map_or_else(|| t("exited"), |x| x.name.as_str())
-            ),
-            None => t("none").into(),
-        };
+        let parent_text = parent_label(p, source);
         let na = || t("n/a").to_string();
         let stats = [
             (t("User"), p.user.clone().unwrap_or_else(na)),
@@ -962,6 +989,21 @@ impl Processes {
 
 impl Render for Processes {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Prune dead/reused selection against the active snapshot before sizing the table.
+        if let Some(sel) = &self.selected {
+            let live = self.store.read(cx).snap.clone();
+            let held = self.paused.then(|| self.held_list.clone()).flatten();
+            let source = held.as_deref().map_or_else(
+                || live.as_ref().map_or(&[][..], |s| &s.processes),
+                Vec::as_slice,
+            );
+            if resolve_proc(source, sel).is_none() {
+                self.selected = None;
+                if self.mode != Mode::ByName {
+                    self.selected_row_key = None;
+                }
+            }
+        }
         let page_w = (f32::from(window.viewport_size().width) - SIDEBAR - 48.).max(320.);
         let stacked_detail = page_w < DETAIL_SIDE_MIN;
         let has_detail = self.mode != Mode::ByName && self.selected.is_some();
@@ -1021,7 +1063,6 @@ impl Render for Processes {
                     let row_id = SharedString::from(format!("proc-row-{}", r.key));
                     let is_sel = selected_row_key.as_deref() == Some(r.key.as_str());
                     let row_pid = r.pid;
-                    let row_key = r.key.clone();
                     let row_key_click = r.key.clone();
                     let row_key_rclick = r.key.clone();
                     let kids = r.kids.unwrap_or(0);
@@ -1164,7 +1205,7 @@ impl Render for Processes {
                         .when(is_sel, |d| d.bg(sel_bg))
                         .hover(move |s| s.bg(if is_sel { sel_bg } else { hover_bg }))
                         .on_mouse_down(MouseButton::Right, move |_, _, cx| {
-                            // Do not stop propagation: the table-level ContextMenu opens here and stays pinned.
+                            // Do not stop propagation or move selection: the list-area ContextMenu opens here.
                             rclick_entity.update(cx, |this, cx| {
                                 if let Some(row) = this
                                     .cached_rows
@@ -1172,11 +1213,9 @@ impl Render for Processes {
                                     .find(|r| r.key == row_key_rclick)
                                     .cloned()
                                 {
-                                    this.pending_menu_target =
-                                        Some(this.menu_target_for_row(&row, cx));
+                                    this.pending_menu =
+                                        MenuOrigin::Row(this.menu_target_for_row(&row, cx));
                                 }
-                                this.selected_row_key = Some(row_key.clone());
-                                cx.notify();
                             });
                         })
                         .on_click(move |_, window, cx| {
@@ -1213,77 +1252,20 @@ impl Render for Processes {
             })
             .unwrap_or_else(|| t("Process list").into());
 
-        let table_box = div()
-            .id("proc-table")
-            .role(Role::Group)
-            .aria_label(table_aria)
+        let list_miss_entity = cx.entity().clone();
+        let list_area = div()
+            .id("proc-list-body")
             .track_focus(&self.list_focus)
-            .flex()
-            .flex_col()
             .flex_1()
-            .min_w_0()
             .min_h_0()
-            .border_1()
-            .border_color(cx.theme().border)
-            .rounded(cx.theme().radius_lg)
-            .overflow_hidden()
-            .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
-                if !this.list_focus.is_focused(window) {
-                    return;
-                }
-                let key = event.keystroke.key.as_str();
-                match key {
-                    "escape" if this.selected.is_some() || this.selected_row_key.is_some() => {
-                        this.selected = None;
-                        this.selected_row_key = None;
-                        cx.stop_propagation();
-                        cx.notify();
+            .on_mouse_down(MouseButton::Right, move |_, _, cx| {
+                // Bubbles after row right-click; if no row claimed it, suppress menu fallback.
+                list_miss_entity.update(cx, |this, _| {
+                    if matches!(this.pending_menu, MenuOrigin::None) {
+                        this.pending_menu = MenuOrigin::Missed;
                     }
-                    "down" | "up" | "home" | "end" => {
-                        if rows_for_keys.is_empty() {
-                            return;
-                        }
-                        let cur = this
-                            .selected_row_key
-                            .as_deref()
-                            .and_then(|sel| rows_for_keys.iter().position(|r| r.key == sel));
-                        let next_idx = match (key, cur) {
-                            ("home", _) => 0,
-                            ("end", _) => rows_for_keys.len() - 1,
-                            ("down", Some(i)) => (i + 1).min(rows_for_keys.len() - 1),
-                            ("down", None) => 0,
-                            ("up", Some(i)) => i.saturating_sub(1),
-                            ("up", None) => rows_for_keys.len() - 1,
-                            _ => return,
-                        };
-                        let row = &rows_for_keys[next_idx];
-                        this.selected_row_key = Some(row.key.clone());
-                        if let Some(pid) = row.pid {
-                            let live = this.store.read(cx).snap.clone();
-                            let source =
-                                this.current_source(live.as_ref().map(|s| s.processes.as_slice()));
-                            this.selected = source.iter().find(|p| p.pid == pid).map(ProcKey::of);
-                        } else {
-                            this.selected = None;
-                        }
-                        this.list_scroll
-                            .scroll_to_item(next_idx, ScrollStrategy::Center);
-                        cx.stop_propagation();
-                        cx.notify();
-                    }
-                    "left" | "right" if this.mode == Mode::Tree => {
-                        if let Some(sel) = &this.selected
-                            && rows_for_keys
-                                .iter()
-                                .any(|r| r.pid == Some(sel.pid) && r.kids.unwrap_or(0) > 0)
-                        {
-                            this.fold(sel.pid, key == "right", cx);
-                            cx.stop_propagation();
-                        }
-                    }
-                    _ => {}
-                }
-            }))
+                });
+            })
             .context_menu(move |mut menu, _, cx| {
                 let target = menu_entity.update(cx, |this, cx| this.take_menu_target(cx));
                 let Some(target) = target else {
@@ -1368,8 +1350,7 @@ impl Render for Processes {
                     );
                 menu
             })
-            .child(header)
-            .child(div().flex_1().min_h_0().child(if row_count == 0 {
+            .child(if row_count == 0 {
                 div()
                     .p_6()
                     .text_sm()
@@ -1378,7 +1359,80 @@ impl Render for Processes {
                     .into_any_element()
             } else {
                 list.into_any_element()
-            }));
+            });
+
+        let table_box = div()
+            .id("proc-table")
+            .role(Role::Group)
+            .aria_label(table_aria)
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .border_1()
+            .border_color(cx.theme().border)
+            .rounded(cx.theme().radius_lg)
+            .overflow_hidden()
+            .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
+                if !this.list_focus.is_focused(window) {
+                    return;
+                }
+                let key = event.keystroke.key.as_str();
+                match key {
+                    "escape" if this.selected.is_some() || this.selected_row_key.is_some() => {
+                        this.selected = None;
+                        this.selected_row_key = None;
+                        cx.stop_propagation();
+                        cx.notify();
+                    }
+                    "down" | "up" | "home" | "end" => {
+                        if rows_for_keys.is_empty() {
+                            return;
+                        }
+                        let cur = this
+                            .selected_row_key
+                            .as_deref()
+                            .and_then(|sel| rows_for_keys.iter().position(|r| r.key == sel));
+                        let next_idx = match (key, cur) {
+                            ("home", _) => 0,
+                            ("end", _) => rows_for_keys.len() - 1,
+                            ("down", Some(i)) => (i + 1).min(rows_for_keys.len() - 1),
+                            ("down", None) => 0,
+                            ("up", Some(i)) => i.saturating_sub(1),
+                            ("up", None) => rows_for_keys.len() - 1,
+                            _ => return,
+                        };
+                        let row = &rows_for_keys[next_idx];
+                        this.selected_row_key = Some(row.key.clone());
+                        if let Some(pid) = row.pid {
+                            let live = this.store.read(cx).snap.clone();
+                            let source =
+                                this.current_source(live.as_ref().map(|s| s.processes.as_slice()));
+                            this.selected = source.iter().find(|p| p.pid == pid).map(ProcKey::of);
+                        } else {
+                            this.selected = None;
+                        }
+                        this.list_scroll
+                            .scroll_to_item(next_idx, ScrollStrategy::Center);
+                        cx.stop_propagation();
+                        cx.notify();
+                    }
+                    "left" | "right" if this.mode == Mode::Tree => {
+                        if let Some(sel) = &this.selected
+                            && rows_for_keys
+                                .iter()
+                                .any(|r| r.pid == Some(sel.pid) && r.kids.unwrap_or(0) > 0)
+                        {
+                            this.fold(sel.pid, key == "right", cx);
+                            cx.stop_propagation();
+                        }
+                    }
+                    _ => {}
+                }
+            }))
+            .child(header)
+            .child(list_area);
 
         let body = if stacked_detail {
             div()
@@ -1420,12 +1474,13 @@ impl Render for Processes {
 #[cfg(test)]
 mod tests {
     use super::{
-        Mode, ProcKey, compute_rows, effective_sort, format_epoch, hidden_from_names,
-        hidden_to_names, prune_collapsed, resolve_proc, responsive_visible,
+        MenuOrigin, Mode, ProcKey, compute_rows, decide_menu_target, effective_sort, format_epoch,
+        hidden_from_names, hidden_to_names, parent_label, prune_collapsed, resolve_proc,
+        responsive_visible,
     };
     use std::collections::{HashMap, HashSet};
     use std::rc::Rc;
-    use sysvane_ui_logic::table::{self, Col, Sort};
+    use sysvane_ui_logic::table::{Col, Sort};
 
     fn make_proc(pid: u32, start: Option<u64>, name: &str) -> sysvane_wire::Proc {
         let mut p = sysvane_wire::sample().processes[0].clone();
@@ -1452,8 +1507,26 @@ mod tests {
     #[test]
     fn formats_local_time_without_utc_suffix() {
         let text = format_epoch(1_700_000_000);
+        let bytes = text.as_bytes();
         assert!(!text.contains("UTC"), "got {text}");
-        assert_eq!(text.len(), "2023-11-15 05:13:20".len());
+        assert_eq!(bytes.len(), 19, "got {text}");
+        assert!(text.starts_with("2023-"), "got {text}");
+        assert_eq!(
+            (bytes[4], bytes[7], bytes[10], bytes[13], bytes[16]),
+            (b'-', b'-', b' ', b':', b':')
+        );
+        assert_eq!(format_epoch(u64::MAX), "n/a");
+    }
+
+    #[test]
+    fn decide_menu_target_distinguishes_row_miss_and_keyboard() {
+        assert_eq!(
+            decide_menu_target(MenuOrigin::Row("B"), Some("A")),
+            Some("B")
+        );
+        assert_eq!(decide_menu_target(MenuOrigin::Missed, Some("A")), None);
+        assert_eq!(decide_menu_target(MenuOrigin::None, Some("A")), Some("A"));
+        assert_eq!(decide_menu_target::<&str>(MenuOrigin::None, None), None);
     }
 
     #[test]
@@ -1472,13 +1545,28 @@ mod tests {
     }
 
     #[test]
-    fn parent_lookup_reuses_table_parent_of() {
+    fn parent_label_uses_table_parent_of_in() {
         let mut child = make_proc(50, Some(100), "child.exe");
+        assert_eq!(parent_label(&child, std::slice::from_ref(&child)), "none");
+
+        child.ppid = Some(50);
+        assert_eq!(
+            parent_label(&child, std::slice::from_ref(&child)),
+            "exited (50)"
+        );
+
         child.ppid = Some(10);
         let reused_parent = make_proc(10, Some(200), "new-parent.exe");
-        let by_pid: HashMap<u32, &sysvane_wire::Proc> =
-            [(10, &reused_parent), (50, &child)].into_iter().collect();
-        assert!(table::parent_of(&child, &by_pid).is_none());
+        assert_eq!(
+            parent_label(&child, &[reused_parent, child.clone()]),
+            "exited (10)"
+        );
+
+        let real_parent = make_proc(10, Some(50), "real-parent.exe");
+        assert_eq!(
+            parent_label(&child, &[real_parent, child.clone()]),
+            "real-parent.exe (10)"
+        );
     }
 
     #[test]
