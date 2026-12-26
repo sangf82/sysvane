@@ -3,8 +3,9 @@
 //! (ASUS's Fan Xpert loads its own curves into the chip).
 //!
 //! The WMI calls run in a `--fan-worker` child (a firmware call can hang and cannot be cancelled);
-//! the driver only takes its newest report.
+//! the driver only takes its newest report. Speeds, duty and mode come from the chip itself (`lpc`).
 
+use super::lpc::{self, ChipError, Sample};
 use super::safety::floor_pct;
 use super::wmi::{Arg, Com, GET_FAN_CURVE, GET_FAN_POLICY, Method, Transport, Value, WmiError};
 use super::{READ_ONLY_REASON, reject_write};
@@ -29,6 +30,7 @@ const POLL: Duration = Duration::from_secs(2);
 const FIRST_REPORT: Duration = Duration::from_secs(5);
 /// The policy read is an SMI, so it is rare.
 const POLICY_EVERY: u32 = 60;
+const SPEEDS_EVERY: u32 = 2;
 /// Worker ticks between a failure and the next connection.
 const RETRY_AFTER: u32 = 30;
 /// ASUS's service writes the same chip (at boot and resume), and neither side locks the other out.
@@ -226,15 +228,22 @@ impl<T: Transport> Transport for Guarded<T> {
     }
 }
 
+/// Reads the chip's speeds; `lpc::hardware`, or a fake.
+type Chip = Box<dyn FnMut(fn() -> bool) -> Result<Vec<Sample>, ChipError>>;
+
 /// The worker's state between ticks.
 struct Reader<T> {
     bios: Guarded<T>,
     ticks: u32,
     policies: [Policy; 5],
+    chip: Chip,
+    samples: Vec<Sample>,
+    /// Why there are no speeds, when there are none.
+    note: Option<String>,
 }
 
 impl<T: Transport> Reader<T> {
-    fn new(bios: T, quiet: fn() -> bool) -> Self {
+    fn new(bios: T, quiet: fn() -> bool, chip: Chip) -> Self {
         Self {
             bios: Guarded {
                 bios,
@@ -243,6 +252,9 @@ impl<T: Transport> Reader<T> {
             },
             ticks: 0,
             policies: Default::default(),
+            chip,
+            samples: Vec::new(),
+            note: None,
         }
     }
 
@@ -254,9 +266,16 @@ impl<T: Transport> Reader<T> {
         {
             return e.into();
         }
+        if n.is_multiple_of(SPEEDS_EVERY) {
+            match (self.chip)(self.bios.quiet) {
+                Ok(samples) => (self.samples, self.note) = (samples, None),
+                Err(ChipError::Busy) => return Report::Busy,
+                Err(ChipError::Failed(why)) => (self.samples, self.note) = (Vec::new(), Some(why)),
+            }
+        }
         Report::Read {
             headers: self.headers(),
-            note: None,
+            note: self.note.clone(),
         }
     }
 
@@ -269,17 +288,22 @@ impl<T: Transport> Reader<T> {
         Ok(())
     }
 
+    fn sample(&self, channel: u8) -> Option<&Sample> {
+        self.samples.iter().find(|s| s.channel == channel)
+    }
+
     fn headers(&self) -> Vec<FanHeader> {
         CHANNELS
             .iter()
             .zip(&self.policies)
-            .map(|(channel, policy)| FanHeader {
+            .map(|(channel, policy)| (channel, policy, self.sample(channel.channel)))
+            .map(|(channel, policy, sample)| FanHeader {
                 id: channel.channel,
                 name: channel.name.to_owned(),
                 kind: channel.kind,
-                rpm: None,
-                duty_pct: None,
-                mode: None,
+                rpm: sample.and_then(|s| s.rpm),
+                duty_pct: sample.and_then(|s| s.duty_pct),
+                mode: sample.and_then(|s| s.mode),
                 temp_source: policy.source.unwrap_or(FanTempSource::Unknown),
                 min_duty_pct: floor_pct(channel.kind),
                 profile: policy.profile,
@@ -308,7 +332,7 @@ impl<T: Transport> Link<T> {
         }
     }
 
-    fn tick(&mut self, connect: impl FnOnce() -> Result<T, WmiError>) -> Report {
+    fn tick(&mut self, connect: impl FnOnce() -> Result<(T, Chip), WmiError>) -> Report {
         if !(self.quiet)() {
             // Start afresh afterwards: the service may have changed every setting.
             self.reader = None;
@@ -321,7 +345,10 @@ impl<T: Transport> Link<T> {
         let report = match &mut self.reader {
             Some(reader) => reader.tick(),
             None => match connect() {
-                Ok(bios) => self.reader.insert(Reader::new(bios, self.quiet)).tick(),
+                Ok((bios, chip)) => self
+                    .reader
+                    .insert(Reader::new(bios, self.quiet, chip))
+                    .tick(),
                 Err(e) => Report::from(e),
             },
         };
@@ -376,7 +403,7 @@ pub fn worker_main() {
         return;
     }
     let mut link = Link::new(chip_is_free);
-    worker::run(|| Some(link.tick(Com::connect)));
+    worker::run(|| Some(link.tick(|| Ok((Com::connect()?, Box::new(lpc::hardware()) as Chip)))));
 }
 
 /// Where the driver gets the worker's newest report; `None` when there is no fresh one.
@@ -619,8 +646,48 @@ mod tests {
         })
     }
 
+    /// A chip that answers nothing.
+    fn no_chip() -> Chip {
+        Box::new(|_| Ok(Vec::new()))
+    }
+
+    #[test]
+    fn speeds_join_the_policy_by_channel_and_a_chip_failure_keeps_the_policy() {
+        let pump: Chip = Box::new(|_| {
+            Ok(vec![Sample {
+                channel: 6,
+                rpm: Some(2400),
+                duty_pct: Some(80),
+                mode: Some(super::super::backend::FanMode::Bios),
+            }])
+        });
+        let Report::Read { headers, .. } = Reader::new(FakeBios::default(), free, pump).tick()
+        else {
+            panic!("no report");
+        };
+        assert_eq!((headers[4].rpm, headers[4].profile), (Some(2400), None));
+        assert_eq!(
+            (headers[1].rpm, headers[1].profile),
+            (None, Some(FanProfile::Standard))
+        );
+
+        let broken: Chip = Box::new(|_| Err(ChipError::Failed("locked".to_owned())));
+        let Report::Read { headers, note } = Reader::new(FakeBios::default(), free, broken).tick()
+        else {
+            panic!("no report");
+        };
+        assert_eq!(note.as_deref(), Some("locked"));
+        assert_eq!(headers[1].profile, Some(FanProfile::Standard));
+
+        let busy: Chip = Box::new(|_| Err(ChipError::Busy));
+        assert_eq!(
+            Reader::new(FakeBios::default(), free, busy).tick(),
+            Report::Busy
+        );
+    }
+
     fn headers(bios: FakeBios) -> (Vec<FanHeader>, Option<String>) {
-        match Reader::new(bios, free).tick() {
+        match Reader::new(bios, free, no_chip()).tick() {
             Report::Read { headers, note } => (headers, note),
             other => panic!("{other:?}"),
         }
@@ -681,7 +748,8 @@ mod tests {
     fn nothing_is_called_while_the_asus_service_runs() {
         FREE_FOR.set(0);
         let mut link = Link::new(counted);
-        let report = link.tick(|| -> Result<FakeBios, WmiError> { panic!("no connection") });
+        let report =
+            link.tick(|| -> Result<(FakeBios, Chip), WmiError> { panic!("no connection") });
         assert_eq!(report, Report::Busy);
 
         let mut fan = AsusFan::new(Box::new(|| Some(Report::Busy)));
@@ -692,7 +760,7 @@ mod tests {
     #[test]
     fn a_service_that_starts_between_two_calls_stops_the_read() {
         FREE_FOR.set(2);
-        let mut reader = Reader::new(FakeBios::default(), counted);
+        let mut reader = Reader::new(FakeBios::default(), counted, no_chip());
         assert_eq!(reader.tick(), Report::Busy);
         assert_eq!(reader.bios.bios.calls.len(), 2);
     }
@@ -702,7 +770,7 @@ mod tests {
         let mut link = Link::new(free);
         let mut connects = 0;
         for _ in 0..=RETRY_AFTER {
-            let report = link.tick(|| -> Result<FakeBios, WmiError> {
+            let report = link.tick(|| -> Result<(FakeBios, Chip), WmiError> {
                 connects += 1;
                 Err(WmiError::Failed("gone".to_owned()))
             });
@@ -711,7 +779,7 @@ mod tests {
         assert_eq!(connects, 1);
         let report = link.tick(|| {
             connects += 1;
-            Ok(FakeBios::default())
+            Ok((FakeBios::default(), no_chip()))
         });
         assert!(matches!(report, Report::Read { .. }) && connects == 2);
 
@@ -729,17 +797,17 @@ mod tests {
             fail: Some(|| WmiError::Absent),
             ..Default::default()
         };
-        assert_eq!(Reader::new(absent, free).tick(), Report::Absent);
+        assert_eq!(Reader::new(absent, free, no_chip()).tick(), Report::Absent);
         let denied = FakeBios {
             fail: Some(|| WmiError::Denied),
             ..Default::default()
         };
-        assert_eq!(Reader::new(denied, free).tick(), Report::Denied);
+        assert_eq!(Reader::new(denied, free, no_chip()).tick(), Report::Denied);
     }
 
     #[test]
     fn the_reader_only_calls_read_methods_and_spaces_them_out() {
-        let mut reader = Reader::new(FakeBios::default(), free);
+        let mut reader = Reader::new(FakeBios::default(), free, no_chip());
         for _ in 0..POLICY_EVERY {
             reader.tick();
         }

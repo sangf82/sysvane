@@ -4,7 +4,7 @@
 
 use crate::system::win::wide;
 use libloading::Library;
-use std::ffi::c_void;
+use std::ffi::{CStr, c_void};
 use sysvane_wire::{Temp, TempKind};
 use windows_sys::Win32::Foundation::{CloseHandle, WAIT_ABANDONED, WAIT_OBJECT_0};
 use windows_sys::Win32::System::Threading::{CreateMutexW, ReleaseMutex, WaitForSingleObject};
@@ -41,7 +41,8 @@ type ExecFn = unsafe extern "system" fn(
 ) -> i32;
 type CloseFn = unsafe extern "system" fn(*mut c_void) -> i32;
 
-struct PawnIo {
+/// One loaded PawnIO module.
+pub(crate) struct PawnIo {
     _lib: Library,
     handle: *mut c_void,
     execute: ExecFn,
@@ -49,7 +50,7 @@ struct PawnIo {
 }
 
 impl PawnIo {
-    fn open() -> Option<Self> {
+    pub(crate) fn open(module: &[u8]) -> Option<Self> {
         let dir = std::env::var("ProgramFiles").unwrap_or_else(|_| r"C:\Program Files".into());
         // SAFETY: loading the signed vendor DLL, and the signatures below are the ones in PawnIOLib.h.
         unsafe {
@@ -69,18 +70,35 @@ impl PawnIo {
                 close,
             };
             // On failure `this` is dropped here and closes the handle.
-            (load(handle, MODULE.as_ptr(), MODULE.len()) >= 0).then_some(this)
+            (load(handle, module.as_ptr(), module.len()) >= 0).then_some(this)
         }
+    }
+
+    /// Runs one of the module's functions; `false` when it failed.
+    pub(crate) fn execute(&self, name: &CStr, input: &[u64], out: &mut [u64]) -> bool {
+        let mut returned = 0usize;
+        // SAFETY: the handle is open, the name is NUL-terminated and the buffers are passed with
+        // their lengths.
+        let status = unsafe {
+            (self.execute)(
+                self.handle,
+                name.as_ptr().cast(),
+                input.as_ptr(),
+                input.len(),
+                out.as_mut_ptr(),
+                out.len(),
+                &mut returned,
+            )
+        };
+        status >= 0
     }
 
     /// Reads one 32-bit SMN register. Holds the system-wide PCI mutex, as other
     /// hardware monitors do, because the read goes through shared PCI index/data ports.
     fn read_smn(&self, reg: u32) -> Option<u32> {
         let name = wide("Global\\Access_PCI");
-        let input = [u64::from(reg)];
         let mut out = [0u64];
-        let mut returned = 0usize;
-        // SAFETY: buffers are sized as declared; the mutex handle is closed on every path.
+        // SAFETY: the mutex handle is closed on every path.
         unsafe {
             let mutex = CreateMutexW(std::ptr::null(), 0, name.as_ptr());
             if mutex.is_null() {
@@ -88,24 +106,12 @@ impl PawnIo {
             }
             let waited = WaitForSingleObject(mutex, 200);
             let held = waited == WAIT_OBJECT_0 || waited == WAIT_ABANDONED;
-            let hr = if held {
-                (self.execute)(
-                    self.handle,
-                    c"ioctl_read_smn".as_ptr().cast(),
-                    input.as_ptr(),
-                    1,
-                    out.as_mut_ptr(),
-                    1,
-                    &mut returned,
-                )
-            } else {
-                -1
-            };
+            let read = held && self.execute(c"ioctl_read_smn", &[u64::from(reg)], &mut out);
             if held {
                 ReleaseMutex(mutex);
             }
             CloseHandle(mutex);
-            (hr >= 0).then_some(out[0] as u32)
+            read.then_some(out[0] as u32)
         }
     }
 
@@ -150,7 +156,7 @@ pub fn pawnio_installed() -> bool {
 
 /// Worker entry point: see `worker::run`. Without administrator rights PawnIO cannot be opened and the reading stays `null`.
 pub fn worker_main() {
-    let io = PawnIo::open();
+    let io = PawnIo::open(MODULE);
     crate::system::worker::run(|| io.as_ref().map(PawnIo::temps).filter(|t| !t.is_empty()));
 }
 
