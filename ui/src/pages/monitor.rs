@@ -2,23 +2,25 @@
 //! Shows only controls declared by the core and preserves the display-mode trial/revert flow.
 //! Sends no DDC code directly; every change goes through `Store::send`.
 
-use super::{PageId, follow};
-use crate::i18n::{t, tf};
+use super::PageId;
+use super::rgb::{Choice, HeldSelect, labeled_panel, selected_aria};
+use crate::i18n::{Lang, t, tf};
 use crate::store::Store;
 use crate::theme::strong_border;
 use crate::widgets::{HeldSlider, Scroll, SliderSpec, error_line, muted, panel, row};
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::component::select::{Select, SelectEvent, SelectItem, SelectState};
+use gpui_kit::component::select::{Select, SelectEvent};
 use gpui_kit::component::spinner::Spinner;
-use gpui_kit::component::{ActiveTheme, Disableable, IndexPath, Sizable};
+use gpui_kit::component::{ActiveTheme, Disableable, Selectable, Sizable};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::time::{Duration, Instant};
 use sysvane_wire::{ControlId, ControlValue, Device, DeviceId, Extra, ExtraKind, Snapshot, TICK};
 
 const MAX_WIDTH: f32 = 960.;
+const MAX_PROFILE_NAME_LEN: usize = 48;
 const PROFILE_SETTLE: Duration = Duration::from_millis(TICK.as_millis() as u64 * 3 / 2);
 
 const PICTURE: [(ControlId, &str); 2] = [
@@ -63,6 +65,43 @@ const TURNS: [&str; 4] = [
     "Portrait (flipped)",
 ];
 
+const PICTURE_IDS: [ControlId; 2] = [ControlId::Brightness, ControlId::Contrast];
+const GAIN_IDS: [ControlId; 3] = [
+    ControlId::RedGain,
+    ControlId::GreenGain,
+    ControlId::BlueGain,
+];
+const GPU_IDS: [ControlId; 6] = [
+    ControlId::GpuBrightness,
+    ControlId::GpuContrast,
+    ControlId::GpuGamma,
+    ControlId::GpuRed,
+    ControlId::GpuGreen,
+    ControlId::GpuBlue,
+];
+const MORE_PICTURE_IDS: [ControlId; 1] = [ControlId::Vcp(0x62)];
+const MORE_COLOUR_IDS: [ControlId; 15] = [
+    ControlId::Vcp(0x6c),
+    ControlId::Vcp(0x6e),
+    ControlId::Vcp(0x70),
+    ControlId::Vcp(0x59),
+    ControlId::Vcp(0x5a),
+    ControlId::Vcp(0x5b),
+    ControlId::Vcp(0x5c),
+    ControlId::Vcp(0x5d),
+    ControlId::Vcp(0x5e),
+    ControlId::Vcp(0x9b),
+    ControlId::Vcp(0x9c),
+    ControlId::Vcp(0x9d),
+    ControlId::Vcp(0x9e),
+    ControlId::Vcp(0x9f),
+    ControlId::Vcp(0xa0),
+];
+
+fn is_shown_above(code: u8) -> bool {
+    MORE_PICTURE.iter().any(|(c, _)| *c == code) || MORE_COLOUR.iter().any(|(c, _)| *c == code)
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Tab {
     General,
@@ -73,24 +112,6 @@ enum Tab {
 enum ColourSource {
     Monitor,
     Gpu,
-}
-
-#[derive(Clone, PartialEq, Eq)]
-struct Choice {
-    value: String,
-    label: SharedString,
-}
-
-impl SelectItem for Choice {
-    type Value = String;
-
-    fn title(&self) -> SharedString {
-        self.label.clone()
-    }
-
-    fn value(&self) -> &Self::Value {
-        &self.value
-    }
 }
 
 fn parse_mode(m: &str) -> Option<(&str, u32)> {
@@ -227,19 +248,15 @@ fn split_name(name: &str) -> (&str, &str) {
     }
 }
 
-fn shown_above_vcps() -> HashSet<u8> {
-    MORE_PICTURE
+fn turn_choices() -> Vec<Choice> {
+    TURNS
         .iter()
-        .map(|(c, _)| *c)
-        .chain(MORE_COLOUR.iter().map(|(c, _)| *c))
+        .enumerate()
+        .map(|(i, label)| Choice {
+            value: i.to_string(),
+            label: SharedString::from(t(label)),
+        })
         .collect()
-}
-
-fn selected_pos(items: &[Choice], value: &str) -> Option<IndexPath> {
-    items
-        .iter()
-        .position(|c| c.value == value)
-        .map(|row| IndexPath::default().row(row))
 }
 
 fn slider_key(idx: u8, id: &ControlId) -> (u8, String) {
@@ -256,32 +273,39 @@ enum PendingOp {
     SaveProfile,
 }
 
-type ChoiceSelect = Entity<SelectState<Vec<Choice>>>;
+enum SelectKind {
+    Size(u64),
+    Rate(u64),
+    Turn(u64),
+    Preset(u64),
+    Extra(u8, u8, u64),
+}
 
 struct MonitorPage {
     store: Entity<Store>,
     scroll: Scroll,
     selected: Option<u8>,
     tab: Tab,
+    tab_focus: [FocusHandle; 2],
+    keep_focus: FocusHandle,
+    keep_was_open: bool,
     colour_source: Option<ColourSource>,
     scanning: bool,
     error: Option<String>,
     pending: Option<(u8, PendingOp, Instant)>,
     picked_profile: String,
     profile_input: Entity<InputState>,
-    profile_select: ChoiceSelect,
-    size_select: ChoiceSelect,
-    rate_select: ChoiceSelect,
-    turn_select: ChoiceSelect,
-    preset_select: ChoiceSelect,
-    extra_selects: HashMap<(u8, u8), (Vec<u16>, ChoiceSelect)>,
+    profile_select: HeldSelect,
+    size_select: HeldSelect,
+    rate_select: HeldSelect,
+    turn_select: HeldSelect,
+    preset_select: HeldSelect,
+    extra_selects: HashMap<(u8, u8), HeldSelect>,
     sliders: HashMap<(u8, String), Entity<HeldSlider>>,
-    profiles_cache: Vec<String>,
-    sizes_cache: Vec<String>,
-    rates_cache: Vec<String>,
     presets_cache: Vec<u16>,
     syncing: bool,
     active_idx: Option<u8>,
+    last_lang: Lang,
 }
 
 pub fn build(store: Entity<Store>, window: &mut Window, cx: &mut App) -> AnyView {
@@ -295,8 +319,13 @@ impl MonitorPage {
         cx.subscribe_in(
             &profile_input,
             window,
-            |this, _, event: &InputEvent, _, cx| {
+            |this, state, event: &InputEvent, window, cx| {
                 if matches!(event, InputEvent::Change) {
+                    let cur = state.read(cx).value();
+                    if cur.chars().count() > MAX_PROFILE_NAME_LEN {
+                        let trimmed: String = cur.chars().take(MAX_PROFILE_NAME_LEN).collect();
+                        state.update(cx, |s, cx| s.set_value(trimmed, window, cx));
+                    }
                     cx.notify();
                 }
                 if matches!(event, InputEvent::PressEnter { .. }) {
@@ -311,27 +340,28 @@ impl MonitorPage {
         )
         .detach();
 
-        let profile_select = cx.new(|cx| SelectState::new(Vec::<Choice>::new(), None, window, cx));
+        let profile_select = HeldSelect::new(Vec::new(), None, window, cx);
         cx.subscribe_in(
-            &profile_select,
+            &profile_select.state,
             window,
             |this, _, event: &SelectEvent<Vec<Choice>>, _, _| {
-                if this.syncing {
+                if this.syncing || this.profile_select.syncing {
                     return;
                 }
                 if let SelectEvent::Confirm(Some(v)) = event {
                     this.picked_profile = v.clone();
+                    this.profile_select.pick(v.clone());
                 }
             },
         )
         .detach();
 
-        let size_select = cx.new(|cx| SelectState::new(Vec::<Choice>::new(), None, window, cx));
+        let size_select = HeldSelect::new(Vec::new(), None, window, cx);
         cx.subscribe_in(
-            &size_select,
+            &size_select.state,
             window,
-            |this, _, event: &SelectEvent<Vec<Choice>>, _, cx| {
-                if this.syncing {
+            |this, _, event: &SelectEvent<Vec<Choice>>, window, cx| {
+                if this.syncing || this.size_select.syncing {
                     return;
                 }
                 if let SelectEvent::Confirm(Some(size)) = event
@@ -344,10 +374,13 @@ impl MonitorPage {
                         .find(|m| parse_mode(m).is_some_and(|(s, _)| s == size))
                         .cloned()
                 {
-                    this.send(
+                    let ticket = this.size_select.pick(size.clone());
+                    this.send_select(
                         DeviceId::Monitor(idx),
                         ControlId::DisplayMode,
                         ControlValue::Text(mode),
+                        SelectKind::Size(ticket),
+                        window,
                         cx,
                     );
                 }
@@ -355,21 +388,24 @@ impl MonitorPage {
         )
         .detach();
 
-        let rate_select = cx.new(|cx| SelectState::new(Vec::<Choice>::new(), None, window, cx));
+        let rate_select = HeldSelect::new(Vec::new(), None, window, cx);
         cx.subscribe_in(
-            &rate_select,
+            &rate_select.state,
             window,
-            |this, _, event: &SelectEvent<Vec<Choice>>, _, cx| {
-                if this.syncing {
+            |this, _, event: &SelectEvent<Vec<Choice>>, window, cx| {
+                if this.syncing || this.rate_select.syncing {
                     return;
                 }
                 if let SelectEvent::Confirm(Some(mode)) = event
                     && let Some(idx) = this.active_idx
                 {
-                    this.send(
+                    let ticket = this.rate_select.pick(mode.clone());
+                    this.send_select(
                         DeviceId::Monitor(idx),
                         ControlId::DisplayMode,
                         ControlValue::Text(mode.clone()),
+                        SelectKind::Rate(ticket),
+                        window,
                         cx,
                     );
                 }
@@ -377,30 +413,25 @@ impl MonitorPage {
         )
         .detach();
 
-        let turn_items: Vec<Choice> = TURNS
-            .iter()
-            .enumerate()
-            .map(|(i, label)| Choice {
-                value: i.to_string(),
-                label: SharedString::from(t(label)),
-            })
-            .collect();
-        let turn_select = cx.new(|cx| SelectState::new(turn_items, None, window, cx));
+        let turn_select = HeldSelect::new(turn_choices(), None, window, cx);
         cx.subscribe_in(
-            &turn_select,
+            &turn_select.state,
             window,
-            |this, _, event: &SelectEvent<Vec<Choice>>, _, cx| {
-                if this.syncing {
+            |this, _, event: &SelectEvent<Vec<Choice>>, window, cx| {
+                if this.syncing || this.turn_select.syncing {
                     return;
                 }
                 if let SelectEvent::Confirm(Some(v)) = event
                     && let Ok(n) = v.parse::<i64>()
                     && let Some(idx) = this.active_idx
                 {
-                    this.send(
+                    let ticket = this.turn_select.pick(v.clone());
+                    this.send_select(
                         DeviceId::Monitor(idx),
                         ControlId::Orientation,
                         ControlValue::Int(n),
+                        SelectKind::Turn(ticket),
+                        window,
                         cx,
                     );
                 }
@@ -408,22 +439,25 @@ impl MonitorPage {
         )
         .detach();
 
-        let preset_select = cx.new(|cx| SelectState::new(Vec::<Choice>::new(), None, window, cx));
+        let preset_select = HeldSelect::new(Vec::new(), None, window, cx);
         cx.subscribe_in(
-            &preset_select,
+            &preset_select.state,
             window,
-            |this, _, event: &SelectEvent<Vec<Choice>>, _, cx| {
-                if this.syncing {
+            |this, _, event: &SelectEvent<Vec<Choice>>, window, cx| {
+                if this.syncing || this.preset_select.syncing {
                     return;
                 }
                 if let SelectEvent::Confirm(Some(v)) = event
                     && let Ok(n) = v.parse::<i64>()
                     && let Some(idx) = this.active_idx
                 {
-                    this.send(
+                    let ticket = this.preset_select.pick(v.clone());
+                    this.send_select(
                         DeviceId::Monitor(idx),
                         ControlId::ColorPreset,
                         ControlValue::Int(n),
+                        SelectKind::Preset(ticket),
+                        window,
                         cx,
                     );
                 }
@@ -431,11 +465,18 @@ impl MonitorPage {
         )
         .detach();
 
+        let last_lang = store.read(cx).lang;
         let mut page = Self {
             store: store.clone(),
             scroll: Scroll::new(cx),
             selected: None,
             tab: Tab::General,
+            tab_focus: [
+                cx.focus_handle().tab_stop(true),
+                cx.focus_handle().tab_stop(true),
+            ],
+            keep_focus: cx.focus_handle().tab_stop(true),
+            keep_was_open: false,
             colour_source: None,
             scanning: false,
             error: None,
@@ -449,33 +490,75 @@ impl MonitorPage {
             preset_select,
             extra_selects: HashMap::new(),
             sliders: HashMap::new(),
-            profiles_cache: Vec::new(),
-            sizes_cache: Vec::new(),
-            rates_cache: Vec::new(),
             presets_cache: Vec::new(),
             syncing: false,
             active_idx: None,
+            last_lang,
         };
 
         if let Some(snap) = store.read(cx).snap.clone() {
             page.sync_from_snapshot(&snap, window, cx);
         }
 
+        // Single observer (no duplicate `follow`).
         let store_obs = store.clone();
         cx.observe_in(&store, window, move |this, _, window, cx| {
             let state = store_obs.read(cx);
             if !super::shown(state, PageId::Monitor) {
                 return;
             }
-            if let Some(snap) = state.snap.clone() {
+            let lang = state.lang;
+            let snap = state.snap.clone();
+            if lang != this.last_lang {
+                this.last_lang = lang;
+                this.profile_input.update(cx, |s, cx| {
+                    s.set_placeholder(t("Save current settings as"), window, cx);
+                });
+            }
+            if let Some(snap) = snap {
                 this.sync_from_snapshot(&snap, window, cx);
             }
             cx.notify();
         })
         .detach();
 
-        follow(&store, PageId::Monitor, cx, |_, _, _| {});
         page
+    }
+
+    fn send_select(
+        &mut self,
+        device: DeviceId,
+        control_id: ControlId,
+        value: ControlValue,
+        kind: SelectKind,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.error = None;
+        let reply = self.store.read(cx).send(device, control_id, value);
+        cx.spawn_in(window, async move |this, cx| {
+            let res = reply.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                let ok = res.is_ok();
+                match kind {
+                    SelectKind::Size(tk) => this.size_select.answered(tk, ok, window, cx),
+                    SelectKind::Rate(tk) => this.rate_select.answered(tk, ok, window, cx),
+                    SelectKind::Turn(tk) => this.turn_select.answered(tk, ok, window, cx),
+                    SelectKind::Preset(tk) => this.preset_select.answered(tk, ok, window, cx),
+                    SelectKind::Extra(idx, code, tk) => {
+                        if let Some(sel) = this.extra_selects.get_mut(&(idx, code)) {
+                            sel.answered(tk, ok, window, cx);
+                        }
+                    }
+                }
+                if let Err(e) = res {
+                    this.error = Some(e);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
     }
 
     fn ensure_slider(
@@ -513,23 +596,32 @@ impl MonitorPage {
 
     fn sync_from_snapshot(&mut self, snap: &Snapshot, window: &mut Window, cx: &mut Context<Self>) {
         let list = monitors(snap);
+        let live_idxs: Vec<u8> = list.iter().map(|(i, _)| *i).collect();
+        self.sliders.retain(|(i, _), _| live_idxs.contains(i));
+        self.extra_selects.retain(|(i, _), _| live_idxs.contains(i));
+
         let picked = self
             .selected
             .and_then(|idx| list.iter().find(|(i, _)| *i == idx).copied())
             .or_else(|| list.first().copied());
         let Some((idx, d)) = picked else {
             self.active_idx = None;
+            self.keep_was_open = false;
             return;
         };
         if self.active_idx != Some(idx) {
             self.active_idx = Some(idx);
             self.selected = Some(idx);
             self.colour_source = None;
-            self.profiles_cache.clear();
-            self.sizes_cache.clear();
-            self.rates_cache.clear();
             self.presets_cache.clear();
         }
+
+        // Move keyboard focus into the KeepDisplayMode alert banner as soon as it opens so Escape reverts immediately.
+        let keep_open = dev_num(d, &ControlId::KeepDisplayMode).is_some();
+        if keep_open && !self.keep_was_open {
+            window.focus(&self.keep_focus, cx);
+        }
+        self.keep_was_open = keep_open;
 
         // Clear profile pending once settled.
         if let Some((p_idx, _, at)) = self.pending
@@ -540,33 +632,29 @@ impl MonitorPage {
 
         self.syncing = true;
 
-        // Profiles.
-        if d.profiles != self.profiles_cache {
-            self.profiles_cache = d.profiles.clone();
-            let items: Vec<Choice> = d
-                .profiles
-                .iter()
-                .map(|p| Choice {
-                    value: p.clone(),
-                    label: SharedString::from(p.clone()),
-                })
-                .collect();
-            self.profile_select
-                .update(cx, |s, cx| s.set_items(items, window, cx));
-        }
+        // Profiles via shared HeldSelect.
+        let profile_items: Vec<Choice> = d
+            .profiles
+            .iter()
+            .map(|p| Choice {
+                value: p.clone(),
+                label: SharedString::from(p.clone()),
+            })
+            .collect();
         let profile = if d.profiles.iter().any(|p| p == &self.picked_profile) {
             self.picked_profile.clone()
         } else {
             d.profiles.first().cloned().unwrap_or_default()
         };
         self.picked_profile = profile.clone();
-        if !profile.is_empty() {
-            self.profile_select.update(cx, |s, cx| {
-                s.set_selected_value(&profile, window, cx);
-            });
-        }
+        self.profile_select.sync(
+            profile_items,
+            (!profile.is_empty()).then_some(profile.as_str()),
+            window,
+            cx,
+        );
 
-        // Display modes.
+        // Display modes via shared HeldSelect.
         let now_mode = dev_text(d, &ControlId::DisplayMode);
         let now_size = now_mode.and_then(parse_mode).map(|(s, _)| s);
         let mut sizes = Vec::new();
@@ -577,57 +665,33 @@ impl MonitorPage {
                 sizes.push(s.to_string());
             }
         }
-        if sizes != self.sizes_cache {
-            self.sizes_cache = sizes.clone();
-            let items: Vec<Choice> = sizes
-                .iter()
-                .map(|s| Choice {
-                    value: s.clone(),
-                    label: SharedString::from(size_label(s)),
-                })
-                .collect();
-            self.size_select
-                .update(cx, |s, cx| s.set_items(items, window, cx));
-        }
-        if let Some(sz) = now_size {
-            let sz_str = sz.to_string();
-            self.size_select
-                .update(cx, |s, cx| s.set_selected_value(&sz_str, window, cx));
-        }
+        let size_items: Vec<Choice> = sizes
+            .iter()
+            .map(|s| Choice {
+                value: s.clone(),
+                label: SharedString::from(size_label(s)),
+            })
+            .collect();
+        self.size_select.sync(size_items, now_size, window, cx);
 
-        let rates: Vec<String> = d
+        let rate_items: Vec<Choice> = d
             .modes
             .iter()
             .filter(|m| parse_mode(m).is_some_and(|(s, _)| Some(s) == now_size))
-            .cloned()
+            .map(|m| {
+                let hz = parse_mode(m).map_or(0, |(_, hz)| hz);
+                Choice {
+                    value: m.clone(),
+                    label: SharedString::from(format!("{hz} Hz")),
+                }
+            })
             .collect();
-        if rates != self.rates_cache {
-            self.rates_cache = rates.clone();
-            let items: Vec<Choice> = rates
-                .iter()
-                .map(|m| {
-                    let hz = parse_mode(m).map_or(0, |(_, hz)| hz);
-                    Choice {
-                        value: m.clone(),
-                        label: SharedString::from(format!("{hz} Hz")),
-                    }
-                })
-                .collect();
-            self.rate_select
-                .update(cx, |s, cx| s.set_items(items, window, cx));
-        }
-        if let Some(mode) = now_mode {
-            let mode_str = mode.to_string();
-            self.rate_select
-                .update(cx, |s, cx| s.set_selected_value(&mode_str, window, cx));
-        }
+        self.rate_select.sync(rate_items, now_mode, window, cx);
 
-        // Orientation.
-        if let Some(turn) = dev_num(d, &ControlId::Orientation) {
-            let t_str = turn.to_string();
-            self.turn_select
-                .update(cx, |s, cx| s.set_selected_value(&t_str, window, cx));
-        }
+        // Orientation (rebuilt automatically when language changes).
+        let turn_str = dev_num(d, &ControlId::Orientation).map(|v| v.to_string());
+        self.turn_select
+            .sync(turn_choices(), turn_str.as_deref(), window, cx);
 
         // Colour preset.
         let current_preset =
@@ -635,50 +699,49 @@ impl MonitorPage {
         let preset_values: Vec<u16> = (1..=13u16)
             .filter(|v| d.presets.is_empty() || d.presets.contains(v) || Some(*v) == current_preset)
             .collect();
-        if preset_values != self.presets_cache {
-            self.presets_cache = preset_values.clone();
-            let items: Vec<Choice> = preset_values
-                .iter()
-                .map(|v| Choice {
-                    value: v.to_string(),
-                    label: SharedString::from(preset_label(*v)),
-                })
-                .collect();
-            self.preset_select
-                .update(cx, |s, cx| s.set_items(items, window, cx));
-        }
-        if let Some(p) = current_preset {
-            let p_str = p.to_string();
-            self.preset_select
-                .update(cx, |s, cx| s.set_selected_value(&p_str, window, cx));
-        }
+        self.presets_cache = preset_values.clone();
+        let preset_items: Vec<Choice> = preset_values
+            .iter()
+            .map(|v| Choice {
+                value: v.to_string(),
+                label: SharedString::from(preset_label(*v)),
+            })
+            .collect();
+        let preset_str = current_preset.map(|p| p.to_string());
+        self.preset_select
+            .sync(preset_items, preset_str.as_deref(), window, cx);
 
-        // Create HeldSliders ONLY for controls the core declared!
+        // Create HeldSliders ONLY for controls the core declared, and retain only live ones.
+        let mut live_slider_keys = Vec::new();
         for (id, label) in PICTURE {
             if dev_num(d, &id).is_some() {
+                live_slider_keys.push(slider_key(idx, &id));
                 self.ensure_slider(idx, id, label, (0, 100), window, cx);
             }
         }
         for (id, label) in GAINS {
             if dev_num(d, &id).is_some() {
+                live_slider_keys.push(slider_key(idx, &id));
                 self.ensure_slider(idx, id, label, (0, 100), window, cx);
             }
         }
         for (id, label, _) in GPU {
             if dev_num(d, &id).is_some() {
+                live_slider_keys.push(slider_key(idx, &id));
                 self.ensure_slider(idx, id, label, (0, 100), window, cx);
             }
         }
         for (code, label) in MORE_PICTURE.into_iter().chain(MORE_COLOUR) {
             let id = ControlId::Vcp(code);
             if dev_num(d, &id).is_some() {
+                live_slider_keys.push(slider_key(idx, &id));
                 self.ensure_slider(idx, id, label, (0, 100), window, cx);
             }
         }
 
-        let skip = shown_above_vcps();
+        let mut live_extra_keys = Vec::new();
         for ex in &d.extras {
-            if skip.contains(&ex.code) {
+            if is_shown_above(ex.code) {
                 continue;
             }
             let id = ControlId::Vcp(ex.code);
@@ -687,6 +750,7 @@ impl MonitorPage {
             };
             match ex.kind {
                 ExtraKind::Range => {
+                    live_slider_keys.push(slider_key(idx, &id));
                     let min = ex.min.unwrap_or(0);
                     let max = ex.max.unwrap_or(100);
                     let label: &'static str = match ex.label.as_str() {
@@ -699,6 +763,8 @@ impl MonitorPage {
                     self.ensure_slider(idx, id, label, (min, max), window, cx);
                 }
                 ExtraKind::List => {
+                    let key = (idx, ex.code);
+                    live_extra_keys.push(key);
                     let mut values = ex.values.clone();
                     let cur_u16 = u16::try_from(cur).ok();
                     if let Some(c) = cur_u16
@@ -717,45 +783,56 @@ impl MonitorPage {
                             }),
                         })
                         .collect();
-                    let key = (idx, ex.code);
+                    let cur_s = cur.to_string();
                     let code = ex.code;
-                    if let Some((cached, sel)) = self.extra_selects.get_mut(&key) {
-                        if *cached != values {
-                            *cached = values.clone();
-                            sel.update(cx, |s, cx| s.set_items(items, window, cx));
-                        }
-                        let cur_s = cur.to_string();
-                        sel.update(cx, |s, cx| s.set_selected_value(&cur_s, window, cx));
+                    if let Some(sel) = self.extra_selects.get_mut(&key) {
+                        sel.sync(items, Some(&cur_s), window, cx);
                     } else {
-                        let cur_s = cur.to_string();
-                        let pos = selected_pos(&items, &cur_s);
-                        let sel = cx.new(|cx| SelectState::new(items, pos, window, cx));
+                        let sel = HeldSelect::new(items, Some(&cur_s), window, cx);
                         cx.subscribe_in(
-                            &sel,
+                            &sel.state,
                             window,
-                            move |this, _, event: &SelectEvent<Vec<Choice>>, _, cx| {
+                            move |this, _, event: &SelectEvent<Vec<Choice>>, window, cx| {
                                 if this.syncing {
+                                    return;
+                                }
+                                let is_syncing = this
+                                    .extra_selects
+                                    .get(&(idx, code))
+                                    .is_some_and(|s| s.syncing);
+                                if is_syncing {
                                     return;
                                 }
                                 if let SelectEvent::Confirm(Some(v)) = event
                                     && let Ok(n) = v.parse::<i64>()
                                 {
-                                    this.send(
+                                    let ticket = this
+                                        .extra_selects
+                                        .get_mut(&(idx, code))
+                                        .map_or(0, |s| s.pick(v.clone()));
+                                    this.send_select(
                                         DeviceId::Monitor(idx),
                                         ControlId::Vcp(code),
                                         ControlValue::Int(n),
+                                        SelectKind::Extra(idx, code, ticket),
+                                        window,
                                         cx,
                                     );
                                 }
                             },
                         )
                         .detach();
-                        self.extra_selects.insert(key, (values, sel));
+                        self.extra_selects.insert(key, sel);
                     }
                 }
                 ExtraKind::Toggle => {}
             }
         }
+        self.sliders.retain(|(i, k), _| {
+            *i != idx || live_slider_keys.iter().any(|(li, lk)| li == i && lk == k)
+        });
+        self.extra_selects
+            .retain(|k, _| k.0 != idx || live_extra_keys.contains(k));
 
         self.syncing = false;
     }
@@ -841,19 +918,31 @@ impl MonitorPage {
         let id = ControlId::Vcp(ex.code);
         let cur = dev_num(d, &id)?;
         match ex.kind {
-            ExtraKind::Range => self
-                .sliders
-                .get(&slider_key(idx, &id))
-                .cloned()
-                .map(|s| s.into_any_element()),
+            ExtraKind::Range => self.sliders.get(&slider_key(idx, &id)).cloned().map(|s| {
+                let known = matches!(
+                    ex.label.as_str(),
+                    "sharpness" | "saturation" | "hue" | "volume"
+                );
+                if known {
+                    s.into_any_element()
+                } else {
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_0p5()
+                        .child(muted(ex.label.clone(), cx))
+                        .child(s)
+                        .into_any_element()
+                }
+            }),
             ExtraKind::List => {
-                let (_, sel) = self.extra_selects.get(&(idx, ex.code))?;
+                let sel = self.extra_selects.get(&(idx, ex.code))?;
                 let label = extra_label(&ex.label);
                 Some(
                     row(
                         div().flex_none().child(label.clone()),
                         div().w(px(220.)).max_w_full().child(
-                            Select::new(sel)
+                            Select::new(&sel.state)
                                 .accessibility_label(label)
                                 .disabled(!online),
                         ),
@@ -945,11 +1034,27 @@ impl Render for MonitorPage {
                     let ok = d.error.is_none() && !d.controls.is_empty();
                     let swatch = seen_color(d).unwrap_or(cx.theme().muted);
                     let short_owned = short.to_string();
-                    let model_owned = model.to_string();
-                    let sub = match dev_text(d, &ControlId::DisplayMode).and_then(parse_mode) {
-                        Some((sz, hz)) => format!("{} · {hz} Hz", size_label(sz)),
-                        None => model_owned,
+                    let mode_part = dev_text(d, &ControlId::DisplayMode)
+                        .and_then(parse_mode)
+                        .map(|(sz, hz)| format!("{} · {hz} Hz", size_label(sz)));
+                    let status_part = if d.error.is_some() {
+                        Some(t("Not answering").to_string())
+                    } else if d.controls.is_empty() {
+                        Some(t("Reading the monitor…").to_string())
+                    } else {
+                        let b = dev_num(d, &ControlId::Brightness)
+                            .map(|v| format!("{} {v}", t("Brightness")));
+                        let c = dev_num(d, &ControlId::Contrast)
+                            .map(|v| format!("{} {v}", t("Contrast")));
+                        let parts: Vec<String> = [b, c].into_iter().flatten().collect();
+                        (!parts.is_empty()).then(|| parts.join(" · "))
                     };
+                    let sub_parts: Vec<&str> =
+                        [(!model.is_empty()).then_some(model), mode_part.as_deref()]
+                            .into_iter()
+                            .flatten()
+                            .collect();
+                    let sub = sub_parts.join(" · ");
                     div()
                         .flex()
                         .items_center()
@@ -968,14 +1073,10 @@ impl Render for MonitorPage {
                             cx.theme().background
                         })
                         .child(
-                            div()
-                                .id(SharedString::from(format!("monitor-pick-{idx}")))
-                                .role(Role::Button)
-                                .aria_label(short_owned.clone())
-                                .cursor_pointer()
-                                .flex()
-                                .items_center()
-                                .gap_2()
+                            Button::new(SharedString::from(format!("monitor-pick-{idx}")))
+                                .ghost()
+                                .selected(active)
+                                .accessibility_label(selected_aria(&short_owned, active))
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.selected = Some(idx);
                                     if let Some(s) = this.store.read(cx).snap.clone() {
@@ -985,34 +1086,46 @@ impl Render for MonitorPage {
                                 }))
                                 .child(
                                     div()
-                                        .size_5()
-                                        .rounded(cx.theme().radius)
-                                        .border_1()
-                                        .border_color(strong_border(cx))
-                                        .bg(swatch),
-                                )
-                                .child(
-                                    div()
                                         .flex()
-                                        .flex_col()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .size_5()
+                                                .rounded(cx.theme().radius)
+                                                .border_1()
+                                                .border_color(strong_border(cx))
+                                                .bg(swatch),
+                                        )
                                         .child(
                                             div()
                                                 .flex()
-                                                .items_center()
-                                                .gap_1()
-                                                .child(div().size_2().rounded_full().bg(if ok {
-                                                    cx.theme().primary
-                                                } else {
-                                                    cx.theme().muted_foreground
-                                                }))
+                                                .flex_col()
+                                                .items_start()
                                                 .child(
                                                     div()
-                                                        .text_sm()
-                                                        .font_weight(FontWeight::MEDIUM)
-                                                        .child(short_owned.clone()),
-                                                ),
-                                        )
-                                        .when(!sub.is_empty(), |d| d.child(muted(sub, cx))),
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap_1()
+                                                        .child(div().size_2().rounded_full().bg(
+                                                            if ok {
+                                                                cx.theme().primary
+                                                            } else {
+                                                                cx.theme().muted_foreground
+                                                            },
+                                                        ))
+                                                        .child(
+                                                            div()
+                                                                .text_sm()
+                                                                .font_weight(FontWeight::MEDIUM)
+                                                                .child(short_owned.clone()),
+                                                        ),
+                                                )
+                                                .when(!sub.is_empty(), |d| d.child(muted(sub, cx)))
+                                                .when_some(status_part, |d, st| {
+                                                    d.child(muted(st, cx))
+                                                }),
+                                        ),
                                 ),
                         )
                         .child(
@@ -1066,11 +1179,12 @@ impl Render for MonitorPage {
                         ColourSource::Monitor
                     }
                 });
-                let skip = shown_above_vcps();
                 let extras: Vec<&Extra> = d
                     .extras
                     .iter()
-                    .filter(|x| !skip.contains(&x.code) && dev_num(d, &ControlId::Vcp(x.code)).is_some())
+                    .filter(|x| {
+                        !is_shown_above(x.code) && dev_num(d, &ControlId::Vcp(x.code)).is_some()
+                    })
                     .collect();
                 let has_more_picture = MORE_PICTURE
                     .iter()
@@ -1087,6 +1201,7 @@ impl Render for MonitorPage {
                         .id("monitor-keep-mode")
                         .role(Role::AlertDialog)
                         .aria_label(t("Keep these display settings?"))
+                        .track_focus(&self.keep_focus)
                         .p_4()
                         .rounded(cx.theme().radius_lg)
                         .border_2()
@@ -1179,7 +1294,7 @@ impl Render for MonitorPage {
                                 .items_center()
                                 .gap_2()
                                 .child(div().w(px(220.)).max_w_full().child(
-                                    Select::new(&self.profile_select)
+                                    Select::new(&self.profile_select.state)
                                         .accessibility_label(t("Profile"))
                                         .disabled(!online),
                                 ))
@@ -1225,7 +1340,9 @@ impl Render for MonitorPage {
                                 .gap_2()
                                 .child(
                                     div().w(px(220.)).max_w_full().child(
-                                        Input::new(&self.profile_input).disabled(!online),
+                                        Input::new(&self.profile_input)
+                                            .aria_label(t("Profile name"))
+                                            .disabled(!online),
                                     ),
                                 )
                                 .child(
@@ -1282,46 +1399,43 @@ impl Render for MonitorPage {
                         .p_1()
                         .rounded(cx.theme().radius)
                         .bg(cx.theme().muted)
-                        .on_key_down(cx.listener(|this, e: &KeyDownEvent, _, cx| {
+                        .on_key_down(cx.listener(|this, e: &KeyDownEvent, window, cx| {
+                            if !this.store.read(cx).online() {
+                                return;
+                            }
                             if e.keystroke.key == "left" || e.keystroke.key == "right" {
-                                this.tab = match this.tab {
-                                    Tab::General => Tab::Advanced,
-                                    Tab::Advanced => Tab::General,
+                                let (next, fi) = match this.tab {
+                                    Tab::General => (Tab::Advanced, 1),
+                                    Tab::Advanced => (Tab::General, 0),
                                 };
+                                this.tab = next;
+                                window.focus(&this.tab_focus[fi], cx);
                                 cx.notify();
                                 cx.stop_propagation();
                             }
                         }))
-                        .children([(Tab::General, "General"), (Tab::Advanced, "Advanced")].map(
-                            |(tab_id, label)| {
+                        .children([(Tab::General, "General"), (Tab::Advanced, "Advanced")].into_iter().enumerate().map(
+                            |(i, (tab_id, label))| {
+                                let active = shown_tab == tab_id;
+                                let focus = self.tab_focus[i].clone();
                                 let btn = Button::new(SharedString::from(format!(
                                     "monitor-tab-{label}"
                                 )))
                                 .small()
-                                .accessibility_label(t(label))
+                                .selected(active)
+                                .accessibility_label(selected_aria(t(label), active))
                                 .label(t(label))
-                                .on_click(cx.listener(move |this, _, _, cx| {
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    window.focus(&focus, cx);
                                     this.tab = tab_id;
                                     cx.notify();
                                 }));
-                                if shown_tab == tab_id {
-                                    btn.primary()
-                                } else {
-                                    btn.ghost()
-                                }
+                                div()
+                                    .track_focus(&self.tab_focus[i])
+                                    .child(if active { btn.primary() } else { btn.ghost() })
                             },
                         ))
                 });
-
-                let picture_ids: Vec<ControlId> = PICTURE.into_iter().map(|(id, _)| id).collect();
-                let gain_ids: Vec<ControlId> = GAINS.into_iter().map(|(id, _)| id).collect();
-                let more_colour_ids: Vec<ControlId> =
-                    MORE_COLOUR.into_iter().map(|(c, _)| ControlId::Vcp(c)).collect();
-                let gpu_ids: Vec<ControlId> = GPU.into_iter().map(|(id, _, _)| id).collect();
-                let more_pic_ids: Vec<ControlId> = MORE_PICTURE
-                    .into_iter()
-                    .map(|(c, _)| ControlId::Vcp(c))
-                    .collect();
 
                 div()
                     .flex()
@@ -1363,7 +1477,7 @@ impl Render for MonitorPage {
                                     row(
                                         div().flex_none().child(t("Resolution")),
                                         div().w(px(220.)).max_w_full().child(
-                                            Select::new(&self.size_select)
+                                            Select::new(&self.size_select.state)
                                                 .accessibility_label(t("Resolution"))
                                                 .disabled(!online),
                                         ),
@@ -1374,7 +1488,7 @@ impl Render for MonitorPage {
                                     row(
                                         div().flex_none().child(t("Refresh rate")),
                                         div().w(px(220.)).max_w_full().child(
-                                            Select::new(&self.rate_select)
+                                            Select::new(&self.rate_select.state)
                                                 .accessibility_label(t("Refresh rate"))
                                                 .disabled(!online),
                                         ),
@@ -1386,7 +1500,7 @@ impl Render for MonitorPage {
                                         row(
                                             div().flex_none().child(t("Orientation")),
                                             div().w(px(220.)).max_w_full().child(
-                                                Select::new(&self.turn_select)
+                                                Select::new(&self.turn_select.state)
                                                     .accessibility_label(t("Orientation"))
                                                     .disabled(!online),
                                             ),
@@ -1403,7 +1517,7 @@ impl Render for MonitorPage {
                                     div().font_weight(FontWeight::MEDIUM).child(t("Picture")),
                                     muted(t("Set in the monitor over DDC/CI"), cx),
                                 ))
-                                .children(self.render_sliders(idx, &picture_ids, d)),
+                                .children(self.render_sliders(idx, &PICTURE_IDS, d)),
                         )
                     })
                     .when(
@@ -1427,11 +1541,16 @@ impl Render for MonitorPage {
                                                         (ColourSource::Gpu, "Graphics card"),
                                                     ]
                                                     .map(|(src, label)| {
+                                                        let active = shown_source == src;
                                                         let btn = Button::new(SharedString::from(
                                                             format!("monitor-colour-{label}"),
                                                         ))
                                                         .xsmall()
-                                                        .accessibility_label(t(label))
+                                                        .selected(active)
+                                                        .accessibility_label(selected_aria(
+                                                            t(label),
+                                                            active,
+                                                        ))
                                                         .label(t(label))
                                                         .on_click(cx.listener(
                                                             move |this, _, _, cx| {
@@ -1439,7 +1558,7 @@ impl Render for MonitorPage {
                                                                 cx.notify();
                                                             },
                                                         ));
-                                                        if shown_source == src {
+                                                        if active {
                                                             btn.primary()
                                                         } else {
                                                             btn.ghost()
@@ -1482,7 +1601,7 @@ impl Render for MonitorPage {
                                                             .w(px(200.))
                                                             .max_w_full()
                                                             .child(
-                                                                Select::new(&self.preset_select)
+                                                                Select::new(&self.preset_select.state)
                                                                     .accessibility_label(t(
                                                                         "Colour preset",
                                                                     ))
@@ -1499,8 +1618,8 @@ impl Render for MonitorPage {
                                                 .flex_wrap(),
                                             )
                                         })
-                                        .children(self.render_sliders(idx, &gain_ids, d))
-                                        .children(self.render_sliders(idx, &more_colour_ids, d))
+                                        .children(self.render_sliders(idx, &GAIN_IDS, d))
+                                        .children(self.render_sliders(idx, &MORE_COLOUR_IDS, d))
                                         .when(gpu_changed, |p| {
                                             p.child(muted(
                                                 t("Graphics card colour is also changed and shows on top of this"),
@@ -1513,19 +1632,19 @@ impl Render for MonitorPage {
                                             t("Applied by the graphics card on top of the monitor's own colour; works on any monitor. Leave colour at default in the GPU control panel, or the two will undo each other."),
                                             cx,
                                         ))
-                                        .children(self.render_sliders(idx, &gpu_ids, d))
+                                        .children(self.render_sliders(idx, &GPU_IDS, d))
                                     }),
                             )
                         },
                     )
                     .when(shown_tab == Tab::Advanced && read && has_more_picture, |c| {
                         c.child(
-                            panel("Picture extra", cx)
+                            labeled_panel("picture-extra", t("Picture"), cx)
                                 .child(row(
                                     div().font_weight(FontWeight::MEDIUM).child(t("Picture")),
                                     muted(t("Set in the monitor over DDC/CI"), cx),
                                 ))
-                                .children(self.render_sliders(idx, &more_pic_ids, d)),
+                                .children(self.render_sliders(idx, &MORE_PICTURE_IDS, d)),
                         )
                     })
                     .when(shown_tab == Tab::Advanced && read && !extras.is_empty(), |c| {
