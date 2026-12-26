@@ -1,5 +1,5 @@
 //! A stand-in core for UI work: serves made-up snapshots on the data pipe. Reads no hardware.
-//! `cargo run -p sysvane-gpui --example fake_core [-- --protocol 999] [--no-admin] [--delay-ms N]`
+//! `cargo run -p sysvane-gpui --example fake_core [-- --protocol 999] [--no-admin] [--bare] [--delay-ms N]`
 //! Commands it receives are printed and applied sequentially in memory; nothing touches real devices.
 //! It refuses to start while a real core owns the pipe: set `SYSVANE_TEST_PIPE=name` for it and for
 //! a debug UI to use another pair.
@@ -651,6 +651,8 @@ fn main() {
         .and_then(|i| args.get(i + 1)?.parse().ok())
         .unwrap_or(PROTOCOL);
     let admin = !args.iter().any(|a| a == "--no-admin");
+    // No battery, lighting or fans: what a machine without those drivers reports.
+    let bare = args.iter().any(|a| a == "--bare");
     let delay_ms: u64 = args
         .iter()
         .position(|a| a == "--delay-ms")
@@ -702,6 +704,11 @@ fn main() {
                     };
                     s.protocol = protocol;
                     s.host.admin = admin;
+                    if bare {
+                        s.batteries.clear();
+                        s.devices
+                            .retain(|d| !matches!(d.id, DeviceId::Rgb | DeviceId::Fan(_)));
+                    }
                     if !admin {
                         // The CPU sensors need administrator rights.
                         s.temps.retain(|t| t.kind == TempKind::Sensor);
