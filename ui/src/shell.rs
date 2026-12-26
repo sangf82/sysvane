@@ -42,11 +42,10 @@ impl ElevateError {
                 "Administrator prompt was cancelled. Click Restart as administrator and choose Yes to continue.",
             )
             .into(),
-            Self::TaskFailed(REGISTER_EXIT_DATA_DIR) => {
-                // Bound to a const so `i18n::tests`'s raw-text scanner does not double-escape `\\`.
-                const MSG: &str = "Could not register the SysVane Core task because the data folder was rejected. Back up or rename %ProgramData%\\SysVane once as administrator, then try again.";
-                t(MSG).into()
-            }
+            Self::TaskFailed(REGISTER_EXIT_DATA_DIR) => t(
+                "Could not register the SysVane Core task because the data folder was rejected. Back up or rename %ProgramData%\\SysVane once as administrator, then try again.",
+            )
+            .into(),
             Self::TaskFailed(REGISTER_EXIT_UNSAFE_EXE) => t(
                 "Could not register the SysVane Core task because sysvane-core.exe is not inside a trusted Program Files folder. Install SysVane to Program Files and try again.",
             )
@@ -142,7 +141,6 @@ pub struct Elevation {
     pub busy: bool,
     pub error: Option<ElevateError>,
     dismissed: HashSet<NoticeKind>,
-    dismissed_quarantined: Option<String>,
 }
 
 struct SharedElevation(Entity<Elevation>);
@@ -200,9 +198,17 @@ pub fn request_elevate(store: Entity<Store>, window: &mut Window, cx: &mut App) 
             }
             cx.background_executor().timer(Duration::from_secs(1)).await;
         }
+        let (is_admin, online) = store.read_with(cx, |s, _| {
+            (s.snap.as_ref().is_some_and(|sn| sn.host.admin), s.online())
+        });
+        let ok = elevated || is_admin;
+        if !ok && !online {
+            // Mirror `App.tsx`: restore core when elevation finishes without a live connection.
+            std::thread::spawn(fallback_start_core);
+        }
         elev_bg.update(cx, |e, cx| {
             e.busy = false;
-            e.error = if elevated {
+            e.error = if ok {
                 None
             } else {
                 Some(ElevateError::NotElevated)
@@ -275,7 +281,7 @@ fn fallback_start_core() {
     if !cfg!(debug_assertions) && run_task().is_ok() {
         return;
     }
-    if let Some(core) = core_exe_path() {
+    if let Some(core) = core_exe_path().filter(|p| p.is_file()) {
         let _ = Command::new(core).spawn();
     }
 }
@@ -470,15 +476,16 @@ fn select_banner(
     link_label: &str,
     host: &Host,
     elevation: &Elevation,
+    dismissed_quarantined: Option<&str>,
 ) -> Option<Banner> {
-    if !online {
-        return Some(Banner::Offline(link_label.to_string()));
-    }
     if elevation.busy {
         return Some(Banner::Admin {
             elevating: true,
             error: None,
         });
+    }
+    if !online {
+        return Some(Banner::Offline(link_label.to_string()));
     }
     if !host.admin {
         if elevation.dismissed.contains(&NoticeKind::Admin) {
@@ -495,7 +502,7 @@ fn select_banner(
         return Some(Banner::Trust(detail.clone()));
     }
     if let Some(name) = &host.quarantined_data_dir
-        && elevation.dismissed_quarantined.as_deref() != Some(name.as_str())
+        && dismissed_quarantined != Some(name.as_str())
     {
         return Some(Banner::Quarantined(name.clone()));
     }
@@ -639,7 +646,13 @@ impl Render for Sidebar {
 /// The line above the page: what is old or missing. It takes its own row and covers nothing.
 fn notice(store: &Store, elevation: &Elevation) -> Option<Banner> {
     let snap = store.snap.as_ref()?;
-    select_banner(store.online(), &store.link.label(), &snap.host, elevation)
+    select_banner(
+        store.online(),
+        &store.link.label(),
+        &snap.host,
+        elevation,
+        store.dismissed_quarantined.as_deref(),
+    )
 }
 
 /// Shown instead of every page while there is nothing to show: no data yet, or a core of another
@@ -733,16 +746,14 @@ impl Shell {
         let Some(kind) = banner.kind() else {
             return;
         };
-        let quarantined_name = match banner {
-            Banner::Quarantined(name) => Some(name.clone()),
-            _ => None,
-        };
+        if let Banner::Quarantined(name) = banner {
+            let name = name.clone();
+            self.store
+                .update(cx, |s, cx| s.set_dismissed_quarantined(Some(name), cx));
+            return;
+        }
         self.elevation.update(cx, |e, cx| {
-            if kind == NoticeKind::Quarantined {
-                e.dismissed_quarantined = quarantined_name;
-            } else {
-                e.dismissed.insert(kind);
-            }
+            e.dismissed.insert(kind);
             cx.notify();
         });
     }
@@ -899,12 +910,24 @@ mod tests {
     #[test]
     fn notice_priority_matches_desktop_app() {
         let e = Elevation::default();
+        let busy = Elevation {
+            busy: true,
+            ..Elevation::default()
+        };
+        // Elevating stays visible even while the old core is temporarily offline.
+        assert_eq!(
+            select_banner(false, "lost", &host(false, false), &busy, None),
+            Some(Banner::Admin {
+                elevating: true,
+                error: None
+            })
+        );
         assert!(matches!(
-            select_banner(false, "lost", &host(false, false), &e),
+            select_banner(false, "lost", &host(false, false), &e, None),
             Some(Banner::Offline(_))
         ));
         assert_eq!(
-            select_banner(true, "", &host(false, false), &e),
+            select_banner(true, "", &host(false, false), &e, None),
             Some(Banner::Admin {
                 elevating: false,
                 error: None
@@ -914,26 +937,27 @@ mod tests {
         h.data_dir_error = Some("untrusted".into());
         h.quarantined_data_dir = Some("old-1".into());
         assert_eq!(
-            select_banner(true, "", &h, &e),
+            select_banner(true, "", &h, &e, None),
             Some(Banner::Trust("untrusted".into()))
         );
         let mut e2 = Elevation::default();
         e2.dismissed.insert(NoticeKind::Trust);
         assert_eq!(
-            select_banner(true, "", &h, &e2),
+            select_banner(true, "", &h, &e2, None),
             Some(Banner::Quarantined("old-1".into()))
         );
-        e2.dismissed_quarantined = Some("old-1".into());
-        assert_eq!(select_banner(true, "", &h, &e2), Some(Banner::PawnIo));
+        assert_eq!(
+            select_banner(true, "", &h, &e2, Some("old-1")),
+            Some(Banner::PawnIo)
+        );
         // A different quarantined folder shows again even after the first was dismissed.
         h.quarantined_data_dir = Some("old-2".into());
         assert_eq!(
-            select_banner(true, "", &h, &e2),
+            select_banner(true, "", &h, &e2, Some("old-1")),
             Some(Banner::Quarantined("old-2".into()))
         );
-        e2.dismissed_quarantined = Some("old-2".into());
         e2.dismissed.insert(NoticeKind::PawnIo);
-        assert_eq!(select_banner(true, "", &h, &e2), None);
+        assert_eq!(select_banner(true, "", &h, &e2, Some("old-2")), None);
     }
 
     #[test]

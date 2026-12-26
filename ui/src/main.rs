@@ -43,6 +43,7 @@ fn main() {
                 scheme,
                 lang,
                 saved.hidden_columns.clone(),
+                saved.dismissed_quarantined.clone(),
                 prefs_file.clone(),
                 cx,
             );

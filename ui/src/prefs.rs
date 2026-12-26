@@ -13,6 +13,8 @@ pub struct Prefs {
     pub lang: String,
     /// Column names the Processes page hides.
     pub hidden_columns: Vec<String>,
+    /// Quarantined data folder name whose notice the user dismissed.
+    pub dismissed_quarantined: Option<String>,
 }
 
 pub fn path() -> Option<PathBuf> {
@@ -55,6 +57,7 @@ mod tests {
             theme: "dark".into(),
             lang: "vi".into(),
             hidden_columns: vec!["pid".into()],
+            dismissed_quarantined: Some("SysVane.old-1".into()),
         };
         prefs.save(&file).unwrap();
         prefs.save(&file).unwrap();

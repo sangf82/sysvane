@@ -75,14 +75,15 @@ fn make_low_battery_slider(
     cx.new(|cx| {
         HeldSlider::new(
             store,
-            SliderSpec {
-                page: PageId::Settings,
-                device: DeviceId::Core,
-                control: ControlId::BatteryLowThreshold,
-                label: "Low battery warning",
-                min: 1,
-                max: 50,
-            },
+            SliderSpec::new(
+                PageId::Settings,
+                DeviceId::Core,
+                ControlId::BatteryLowThreshold,
+                "Low battery warning",
+                1,
+                50,
+            )
+            .unit("%"),
             |s| match control(s, &DeviceId::Core, &ControlId::BatteryLowThreshold) {
                 Some(ControlValue::Int(v)) => Some(*v),
                 _ => None,
@@ -97,14 +98,14 @@ fn make_fake_slider(store: Entity<Store>, window: &mut Window, cx: &mut App) -> 
     cx.new(|cx| {
         HeldSlider::new(
             store,
-            SliderSpec {
-                page: PageId::Settings,
-                device: DeviceId::Fake,
-                control: ControlId::Level,
-                label: "Level",
-                min: 0,
-                max: 100,
-            },
+            SliderSpec::new(
+                PageId::Settings,
+                DeviceId::Fake,
+                ControlId::Level,
+                "Level",
+                0,
+                100,
+            ),
             |s| match control(s, &DeviceId::Fake, &ControlId::Level) {
                 Some(ControlValue::Int(v)) => Some(*v),
                 _ => None,

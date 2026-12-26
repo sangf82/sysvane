@@ -106,7 +106,19 @@ pub fn apply(scheme: Scheme, window: &mut Window, cx: &mut App) {
         // The selected nav item: `--sel` in styles.css.
         t.colors.secondary_active = Hsla::from(rgb(PRIMARY)).opacity(0.16);
         t.colors.primary = rgb(PRIMARY).into();
+        t.colors.primary_hover = rgb(PRIMARY_DEEP).into();
+        t.colors.primary_active = rgb(PRIMARY_DEEP).into();
         t.colors.primary_foreground = rgb(0x171717).into();
+        // `gpui-component` reads component-specific tokens for Button::primary, Slider and TabBar.
+        t.colors.button_primary = rgb(PRIMARY).into();
+        t.colors.button_primary_hover = rgb(PRIMARY_DEEP).into();
+        t.colors.button_primary_active = rgb(PRIMARY_DEEP).into();
+        t.colors.button_primary_foreground = rgb(0x171717).into();
+        t.colors.slider_bar = rgb(PRIMARY).into();
+        t.colors.slider_thumb = c(0xffffff, 0xfafafa);
+        t.colors.tab_active = Hsla::from(rgb(PRIMARY)).opacity(0.16);
+        t.colors.tab_active_foreground = c(0x171717, 0xffffff);
+        t.colors.tab_foreground = c(0x707070, 0x9a9a9a);
         t.colors.warning = rgb(WARN).into();
         t.colors.danger = rgb(HOT).into();
         t.radius = px(6.);

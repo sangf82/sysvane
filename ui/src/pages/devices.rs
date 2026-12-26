@@ -365,14 +365,14 @@ impl Devices {
                     cx.new(|cx| {
                         HeldSlider::new(
                             store,
-                            SliderSpec {
-                                page: PageId::Devices,
-                                device: dev.clone(),
-                                control: ControlId::Level,
-                                label: "Level",
-                                min: 0,
-                                max: 100,
-                            },
+                            SliderSpec::new(
+                                PageId::Devices,
+                                dev.clone(),
+                                ControlId::Level,
+                                "Level",
+                                0,
+                                100,
+                            ),
                             move |s| {
                                 s.devices
                                     .iter()
@@ -401,14 +401,14 @@ impl Devices {
                     cx.new(|cx| {
                         HeldSlider::new(
                             store,
-                            SliderSpec {
-                                page: PageId::Devices,
-                                device: dev.clone(),
-                                control: ControlId::Brightness,
-                                label: "Brightness",
-                                min: 0,
-                                max: 100,
-                            },
+                            SliderSpec::new(
+                                PageId::Devices,
+                                dev.clone(),
+                                ControlId::Brightness,
+                                "Brightness",
+                                0,
+                                100,
+                            ),
                             move |s| {
                                 s.devices
                                     .iter()
@@ -441,22 +441,25 @@ impl Devices {
                         }
                         let key = (d.id.clone(), cid.clone());
                         live.insert(key.clone());
-                        let label = known_label(&extra.label).unwrap_or("Setting");
+                        let label: SharedString = known_label(&extra.label)
+                            .map_or_else(|| extra.label.clone(), str::to_owned)
+                            .into();
+                        let step = extra.step.unwrap_or(1);
+                        let unit = extra.unit.clone();
                         self.controls.entry(key).or_insert_with(|| {
                             let store = self.store.clone();
                             let dev = d.id.clone();
                             let cid_read = cid.clone();
+                            let mut spec =
+                                SliderSpec::new(PageId::Devices, dev.clone(), cid, label, min, max)
+                                    .step(step);
+                            if let Some(u) = unit {
+                                spec = spec.unit(u);
+                            }
                             cx.new(|cx| {
                                 HeldSlider::new(
                                     store,
-                                    SliderSpec {
-                                        page: PageId::Devices,
-                                        device: dev.clone(),
-                                        control: cid,
-                                        label,
-                                        min,
-                                        max,
-                                    },
+                                    spec,
                                     move |s| {
                                         s.devices
                                             .iter()
@@ -476,7 +479,9 @@ impl Devices {
                         }
                         let key = (d.id.clone(), cid.clone());
                         live.insert(key.clone());
-                        let label = known_label(&extra.label).unwrap_or("Setting");
+                        let label: SharedString = known_label(&extra.label)
+                            .map_or_else(|| extra.label.clone(), str::to_owned)
+                            .into();
                         self.controls.entry(key).or_insert_with(|| {
                             let store = self.store.clone();
                             let dev = d.id.clone();
@@ -627,29 +632,7 @@ impl Devices {
         match extra.kind {
             ExtraKind::Range | ExtraKind::Toggle => {
                 let view = self.controls.get(&key)?.clone();
-                let show_raw_heading = known_label(&extra.label).is_none();
-                let unit_hint = extra.unit.clone().filter(|u| !u.is_empty());
-                Some(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap_1()
-                        .when(show_raw_heading || unit_hint.is_some(), |el| {
-                            el.child(row(
-                                muted(
-                                    if show_raw_heading {
-                                        display_label
-                                    } else {
-                                        String::new()
-                                    },
-                                    cx,
-                                ),
-                                muted(unit_hint.unwrap_or_default(), cx),
-                            ))
-                        })
-                        .child(view)
-                        .into_any_element(),
-                )
+                Some(view.into_any_element())
             }
             ExtraKind::List => {
                 if extra.choices.is_empty() {
