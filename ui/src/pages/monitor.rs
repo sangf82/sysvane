@@ -1075,6 +1075,9 @@ impl Render for MonitorPage {
                         .child(
                             Button::new(SharedString::from(format!("monitor-pick-{idx}")))
                                 .ghost()
+                                .h_auto()
+                                .py_1p5()
+                                .px_2()
                                 .selected(active)
                                 .accessibility_label(selected_aria(&short_owned, active))
                                 .on_click(cx.listener(move |this, _, window, cx| {
