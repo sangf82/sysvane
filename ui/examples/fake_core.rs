@@ -1,14 +1,15 @@
 //! A stand-in core for UI work: serves made-up snapshots on the data pipe. Reads no hardware.
 //! `cargo run -p sysvane-gpui --example fake_core [-- --protocol 999] [--no-admin] [--delay-ms N]`
-//! Commands it receives are printed and applied in memory; nothing touches real devices.
+//! Commands it receives are printed and applied sequentially in memory; nothing touches real devices.
 //! It refuses to start while a real core owns the pipe.
 //! It has no window: redirect its output to read the commands, and stop it by its process.
 #![windows_subsystem = "windows"]
 
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::{BufRead, BufReader, Write};
 use std::os::windows::io::FromRawHandle;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 use sysvane_wire::*;
 use windows_sys::Win32::Foundation::{ERROR_PIPE_CONNECTED, GetLastError, INVALID_HANDLE_VALUE};
@@ -20,7 +21,10 @@ use windows_sys::Win32::System::Pipes::{
     PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
 };
 
-#[derive(Clone)]
+const VCP_VOLUME: u8 = 0x62;
+const VCP_SHARPNESS: u8 = 0x87;
+const VCP_DISPLAY_MODE: u8 = 0xdc;
+
 struct FakeState {
     // RGB
     rgb_on: bool,
@@ -29,30 +33,15 @@ struct FakeState {
     rgb_profile: String,
     rgb_busy_until: Option<Instant>,
     rgb_devices: Vec<RgbDevice>,
-    // Fans
-    fan_mode: FanMode,
-    fan_manual_duty: u8,
+    // Fans (controller 1 is chassis-only writable; controller 0 has read-only + pump)
+    hub_fan_mode: FanMode,
+    hub_fan_duty: [u8; 2],
     // Monitor 0
-    mon0_brightness: i64,
-    mon0_contrast: i64,
-    mon0_preset: i64,
-    mon0_r: i64,
-    mon0_g: i64,
-    mon0_b: i64,
-    mon0_gpu_b: i64,
-    mon0_gpu_c: i64,
-    mon0_gpu_gamma: i64,
-    mon0_gpu_r: i64,
-    mon0_gpu_g: i64,
-    mon0_gpu_bl: i64,
+    mon0_nums: HashMap<ControlId, i64>,
     mon0_mode: String,
     mon0_prev_mode: String,
-    mon0_orientation: i64,
+    mon0_prev_orientation: i64,
     mon0_keep_until: Option<Instant>,
-    mon0_volume: i64,
-    mon0_sharpness: i64,
-    mon0_pic_mode: i64,
-    mon0_profile: String,
     mon0_profiles: Vec<String>,
     // LCD
     lcd_on: bool,
@@ -66,6 +55,24 @@ struct FakeState {
 
 impl Default for FakeState {
     fn default() -> Self {
+        let mon0_nums = HashMap::from([
+            (ControlId::Brightness, 72),
+            (ControlId::Contrast, 50),
+            (ControlId::ColorPreset, 1),
+            (ControlId::RedGain, 95),
+            (ControlId::GreenGain, 98),
+            (ControlId::BlueGain, 100),
+            (ControlId::GpuBrightness, 50),
+            (ControlId::GpuContrast, 50),
+            (ControlId::GpuGamma, 50),
+            (ControlId::GpuRed, 100),
+            (ControlId::GpuGreen, 100),
+            (ControlId::GpuBlue, 100),
+            (ControlId::Orientation, 0),
+            (ControlId::Vcp(VCP_VOLUME), 35),
+            (ControlId::Vcp(VCP_SHARPNESS), 60),
+            (ControlId::Vcp(VCP_DISPLAY_MODE), 0),
+        ]);
         Self {
             rgb_on: true,
             rgb_scope: "all".into(),
@@ -104,28 +111,13 @@ impl Default for FakeState {
                     zones: vec![],
                 },
             ],
-            fan_mode: FanMode::Bios,
-            fan_manual_duty: 55,
-            mon0_brightness: 72,
-            mon0_contrast: 50,
-            mon0_preset: 1,
-            mon0_r: 95,
-            mon0_g: 98,
-            mon0_b: 100,
-            mon0_gpu_b: 50,
-            mon0_gpu_c: 50,
-            mon0_gpu_gamma: 50,
-            mon0_gpu_r: 100,
-            mon0_gpu_g: 100,
-            mon0_gpu_bl: 100,
+            hub_fan_mode: FanMode::Bios,
+            hub_fan_duty: [55, 60],
+            mon0_nums,
             mon0_mode: "2560x1440@165".into(),
             mon0_prev_mode: "2560x1440@165".into(),
-            mon0_orientation: 0,
+            mon0_prev_orientation: 0,
             mon0_keep_until: None,
-            mon0_volume: 35,
-            mon0_sharpness: 60,
-            mon0_pic_mode: 0,
-            mon0_profile: "Day".into(),
             mon0_profiles: vec!["Day".into(), "Night".into(), "Gaming".into()],
             lcd_on: true,
             lcd_theme: "Emerald".into(),
@@ -157,6 +149,25 @@ impl Default for FakeState {
     }
 }
 
+fn ctl(id: ControlId, value: ControlValue) -> Control {
+    Control { id, value }
+}
+
+fn start_trial(st: &mut FakeState) {
+    if st.mon0_keep_until.is_none() {
+        st.mon0_prev_mode = st.mon0_mode.clone();
+        st.mon0_prev_orientation = *st.mon0_nums.get(&ControlId::Orientation).unwrap_or(&0);
+    }
+    st.mon0_keep_until = Some(Instant::now() + Duration::from_secs(15));
+}
+
+fn revert_trial(st: &mut FakeState) {
+    st.mon0_mode = st.mon0_prev_mode.clone();
+    st.mon0_nums
+        .insert(ControlId::Orientation, st.mon0_prev_orientation);
+    st.mon0_keep_until = None;
+}
+
 fn apply_command(state: &Arc<Mutex<FakeState>>, cmd: Command) {
     let mut s = state.lock().unwrap();
     match (cmd.device, cmd.control, cmd.value) {
@@ -184,91 +195,54 @@ fn apply_command(state: &Arc<Mutex<FakeState>>, cmd: Command) {
         (DeviceId::Rgb, ControlId::Scan, ControlValue::Bool(true)) => {
             s.rgb_busy_until = Some(Instant::now() + Duration::from_millis(600));
         }
-        (DeviceId::Fan(0), ControlId::FanMode, ControlValue::Text(v)) => {
-            s.fan_mode = if v == "manual" {
+        (DeviceId::Fan(1), ControlId::FanMode, ControlValue::Text(v)) => {
+            s.hub_fan_mode = if v == "manual" {
                 FanMode::Manual
             } else {
                 FanMode::Bios
             };
         }
-        (DeviceId::Fan(0), ControlId::FanSpeed(3), ControlValue::Int(v)) => {
-            s.fan_manual_duty = v.clamp(25, 100) as u8;
-        }
-        (DeviceId::Monitor(0), ControlId::Brightness, ControlValue::Int(v)) => {
-            s.mon0_brightness = v.clamp(0, 100);
-        }
-        (DeviceId::Monitor(0), ControlId::Contrast, ControlValue::Int(v)) => {
-            s.mon0_contrast = v.clamp(0, 100);
-        }
-        (DeviceId::Monitor(0), ControlId::ColorPreset, ControlValue::Int(v)) => {
-            s.mon0_preset = v;
-        }
-        (DeviceId::Monitor(0), ControlId::RedGain, ControlValue::Int(v)) => {
-            s.mon0_r = v.clamp(0, 100);
-        }
-        (DeviceId::Monitor(0), ControlId::GreenGain, ControlValue::Int(v)) => {
-            s.mon0_g = v.clamp(0, 100);
-        }
-        (DeviceId::Monitor(0), ControlId::BlueGain, ControlValue::Int(v)) => {
-            s.mon0_b = v.clamp(0, 100);
-        }
-        (DeviceId::Monitor(0), ControlId::GpuBrightness, ControlValue::Int(v)) => {
-            s.mon0_gpu_b = v.clamp(0, 100);
-        }
-        (DeviceId::Monitor(0), ControlId::GpuContrast, ControlValue::Int(v)) => {
-            s.mon0_gpu_c = v.clamp(0, 100);
-        }
-        (DeviceId::Monitor(0), ControlId::GpuGamma, ControlValue::Int(v)) => {
-            s.mon0_gpu_gamma = v.clamp(0, 100);
-        }
-        (DeviceId::Monitor(0), ControlId::GpuRed, ControlValue::Int(v)) => {
-            s.mon0_gpu_r = v.clamp(0, 100);
-        }
-        (DeviceId::Monitor(0), ControlId::GpuGreen, ControlValue::Int(v)) => {
-            s.mon0_gpu_g = v.clamp(0, 100);
-        }
-        (DeviceId::Monitor(0), ControlId::GpuBlue, ControlValue::Int(v)) => {
-            s.mon0_gpu_bl = v.clamp(0, 100);
+        (DeviceId::Fan(1), ControlId::FanSpeed(idx @ 0..=1), ControlValue::Int(v)) => {
+            s.hub_fan_duty[idx as usize] = v.clamp(25, 100) as u8;
         }
         (DeviceId::Monitor(0), ControlId::GpuReset, ControlValue::Bool(true)) => {
-            s.mon0_gpu_b = 50;
-            s.mon0_gpu_c = 50;
-            s.mon0_gpu_gamma = 50;
-            s.mon0_gpu_r = 100;
-            s.mon0_gpu_g = 100;
-            s.mon0_gpu_bl = 100;
+            for (id, neutral) in [
+                (ControlId::GpuBrightness, 50),
+                (ControlId::GpuContrast, 50),
+                (ControlId::GpuGamma, 50),
+                (ControlId::GpuRed, 100),
+                (ControlId::GpuGreen, 100),
+                (ControlId::GpuBlue, 100),
+            ] {
+                s.mon0_nums.insert(id, neutral);
+            }
         }
         (DeviceId::Monitor(0), ControlId::DisplayMode, ControlValue::Text(v)) => {
-            s.mon0_prev_mode = s.mon0_mode.clone();
+            start_trial(&mut s);
             s.mon0_mode = v;
-            s.mon0_keep_until = Some(Instant::now() + Duration::from_secs(15));
-        }
-        (DeviceId::Monitor(0), ControlId::KeepDisplayMode, ControlValue::Bool(keep)) => {
-            if !keep {
-                s.mon0_mode = s.mon0_prev_mode.clone();
-            }
-            s.mon0_keep_until = None;
         }
         (DeviceId::Monitor(0), ControlId::Orientation, ControlValue::Int(v)) => {
-            s.mon0_orientation = v.clamp(0, 3);
+            start_trial(&mut s);
+            s.mon0_nums.insert(ControlId::Orientation, v.clamp(0, 3));
         }
-        (DeviceId::Monitor(0), ControlId::Vcp(0x62), ControlValue::Int(v)) => {
-            s.mon0_volume = v.clamp(0, 100);
-        }
-        (DeviceId::Monitor(0), ControlId::Vcp(0x10), ControlValue::Int(v)) => {
-            s.mon0_sharpness = v.clamp(0, 100);
-        }
-        (DeviceId::Monitor(0), ControlId::Vcp(0xdc), ControlValue::Int(v)) => {
-            s.mon0_pic_mode = v;
-        }
-        (DeviceId::Monitor(0), ControlId::Profile, ControlValue::Text(v)) => {
-            s.mon0_profile = v;
+        (DeviceId::Monitor(0), ControlId::KeepDisplayMode, ControlValue::Bool(keep)) => {
+            if keep {
+                s.mon0_keep_until = None;
+            } else {
+                revert_trial(&mut s);
+            }
         }
         (DeviceId::Monitor(0), ControlId::SaveProfile, ControlValue::Text(v)) => {
             if !s.mon0_profiles.contains(&v) {
-                s.mon0_profiles.push(v.clone());
+                s.mon0_profiles.push(v);
             }
-            s.mon0_profile = v;
+        }
+        (DeviceId::Monitor(0), id, ControlValue::Int(v)) if s.mon0_nums.contains_key(&id) => {
+            let val = match id {
+                ControlId::ColorPreset | ControlId::Vcp(VCP_DISPLAY_MODE) => v,
+                _ => v.clamp(0, 100),
+            };
+            s.mon0_nums.insert(id, val);
         }
         (DeviceId::Lcd, ControlId::Enable, ControlValue::Bool(v)) => s.lcd_on = v,
         (DeviceId::Lcd, ControlId::Profile, ControlValue::Text(v)) => s.lcd_theme = v,
@@ -412,89 +386,28 @@ fn snapshot(t: u64, st: &mut FakeState) -> Snapshot {
         })
         .collect();
 
-    // Auto-revert expired display-mode trial.
-    let mut mon0_controls = vec![
-        Control {
-            id: ControlId::Brightness,
-            value: ControlValue::Int(st.mon0_brightness),
-        },
-        Control {
-            id: ControlId::Contrast,
-            value: ControlValue::Int(st.mon0_contrast),
-        },
-        Control {
-            id: ControlId::ColorPreset,
-            value: ControlValue::Int(st.mon0_preset),
-        },
-        Control {
-            id: ControlId::RedGain,
-            value: ControlValue::Int(st.mon0_r),
-        },
-        Control {
-            id: ControlId::GreenGain,
-            value: ControlValue::Int(st.mon0_g),
-        },
-        Control {
-            id: ControlId::BlueGain,
-            value: ControlValue::Int(st.mon0_b),
-        },
-        Control {
-            id: ControlId::GpuBrightness,
-            value: ControlValue::Int(st.mon0_gpu_b),
-        },
-        Control {
-            id: ControlId::GpuContrast,
-            value: ControlValue::Int(st.mon0_gpu_c),
-        },
-        Control {
-            id: ControlId::GpuGamma,
-            value: ControlValue::Int(st.mon0_gpu_gamma),
-        },
-        Control {
-            id: ControlId::GpuRed,
-            value: ControlValue::Int(st.mon0_gpu_r),
-        },
-        Control {
-            id: ControlId::GpuGreen,
-            value: ControlValue::Int(st.mon0_gpu_g),
-        },
-        Control {
-            id: ControlId::GpuBlue,
-            value: ControlValue::Int(st.mon0_gpu_bl),
-        },
-        Control {
-            id: ControlId::DisplayMode,
-            value: ControlValue::Text(st.mon0_mode.clone()),
-        },
-        Control {
-            id: ControlId::Orientation,
-            value: ControlValue::Int(st.mon0_orientation),
-        },
-        Control {
-            id: ControlId::Vcp(0x62),
-            value: ControlValue::Int(st.mon0_volume),
-        },
-        Control {
-            id: ControlId::Vcp(0x10),
-            value: ControlValue::Int(st.mon0_sharpness),
-        },
-        Control {
-            id: ControlId::Vcp(0xdc),
-            value: ControlValue::Int(st.mon0_pic_mode),
-        },
-    ];
-    if let Some(until) = st.mon0_keep_until {
+    // Check trial expiry BEFORE building `mon0_controls` so the snapshot never emits a stale mode.
+    let keep_secs = st.mon0_keep_until.and_then(|until| {
         let now = Instant::now();
         if now >= until {
-            st.mon0_mode = st.mon0_prev_mode.clone();
-            st.mon0_keep_until = None;
+            revert_trial(st);
+            None
         } else {
-            let secs = (until - now).as_secs() as i64 + 1;
-            mon0_controls.push(Control {
-                id: ControlId::KeepDisplayMode,
-                value: ControlValue::Int(secs),
-            });
+            Some((until - now).as_secs() as i64 + 1)
         }
+    });
+
+    let mut mon0_controls: Vec<Control> = st
+        .mon0_nums
+        .iter()
+        .map(|(id, &val)| ctl(id.clone(), ControlValue::Int(val)))
+        .collect();
+    mon0_controls.push(ctl(
+        ControlId::DisplayMode,
+        ControlValue::Text(st.mon0_mode.clone()),
+    ));
+    if let Some(secs) = keep_secs {
+        mon0_controls.push(ctl(ControlId::KeepDisplayMode, ControlValue::Int(secs)));
     }
 
     let rgb_busy = st.rgb_busy_until.is_some_and(|u| Instant::now() < u);
@@ -509,32 +422,23 @@ fn snapshot(t: u64, st: &mut FakeState) -> Snapshot {
     rgb.rgb_devices = st.rgb_devices.clone();
     rgb.capabilities = vec![DeviceCapability::Lighting];
     rgb.controls = vec![
-        Control {
-            id: ControlId::Enable,
-            value: ControlValue::Bool(st.rgb_on),
-        },
-        Control {
-            id: ControlId::RgbScope,
-            value: ControlValue::Text(st.rgb_scope.clone()),
-        },
-        Control {
-            id: ControlId::RgbAll,
-            value: ControlValue::Text(st.rgb_all.clone()),
-        },
-        Control {
-            id: ControlId::Profile,
-            value: ControlValue::Text(st.rgb_profile.clone()),
-        },
-        Control {
-            id: ControlId::TakeControl,
-            value: ControlValue::Text("".into()),
-        },
+        ctl(ControlId::Enable, ControlValue::Bool(st.rgb_on)),
+        ctl(
+            ControlId::RgbScope,
+            ControlValue::Text(st.rgb_scope.clone()),
+        ),
+        ctl(ControlId::RgbAll, ControlValue::Text(st.rgb_all.clone())),
+        ctl(
+            ControlId::Profile,
+            ControlValue::Text(st.rgb_profile.clone()),
+        ),
+        ctl(ControlId::TakeControl, ControlValue::Text(String::new())),
     ];
 
-    let mut fan = empty_device(DeviceId::Fan(0), "Nuvoton NCT6799D (fake)");
-    fan.model = Some("ASUS B850M".into());
-    fan.capabilities = vec![DeviceCapability::Fan];
-    fan.fans = vec![
+    let mut fan0 = empty_device(DeviceId::Fan(0), "Nuvoton NCT6799D (fake)");
+    fan0.model = Some("ASUS B850M".into());
+    fan0.capabilities = vec![DeviceCapability::Fan];
+    fan0.fans = vec![
         FanHeader {
             id: 0,
             name: "CPU_FAN".into(),
@@ -578,17 +482,23 @@ fn snapshot(t: u64, st: &mut FakeState) -> Snapshot {
             curve: vec![],
             write_denied_reason: Some("Pump header is read-only (firmware controlled).".into()),
         },
-        FanHeader {
-            id: 3,
-            name: "CHA_FAN_1".into(),
+    ];
+
+    let mut fan1 = empty_device(DeviceId::Fan(1), "Case Fan Hub (fake)");
+    fan1.model = Some("Writable chassis hub".into());
+    fan1.capabilities = vec![DeviceCapability::Fan];
+    fan1.fans = (0..2u8)
+        .map(|i| FanHeader {
+            id: i,
+            name: format!("CHA_FAN_{}", i + 1),
             kind: FanKind::ChassisFan,
-            rpm: Some(900 + u32::from(st.fan_manual_duty) * 8),
-            duty_pct: Some(if st.fan_mode == FanMode::Manual {
-                st.fan_manual_duty
+            rpm: Some(900 + u32::from(st.hub_fan_duty[i as usize]) * 8),
+            duty_pct: Some(if st.hub_fan_mode == FanMode::Manual {
+                st.hub_fan_duty[i as usize]
             } else {
                 44
             }),
-            mode: Some(st.fan_mode),
+            mode: Some(st.hub_fan_mode),
             temp_source: FanTempSource::Motherboard,
             min_duty_pct: 25,
             profile: Some(FanProfile::Silent),
@@ -607,8 +517,8 @@ fn snapshot(t: u64, st: &mut FakeState) -> Snapshot {
                 },
             ],
             write_denied_reason: None,
-        },
-    ];
+        })
+        .collect();
 
     let mut mon0 = empty_device(DeviceId::Monitor(0), "XG27AQDMG · Display 1");
     mon0.capabilities = vec![DeviceCapability::Display];
@@ -623,21 +533,23 @@ fn snapshot(t: u64, st: &mut FakeState) -> Snapshot {
     ];
     mon0.presets = vec![1, 2, 5, 6, 8, 11];
     mon0.extras = vec![
-        Extra::vcp(0x10, "sharpness", ExtraKind::Range, vec![]),
-        Extra::vcp(0xdc, "display_mode", ExtraKind::List, vec![0, 1, 3, 5]),
+        Extra::vcp(VCP_SHARPNESS, "sharpness", ExtraKind::Range, vec![]),
+        Extra::vcp(
+            VCP_DISPLAY_MODE,
+            "display_mode",
+            ExtraKind::List,
+            vec![0, 1, 3, 5],
+        ),
     ];
 
     let mut mon1 = empty_device(DeviceId::Monitor(1), "AL258Q · Display 2");
     mon1.capabilities = vec![DeviceCapability::Display];
     mon1.controls = vec![
-        Control {
-            id: ControlId::Brightness,
-            value: ControlValue::Int(60),
-        },
-        Control {
-            id: ControlId::DisplayMode,
-            value: ControlValue::Text("1920x1080@144".into()),
-        },
+        ctl(ControlId::Brightness, ControlValue::Int(60)),
+        ctl(
+            ControlId::DisplayMode,
+            ControlValue::Text("1920x1080@144".into()),
+        ),
     ];
     mon1.modes = vec!["1920x1080@144".into(), "1920x1080@60".into()];
 
@@ -647,29 +559,17 @@ fn snapshot(t: u64, st: &mut FakeState) -> Snapshot {
     lcd.profiles = st.lcd_themes.clone();
     lcd.cards = st.lcd_cards.clone();
     lcd.controls = vec![
-        Control {
-            id: ControlId::Enable,
-            value: ControlValue::Bool(st.lcd_on),
-        },
-        Control {
-            id: ControlId::Profile,
-            value: ControlValue::Text(st.lcd_theme.clone()),
-        },
-        Control {
-            id: ControlId::Brightness,
-            value: ControlValue::Int(st.lcd_brightness),
-        },
-        Control {
-            id: ControlId::Carousel,
-            value: ControlValue::Int(st.lcd_carousel),
-        },
-        Control {
-            id: ControlId::CarouselThemes,
-            value: ControlValue::Text(st.lcd_carousel_themes.clone()),
-        },
+        ctl(ControlId::Enable, ControlValue::Bool(st.lcd_on)),
+        ctl(ControlId::Profile, ControlValue::Text(st.lcd_theme.clone())),
+        ctl(ControlId::Brightness, ControlValue::Int(st.lcd_brightness)),
+        ctl(ControlId::Carousel, ControlValue::Int(st.lcd_carousel)),
+        ctl(
+            ControlId::CarouselThemes,
+            ControlValue::Text(st.lcd_carousel_themes.clone()),
+        ),
     ];
 
-    s.devices = vec![rgb, fan, mon0, mon1, lcd];
+    s.devices = vec![rgb, fan0, fan1, mon0, mon1, lcd];
 
     // Charging, disconnected, and one the driver cannot read.
     let battery = |id: &str, name: &str, kind, status, percent, charging| BatteryDevice {
@@ -756,27 +656,29 @@ fn main() {
         .and_then(|i| args.get(i + 1)?.parse().ok())
         .unwrap_or(0);
     let state = Arc::new(Mutex::new(FakeState::default()));
-    let cmd_state = Arc::clone(&state);
+    // Single sequential worker thread so `--delay-ms` preserves command order like the real core.
+    let (cmd_tx, cmd_rx) = mpsc::channel::<Command>();
+    let worker_state = Arc::clone(&state);
+    std::thread::spawn(move || {
+        for cmd in cmd_rx {
+            if delay_ms > 0 {
+                std::thread::sleep(Duration::from_millis(delay_ms));
+            }
+            apply_command(&worker_state, cmd);
+        }
+    });
     let started = Instant::now();
     std::thread::spawn(move || {
         let mut first = FILE_FLAG_FIRST_PIPE_INSTANCE;
         loop {
             if let Some(pipe) = accept(COMMAND_PIPE_NAME, PIPE_ACCESS_INBOUND | first) {
-                let st = Arc::clone(&cmd_state);
+                let tx = cmd_tx.clone();
                 // One thread for each client, as the core does.
                 std::thread::spawn(move || {
                     for line in BufReader::new(pipe).lines().map_while(Result::ok) {
                         println!("command: {line}");
                         if let Ok(cmd) = serde_json::from_str::<Command>(&line) {
-                            if delay_ms > 0 {
-                                let st2 = Arc::clone(&st);
-                                std::thread::spawn(move || {
-                                    std::thread::sleep(Duration::from_millis(delay_ms));
-                                    apply_command(&st2, cmd);
-                                });
-                            } else {
-                                apply_command(&st, cmd);
-                            }
+                            let _ = tx.send(cmd);
                         }
                     }
                 });
