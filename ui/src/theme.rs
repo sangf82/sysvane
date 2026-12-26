@@ -53,9 +53,39 @@ impl Scheme {
 /// Emerald: the primary action, the active state and graph series only.
 pub const PRIMARY: u32 = 0x3ecf8e;
 pub const PRIMARY_DEEP: u32 = 0x24b47e;
+/// Darker emerald for graphic UI elements like light-mode slider bars (>= 3:1 against track).
+pub const SLIDER_LIGHT: u32 = 0x168f61;
+/// Red text tuned for >= 4.5:1 contrast on light and dark backgrounds.
+pub const DANGER_TEXT_LIGHT: u32 = 0xc81e06;
+pub const DANGER_TEXT_DARK: u32 = 0xff6347;
+/// Badge text tuned for >= 4.5:1 contrast on `muted`.
+pub const BADGE_TEXT_LIGHT: u32 = 0x555555;
+pub const BADGE_TEXT_DARK: u32 = 0xa8a8a8;
 /// Yellow and red are for temperature and load warnings only.
 pub const WARN: u32 = 0xffdb13;
 pub const HOT: u32 = 0xff2201;
+
+/// High-contrast danger text color for the current theme.
+pub fn danger_text(cx: &App) -> Hsla {
+    use gpui_kit::component::ActiveTheme;
+    rgb(if cx.theme().mode.is_dark() {
+        DANGER_TEXT_DARK
+    } else {
+        DANGER_TEXT_LIGHT
+    })
+    .into()
+}
+
+/// High-contrast badge text color for the current theme (`muted` background).
+pub fn badge_text(cx: &App) -> Hsla {
+    use gpui_kit::component::ActiveTheme;
+    rgb(if cx.theme().mode.is_dark() {
+        BADGE_TEXT_DARK
+    } else {
+        BADGE_TEXT_LIGHT
+    })
+    .into()
+}
 
 /// Meter colour by load, or by temperature with `warm` 75 and `hot` 90.
 pub fn heat(v: f64, warm: f64, hot: f64) -> Hsla {
@@ -106,7 +136,19 @@ pub fn apply(scheme: Scheme, window: &mut Window, cx: &mut App) {
         // The selected nav item: `--sel` in styles.css.
         t.colors.secondary_active = Hsla::from(rgb(PRIMARY)).opacity(0.16);
         t.colors.primary = rgb(PRIMARY).into();
+        t.colors.primary_hover = rgb(PRIMARY_DEEP).into();
+        t.colors.primary_active = rgb(PRIMARY_DEEP).into();
         t.colors.primary_foreground = rgb(0x171717).into();
+        // `gpui-component` reads component-specific tokens for Button::primary, Slider and TabBar.
+        t.colors.button_primary = rgb(PRIMARY).into();
+        t.colors.button_primary_hover = rgb(PRIMARY_DEEP).into();
+        t.colors.button_primary_active = rgb(PRIMARY_DEEP).into();
+        t.colors.button_primary_foreground = rgb(0x171717).into();
+        t.colors.slider_bar = rgb(if dark { PRIMARY } else { SLIDER_LIGHT }).into();
+        t.colors.slider_thumb = c(0xffffff, 0xfafafa);
+        t.colors.tab_active = Hsla::from(rgb(PRIMARY)).opacity(0.16);
+        t.colors.tab_active_foreground = c(0x171717, 0xffffff);
+        t.colors.tab_foreground = c(0x707070, 0x9a9a9a);
         t.colors.warning = rgb(WARN).into();
         t.colors.danger = rgb(HOT).into();
         t.radius = px(6.);
@@ -137,5 +179,52 @@ fn title_bar(window: &Window, dark: bool) {
             (&raw const value).cast(),
             size_of::<i32>() as u32,
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        BADGE_TEXT_DARK, BADGE_TEXT_LIGHT, DANGER_TEXT_DARK, DANGER_TEXT_LIGHT, PRIMARY,
+        PRIMARY_DEEP, SLIDER_LIGHT,
+    };
+
+    fn channel(c: u32, shift: u32) -> f64 {
+        let s = ((c >> shift) & 0xff) as f64 / 255.0;
+        if s <= 0.03928 {
+            s / 12.92
+        } else {
+            ((s + 0.055) / 1.055).powf(2.4)
+        }
+    }
+
+    fn luminance(c: u32) -> f64 {
+        0.2126 * channel(c, 16) + 0.7152 * channel(c, 8) + 0.0722 * channel(c, 0)
+    }
+
+    fn contrast(a: u32, b: u32) -> f64 {
+        let (hi, lo) = if luminance(a) >= luminance(b) {
+            (luminance(a), luminance(b))
+        } else {
+            (luminance(b), luminance(a))
+        };
+        (hi + 0.05) / (lo + 0.05)
+    }
+
+    #[test]
+    fn contrast_meets_wcag_for_controls_and_text() {
+        // Graphic controls >= 3:1 against both background and muted track.
+        assert!(contrast(SLIDER_LIGHT, 0xffffff) >= 3.0);
+        assert!(contrast(SLIDER_LIGHT, 0xededed) >= 3.0);
+        assert!(contrast(PRIMARY, 0x1c1c1c) >= 3.0);
+        assert!(contrast(PRIMARY, 0x2a2a2a) >= 3.0);
+
+        // Text >= 4.5:1.
+        assert!(contrast(0x171717, PRIMARY) >= 4.5);
+        assert!(contrast(0x171717, PRIMARY_DEEP) >= 4.5);
+        assert!(contrast(DANGER_TEXT_LIGHT, 0xffffff) >= 4.5);
+        assert!(contrast(DANGER_TEXT_DARK, 0x1c1c1c) >= 4.5);
+        assert!(contrast(BADGE_TEXT_LIGHT, 0xededed) >= 4.5);
+        assert!(contrast(BADGE_TEXT_DARK, 0x2a2a2a) >= 4.5);
     }
 }

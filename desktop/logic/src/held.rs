@@ -38,6 +38,13 @@ impl Held {
         current
     }
 
+    /// Drops any dragged or pending value and advances the gesture counter so late replies
+    /// to earlier gestures cannot clear a newer value.
+    pub fn cancel(&mut self) {
+        self.gesture += 1;
+        (self.value, self.sent) = (None, None);
+    }
+
     /// The value to show, given what the latest snapshot says.
     pub fn shown(&mut self, device: i64, now: Duration) -> i64 {
         if let (Some(value), Some(sent)) = (self.value, self.sent)
@@ -81,5 +88,18 @@ mod tests {
         assert_eq!(held.shown(10, at(2)), 60);
         assert!(held.answered(second, false));
         assert_eq!(held.shown(10, at(2)), 10);
+    }
+
+    #[test]
+    fn cancel_advances_gesture_so_late_reply_cannot_clear_new_value() {
+        let at = Duration::from_secs;
+        let mut held = Held::default();
+        let old = held.release(40, at(0));
+        held.cancel();
+        assert_eq!(held.shown(10, at(1)), 10);
+        let next = held.release(70, at(2));
+        assert!(next > old);
+        assert!(!held.answered(old, false));
+        assert_eq!(held.shown(10, at(3)), 70);
     }
 }

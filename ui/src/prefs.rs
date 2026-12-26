@@ -16,6 +16,8 @@ pub struct Prefs {
     pub lang: String,
     /// Column names the Processes page hides. `None` means unset (use defaults); `Some([])` means show all.
     pub hidden_columns: Option<Vec<String>>,
+    /// Quarantined data folder name whose notice the user dismissed.
+    pub dismissed_quarantined: Option<String>,
 }
 
 pub fn path() -> Option<PathBuf> {
@@ -61,10 +63,15 @@ impl Prefs {
                 .map(|x| x.as_str().map(String::from))
                 .collect::<Option<Vec<String>>>()
         });
+        let dismissed_quarantined = map
+            .get("dismissed_quarantined")
+            .and_then(|v| v.as_str())
+            .map(String::from);
         Self {
             theme,
             lang,
             hidden_columns,
+            dismissed_quarantined,
         }
     }
 
@@ -97,6 +104,7 @@ mod tests {
             theme: "dark".into(),
             lang: "vi".into(),
             hidden_columns: Some(vec!["pid".into()]),
+            dismissed_quarantined: Some("SysVane.old-1".into()),
         };
         prefs.save(&file).unwrap();
         prefs.save(&file).unwrap();
@@ -130,6 +138,17 @@ mod tests {
             assert_eq!(loaded.lang, "vi");
             assert_eq!(loaded.hidden_columns, None);
         }
+        // A malformed dismissed_quarantined keeps theme, lang and hidden_columns intact.
+        std::fs::write(
+            &file,
+            br#"{"theme":"dark","lang":"vi","hidden_columns":["pid"],"dismissed_quarantined":5}"#,
+        )
+        .unwrap();
+        let loaded = Prefs::load(&file);
+        assert_eq!(loaded.theme, "dark");
+        assert_eq!(loaded.lang, "vi");
+        assert_eq!(loaded.hidden_columns, Some(vec!["pid".into()]));
+        assert_eq!(loaded.dismissed_quarantined, None);
         std::fs::write(&file, b"{\"theme\":").unwrap();
         assert_eq!(Prefs::load(&file), Prefs::default());
         std::fs::remove_dir_all(dir).unwrap();

@@ -75,6 +75,15 @@ pub fn t(en: &'static str) -> &'static str {
     }
 }
 
+/// Like `t`, for labels that may come from a device descriptor at run time.
+pub fn t_str(en: &str) -> &str {
+    if VIETNAMESE.load(Ordering::Relaxed) {
+        vi(en).unwrap_or(en)
+    } else {
+        en
+    }
+}
+
 /// `t` with `{name}` placeholders filled in.
 pub fn tf(en: &'static str, values: &[(&str, &str)]) -> String {
     fill(t(en), values)

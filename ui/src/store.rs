@@ -69,6 +69,8 @@ pub struct Store {
     pub lang: Lang,
     /// Columns the Processes page hides. Change them with `set_hidden_columns`.
     pub hidden_columns: Vec<String>,
+    /// Quarantined data folder name whose notice the user dismissed (persisted across runs).
+    pub dismissed_quarantined: Option<String>,
     /// Where the preferences are kept; `None` keeps nothing.
     prefs: Option<PathBuf>,
     commands: Option<Commands>,
@@ -158,12 +160,19 @@ impl Store {
         cx.notify();
     }
 
+    pub fn set_dismissed_quarantined(&mut self, name: Option<String>, cx: &mut Context<Self>) {
+        self.dismissed_quarantined = name;
+        self.save();
+        cx.notify();
+    }
+
     fn save(&self) {
         if let Some(path) = &self.prefs {
             let prefs = Prefs {
                 theme: self.scheme.name().into(),
                 lang: self.lang.name().into(),
                 hidden_columns: Some(self.hidden_columns.clone()),
+                dismissed_quarantined: self.dismissed_quarantined.clone(),
             };
             // Losing a preference is not worth a message.
             let _ = prefs.save(path);
@@ -219,6 +228,7 @@ pub fn start(
     scheme: Scheme,
     lang: Lang,
     hidden_columns: Vec<String>,
+    dismissed_quarantined: Option<String>,
     prefs: Option<PathBuf>,
     cx: &mut App,
 ) -> Entity<Store> {
@@ -227,6 +237,7 @@ pub fn start(
         scheme,
         lang,
         hidden_columns,
+        dismissed_quarantined,
         prefs,
         commands: Some(Commands::start(COMMAND_PIPE_NAME)),
         ..Store::default()
