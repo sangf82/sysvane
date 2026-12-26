@@ -34,7 +34,28 @@ From `AsusFanControlService`'s log: the chip is an NCT6701D; five fans (CPU, Cha
 
 ### 1b. Reading speeds through PawnIO (2026-12-26, written and tested with a fake chip; not yet run here)
 
-`LpcIO.bin` from the official `namazso/PawnIO.Modules` release 0.2.12 (LGPL-2.1), SHA-256 `b3896a1cab0d808fca31fe2ebcae045d59dac690da87b17c858bb8da357eb45e`, is in `core/assets/pawnio/`. It lets its caller write any Super I/O register, so `core/src/modules/fan/lpc.rs` holds the write allow-list. NCT6701D (chip id 0xD806 per LibreHardwareMonitor c1b6a53): monitor at logical device 0x0B, base 0x290, index 0x295, data 0x296, bank register 0x4E. SysVane does not unlock or enable the monitor. `tools/fan-probe.ps1` is the one-off real read, with ASUS's service paused; four bytes all 0x00 or all 0xFF count as unreadable.
+`LpcIO.bin` from the official `namazso/PawnIO.Modules` release 0.2.12 (LGPL-2.1), SHA-256 `b3896a1cab0d808fca31fe2ebcae045d59dac690da87b17c858bb8da357eb45e`, is in `core/assets/pawnio/`. It lets its caller write any Super I/O register, so `core/src/modules/fan/lpc.rs` holds the write allow-list. NCT6701D (chip id 0xD806 per LibreHardwareMonitor c1b6a53): monitor at logical device 0x0B, base 0x290, index 0x295, data 0x296, bank register 0x4E. The driver does not unlock or enable the monitor. `tools/fan-probe.ps1` is the one-off real read, with ASUS's service paused; four bytes all 0x00 or all 0xFF count as unreadable.
+
+### 1c. First PawnIO read on this PC (2026-12-26 13:56): the monitor is locked
+
+`tools/fan-probe.ps1` at `b0ea552`, BIOS 0327, AsusFanControlService paused for 0.8 s:
+
+| Register | Value |
+|---|---|
+| chip id (0x20) | 0xD806 |
+| monitor enable (LDN 0x0B, 0x30) | 0x03 (on) |
+| base (0x60, read twice) | 0x0290 |
+| CR 0x64 (read twice) | 0x0A00 |
+| CR 0x28 | 0x10: hardware-monitor I/O space locked |
+
+No fan register was read. To read, bit 4 of CR 0x28 has to be cleared:
+
+- Linux `nct6775` (GPL-2.0, facts only), `nct6791_enable_io_mapping`: if bit 4 is set, writes the value without it, and leaves it so.
+- LibreHardwareMonitor (MPL-2.0, facts only), `NuvotonDisableIOSpaceLock`, used for NCT6701D too: the same, also left open.
+- This board's ACPI `RHWM` opens it and then restores it.
+- The 0x0A00 address at CR 0x64 is not a way round: `LpcIO.bin` opens ports only for the addresses at CR 0x60 and 0x62.
+
+`tools/fan-probe.ps1 -Unlock` does what `RHWM` does: clear the bit, read, write the old value back, each checked by reading. Only the probe (a test build) can; the driver cannot. A probe that is killed while the chip is open leaves bit 4 clear, expected until the machine is powered off (not verified). Not yet run here.
 
 ## 2. PawnIO state
 

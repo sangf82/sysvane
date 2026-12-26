@@ -9,8 +9,9 @@
 //!
 //! Access sequence and register numbers are hardware facts from LibreHardwareMonitor c1b6a53
 //! (`LpcIO.cs`, `Nct677X.cs`, `RawSuperIoRegister.cs`, MPL-2.0) and this board's ACPI `RHWM`;
-//! no code was copied. LibreHardwareMonitor also unlocks and enables the monitor if it has to;
-//! SysVane does not, and reports it instead.
+//! no code was copied. LibreHardwareMonitor also unlocks and enables the monitor if it has to; the
+//! driver does neither and reports it instead. Only the one-off probe (`probe`, a test build) can
+//! open the I/O space lock, and it puts CR 0x28 back as it was.
 
 use super::backend::FanMode;
 use crate::sensors::cputemp::PawnIo;
@@ -46,6 +47,19 @@ const HWM_DEVICE: u64 = 0x0B;
 const CHIP_NCT6701D: u16 = 0xD806;
 /// CR 0x28: the monitor's I/O space is locked.
 const IO_LOCK: u8 = 0x10;
+const LOCK_REGISTER: u64 = 0x28;
+
+/// CR 0x28 as it was read while locked: the only value the probe can put back.
+#[cfg(test)]
+#[derive(Clone, Copy)]
+struct Locked(u8);
+
+#[cfg(test)]
+impl Locked {
+    fn new(value: u8) -> Option<Self> {
+        (value & IO_LOCK != 0).then_some(Self(value))
+    }
+}
 
 /// Channel, tachometer (13 bits, high then low), duty out of 255, mode; `bank << 8 | index`.
 const FANS: [(u8, u16, u16, u16); 5] = [
@@ -110,6 +124,12 @@ enum Write {
     Index(u8),
     /// The data port is only ever written right after the index port is set to the bank register.
     Bank(u8),
+    /// CR 0x28 with the I/O space lock bit cleared and every other bit as it was.
+    #[cfg(test)]
+    Unlock(Locked),
+    /// CR 0x28 exactly as it was.
+    #[cfg(test)]
+    Relock(Locked),
 }
 
 fn call<P: Port>(
@@ -140,6 +160,10 @@ fn write<P: Port>(port: &mut P, what: Write) -> Result<(), ChipError> {
             out(PIO_OUT, [INDEX_PORT, BANK_SELECT.into()])?;
             out(PIO_OUT, [DATA_PORT, bank.into()])
         }
+        #[cfg(test)]
+        Write::Unlock(Locked(was)) => out(CONFIG_OUT, [LOCK_REGISTER, (was & !IO_LOCK).into()]),
+        #[cfg(test)]
+        Write::Relock(Locked(was)) => out(CONFIG_OUT, [LOCK_REGISTER, was.into()]),
     }
 }
 
@@ -157,13 +181,28 @@ pub struct Lpc<P> {
 impl<P: Port> Lpc<P> {
     /// Checks the chip is the one this board has, unlocked, enabled and where expected. Every
     /// configuration value is read into `seen` before any of them is judged.
-    pub fn open(mut port: P, quiet: fn() -> bool, seen: &mut Config) -> Result<Self, ChipError> {
+    pub fn open(port: P, quiet: fn() -> bool, seen: &mut Config) -> Result<Self, ChipError> {
+        Self::open_with(port, quiet, seen, |_, _| {
+            Err(ChipError::Failed(
+                "The fan chip's monitor is locked".to_owned(),
+            ))
+        })
+    }
+
+    /// `locked` is asked what to do with a locked monitor: in configuration mode, after every other
+    /// check has passed, with CR 0x28 as read.
+    fn open_with(
+        mut port: P,
+        quiet: fn() -> bool,
+        seen: &mut Config,
+        locked: impl FnOnce(&mut P, u8) -> Result<(), ChipError>,
+    ) -> Result<Self, ChipError> {
         if !quiet() {
             return Err(ChipError::Busy);
         }
         call(&mut port, SELECT_SLOT, &[0], &mut [])?;
-        let checked =
-            write(&mut port, Write::EnterConfig).and_then(|()| Self::check(&mut port, seen));
+        let checked = write(&mut port, Write::EnterConfig)
+            .and_then(|()| Self::check(&mut port, seen, locked));
         // Leave configuration mode whatever happened, also after a half-sent entry.
         let left = write(&mut port, Write::ExitConfig);
         checked?;
@@ -171,14 +210,18 @@ impl<P: Port> Lpc<P> {
         Ok(Self { port })
     }
 
-    fn check(port: &mut P, seen: &mut Config) -> Result<(), ChipError> {
+    fn check(
+        port: &mut P,
+        seen: &mut Config,
+        locked: impl FnOnce(&mut P, u8) -> Result<(), ChipError>,
+    ) -> Result<(), ChipError> {
         let fail = |why: String| Err(ChipError::Failed(why));
         let id = read(port, CONFIG_IN_WORD, 0x20)?;
         seen.id = Some(id);
         write(port, Write::SelectMonitor)?;
         let enable = read(port, CONFIG_IN, 0x30)?;
         seen.enable = Some(enable);
-        let lock = read(port, CONFIG_IN, 0x28)?;
+        let lock = read(port, CONFIG_IN, LOCK_REGISTER)?;
         seen.lock = Some(lock);
         let base = read(port, CONFIG_IN_WORD, 0x60)?;
         seen.base = Some(base);
@@ -199,13 +242,13 @@ impl<P: Port> Lpc<P> {
         if enable & 1 == 0 {
             return fail("The fan chip's monitor is switched off".to_owned());
         }
-        if lock as u8 & IO_LOCK != 0 {
-            return fail("The fan chip's monitor is locked".to_owned());
-        }
         if base != HWM_BASE || again != base {
             return fail(format!(
                 "The fan chip's monitor is at {base:#06x}, not {HWM_BASE:#06x}"
             ));
+        }
+        if lock as u8 & IO_LOCK != 0 {
+            locked(port, lock as u8)?;
         }
         // Lets the module reach the monitor's ports.
         call(port, FIND_BARS, &[], &mut [])
@@ -423,12 +466,14 @@ mod tests {
     pub(super) struct Fake {
         pub(super) config: HashMap<u64, u16>,
         pub(super) hwm: HashMap<u16, u8>,
+        /// A value of CR 0x28 the chip does not take.
+        pub(super) refuses: Option<u16>,
         index: u8,
         bank: u8,
         in_config: bool,
         /// Writes of the data port that did not select a bank: a fan setting changed.
-        forbidden: Vec<(u16, u64)>,
-        config_writes: Vec<u64>,
+        pub(super) forbidden: Vec<(u16, u64)>,
+        pub(super) config_writes: Vec<(u64, u64)>,
         port_writes: Vec<(u64, u64)>,
         calls: u32,
     }
@@ -452,6 +497,7 @@ mod tests {
                     (0x64, 0),
                 ]),
                 hwm,
+                refuses: None,
                 index: 0x21,
                 bank: 7,
                 in_config: false,
@@ -473,11 +519,19 @@ mod tests {
                     assert!(self.in_config);
                     out[0] = self.config[&register].into();
                 }
-                (n, &[register, _]) if n == CONFIG_OUT => self.config_writes.push(register),
+                (n, &[register, value]) if n == CONFIG_OUT => {
+                    assert!(self.in_config);
+                    self.config_writes.push((register, value));
+                    if register == LOCK_REGISTER && self.refuses != Some(value as u16) {
+                        self.config.insert(register, value as u16);
+                    }
+                }
                 (n, &[port]) if n == PIO_IN => {
                     out[0] = match port {
                         INDEX_PORT => self.index.into(),
                         DATA_PORT if self.index == BANK_SELECT => self.bank.into(),
+                        // A locked monitor answers nothing.
+                        DATA_PORT if self.config[&LOCK_REGISTER] as u8 & IO_LOCK != 0 => 0xFF,
                         DATA_PORT => {
                             let address = u16::from_be_bytes([self.bank, self.index]);
                             self.hwm[&address].into()
@@ -500,15 +554,15 @@ mod tests {
         }
     }
 
-    fn free() -> bool {
+    pub(super) fn free() -> bool {
         true
     }
 
     thread_local! {
-        static FREE_FOR: Cell<u32> = const { Cell::new(0) };
+        pub(super) static FREE_FOR: Cell<u32> = const { Cell::new(0) };
     }
 
-    fn counted() -> bool {
+    pub(super) fn counted() -> bool {
         FREE_FOR.with(|left| {
             let free = left.get() > 0;
             left.set(left.get().saturating_sub(1));
@@ -535,7 +589,11 @@ mod tests {
         let fake = lpc.port;
         assert_eq!(fake.forbidden, []);
         assert_eq!(fake.hwm, before);
-        assert_eq!(fake.config_writes, [0x07], "only the device select");
+        assert_eq!(
+            fake.config_writes,
+            [(0x07, HWM_DEVICE)],
+            "only the device select"
+        );
         assert_eq!((fake.index, fake.bank, fake.in_config), (0x21, 7, false));
         assert!(fake.port_writes.iter().all(|&(port, value)| match port {
             CONFIG_PORT => value == 0x87 || value == 0xAA,

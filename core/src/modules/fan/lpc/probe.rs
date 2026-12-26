@@ -4,11 +4,16 @@
 //! The script sets `SYSVANE_PROBE_OUT` (the JSON file), `_STOP` (a file that means stop), `_PARENT`
 //! (its process id) and `_SECONDS`. `SYSVANE_PROBE_FAKE` swaps in a fake chip and a service kept in a
 //! file, for the script's self-test.
+//!
+//! With `SYSVANE_PROBE_UNLOCK` (the script's `-Unlock`) a locked monitor is unlocked for the read, as
+//! Linux `nct6791_enable_io_mapping` and LibreHardwareMonitor `NuvotonDisableIOSpaceLock` do, and
+//! CR 0x28 is put back on every way out. Those two leave it open; this board's ACPI `RHWM` restores it.
 
 use super::tests::Fake;
 use super::*;
 use crate::modules::fan::asus::chip_is_free;
 use serde_json::{Value, json};
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::path::PathBuf;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
@@ -58,23 +63,34 @@ struct Slow(Fake, String);
 
 impl Port for Slow {
     fn call(&mut self, name: &CStr, input: &[u64], out: &mut [u64]) -> Result<(), i32> {
-        if name != PIO_IN {
-            return self.0.call(name, input, out);
-        }
+        // The script writes and reads the same file: a line lost to that would be a false FAIL.
         let log = |line: &str| {
             use std::io::Write as _;
-            let file = std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(beside_output("calls.log"));
-            if let Ok(mut file) = file {
-                let _ = file.write_all(format!("{line}\n").as_bytes());
+            for _ in 0..200 {
+                let written = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(beside_output("calls.log"))
+                    .and_then(|mut file| file.write_all(format!("{line}\n").as_bytes()));
+                if written.is_ok() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(5));
             }
         };
+        if name != PIO_IN {
+            if name == CONFIG_OUT
+                && input[0] == LOCK_REGISTER
+                && Locked::new(input[1] as u8).is_some()
+            {
+                log("relock");
+            }
+            return self.0.call(name, input, out);
+        }
         log("begin");
         std::thread::sleep(match self.1.as_str() {
             "hang" => Duration::from_secs(60),
-            "slow" => Duration::from_millis(100),
+            "slow" | "slow-locked" => Duration::from_millis(100),
             _ => Duration::ZERO,
         });
         log("end");
@@ -92,9 +108,15 @@ fn port(attempt: u32) -> Result<Box<dyn Port>, String> {
                 fake.hwm
                     .extend([(tach, 0), (tach + 1, 0), (duty, 0), (mode, 0)]);
             }
-            if kind == "locked" {
-                fake.config.insert(0x28, IO_LOCK.into());
+            if ["locked", "slow-locked", "stuck-lock", "relock-fails"].contains(&kind.as_str()) {
+                // Bits besides the lock, which must come through unchanged.
+                fake.config.insert(LOCK_REGISTER, 0x13);
             }
+            fake.refuses = match kind.as_str() {
+                "stuck-lock" => Some(0x03),
+                "relock-fails" => Some(0x13),
+                _ => None,
+            };
             if kind == "zero" {
                 fake.hwm.values_mut().for_each(|v| *v = 0);
             }
@@ -155,30 +177,109 @@ fn config(seen: &Config) -> Value {
     })
 }
 
-fn run(report: &mut Value, save: &dyn Fn(&Value)) -> Result<(), ChipError> {
-    let table: Vec<_> = FANS.into_iter().chain(EXTRA).collect();
-    let mut attempt = 1;
-    let opened = loop {
-        let mut seen = Config::default();
-        let opened = {
-            let _lock = lock()?;
-            let port = port(attempt).map_err(ChipError::Failed)?;
-            Lpc::open(port, quiet, &mut seen)
-        };
-        report["config"] = config(&seen);
+impl<P: Port + ?Sized> Port for &mut P {
+    fn call(&mut self, name: &CStr, input: &[u64], out: &mut [u64]) -> Result<(), i32> {
+        (**self).call(name, input, out)
+    }
+}
+
+type Save<'a> = &'a dyn Fn(&Value);
+
+/// One look at the chip. Whatever way the read ends, a monitor that was unlocked here is locked
+/// again before this returns. Only a killed process or a driver call that never returns skips that.
+fn session(
+    port: &mut dyn Port,
+    quiet: fn() -> bool,
+    unlock: bool,
+    seen: &mut Config,
+    report: &mut Value,
+    save: Save,
+) -> Result<(), ChipError> {
+    let mut opened_by_us = None;
+    let outcome = catch_unwind(AssertUnwindSafe(|| {
+        passes(
+            &mut *port,
+            quiet,
+            unlock,
+            &mut opened_by_us,
+            seen,
+            report,
+            save,
+        )
+    }));
+    let mut left_open = false;
+    if let Some(was) = opened_by_us {
+        let back = relock(port, was);
+        left_open = back != Some(was.0.into());
+        report["unlock"]["afterRelock"] = hex(back);
+        report["unlock"]["relocked"] = json!(!left_open);
         save(report);
-        // All ones may be a moment with configuration mode closed under us: ask exactly once more.
-        if attempt == 1 && seen.id == Some(0xFFFF) {
-            report["firstAttempt"] = config(&seen);
-            attempt = 2;
-            std::thread::sleep(Duration::from_secs(1));
-            continue;
+    }
+    let outcome = outcome.unwrap_or_else(|panic| resume_unwind(panic));
+    if left_open {
+        return Err(ChipError::Failed(
+            "CR 0x28 was NOT locked again. Shut the PC down, then start it.".to_owned(),
+        ));
+    }
+    outcome
+}
+
+/// Puts CR 0x28 back and reads it, up to three times. It does not ask `quiet`: leaving the chip as
+/// found comes first. Returns the last value read.
+fn relock(mut port: &mut dyn Port, was: Locked) -> Option<u16> {
+    let mut back = None;
+    for _ in 0..3 {
+        let done = write(&mut port, Write::EnterConfig)
+            .and_then(|()| write(&mut port, Write::Relock(was)))
+            .and_then(|()| read(&mut port, CONFIG_IN, LOCK_REGISTER));
+        let left = write(&mut port, Write::ExitConfig);
+        back = done.ok();
+        if back == Some(was.0.into()) && left.is_ok() {
+            break;
         }
-        break opened;
-    };
+    }
+    back
+}
+
+fn passes(
+    port: &mut dyn Port,
+    quiet: fn() -> bool,
+    unlock: bool,
+    opened_by_us: &mut Option<Locked>,
+    seen: &mut Config,
+    report: &mut Value,
+    save: Save,
+) -> Result<(), ChipError> {
+    let opened = Lpc::open_with(port, quiet, seen, |port, value| {
+        let refused = |why: &str| Err(ChipError::Failed(why.to_owned()));
+        let Some(was) = Locked::new(value).filter(|_| unlock) else {
+            return refused("The fan chip's monitor is locked");
+        };
+        if !quiet() {
+            return Err(ChipError::Busy);
+        }
+        // Noted, and saved, before the write: from here on the register must be put back.
+        *opened_by_us = Some(was);
+        report["unlock"] = json!({
+            "before": hex(Some(value.into())),
+            "afterUnlock": null,
+            "afterRelock": null,
+            "relocked": false,
+        });
+        save(report);
+        write(port, Write::Unlock(was))?;
+        let now = read(port, CONFIG_IN, LOCK_REGISTER)?;
+        report["unlock"]["afterUnlock"] = hex(Some(now));
+        if now != u16::from(value & !IO_LOCK) {
+            return refused("The fan chip's monitor did not unlock");
+        }
+        Ok(())
+    });
+    report["config"] = config(seen);
+    save(report);
     let mut lpc = opened?;
+    let table: Vec<_> = FANS.into_iter().chain(EXTRA).collect();
     for pass in 1..=PASSES {
-        let _lock = lock()?;
         if !quiet() {
             return Err(ChipError::Busy);
         }
@@ -202,6 +303,28 @@ fn run(report: &mut Value, save: &dyn Fn(&Value)) -> Result<(), ChipError> {
     Ok(())
 }
 
+fn run(report: &mut Value, save: Save) -> Result<(), ChipError> {
+    let unlock = env("UNLOCK").is_some();
+    report["unlockRequested"] = json!(unlock);
+    let mut attempt = 1;
+    loop {
+        let mut port = port(attempt).map_err(ChipError::Failed)?;
+        let mut seen = Config::default();
+        // Held from before the unlock until after the relock: three passes take well under a second.
+        let held = lock()?;
+        let outcome = session(&mut *port, quiet, unlock, &mut seen, report, save);
+        drop(held);
+        // All ones may be a moment with configuration mode closed under us: ask exactly once more.
+        if attempt == 1 && seen.id == Some(0xFFFF) {
+            report["firstAttempt"] = config(&seen);
+            attempt = 2;
+            std::thread::sleep(Duration::from_secs(1));
+            continue;
+        }
+        return outcome;
+    }
+}
+
 #[test]
 #[ignore = "reads the real fan chip; run it through tools/fan-probe.ps1"]
 fn probe_chip() {
@@ -220,4 +343,132 @@ fn probe_chip() {
         Err(ChipError::Failed(why)) => json!(format!("failed: {why}")),
     };
     save(&report);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::tests::{FREE_FOR, counted, free};
+    use super::*;
+
+    fn locked() -> Fake {
+        let mut fake = Fake::default();
+        fake.config.insert(LOCK_REGISTER, 0x13);
+        for (_, tach, duty, mode) in EXTRA {
+            fake.hwm
+                .extend([(tach, 0), (tach + 1, 0), (duty, 0), (mode, 0)]);
+        }
+        fake
+    }
+
+    fn look(
+        fake: &mut dyn Port,
+        quiet: fn() -> bool,
+        unlock: bool,
+    ) -> (Result<(), ChipError>, Value) {
+        let mut report = json!({ "passes": [] });
+        let outcome = session(
+            fake,
+            quiet,
+            unlock,
+            &mut Config::default(),
+            &mut report,
+            &|_| {},
+        );
+        (outcome, report)
+    }
+
+    fn lock_writes(fake: &Fake) -> Vec<u64> {
+        fake.config_writes
+            .iter()
+            .filter(|&&(register, _)| register == LOCK_REGISTER)
+            .map(|&(_, value)| value)
+            .collect()
+    }
+
+    #[test]
+    fn a_locked_chip_is_unlocked_read_and_locked_again_keeping_the_other_bits() {
+        let mut fake = locked();
+        let (outcome, report) = look(&mut fake, free, true);
+        assert_eq!(outcome, Ok(()));
+        assert_eq!(lock_writes(&fake), [0x03, 0x13]);
+        assert_eq!(fake.config[&LOCK_REGISTER], 0x13);
+        assert_eq!(fake.forbidden, []);
+        assert_eq!(report["passes"][0]["headers"][1]["rpm"], 1000);
+        assert_eq!(
+            report["unlock"],
+            json!({
+                "before": "0x0013",
+                "afterUnlock": "0x0003",
+                "afterRelock": "0x0013",
+                "relocked": true,
+            })
+        );
+    }
+
+    #[test]
+    fn without_the_flag_or_without_a_lock_the_register_is_not_written() {
+        let mut fake = locked();
+        let (outcome, report) = look(&mut fake, free, false);
+        assert!(matches!(outcome, Err(ChipError::Failed(why)) if why.ends_with("is locked")));
+        assert!(lock_writes(&fake).is_empty() && report["unlock"].is_null());
+
+        let mut fake = locked();
+        fake.config.insert(LOCK_REGISTER, 0x03);
+        let (outcome, report) = look(&mut fake, free, true);
+        assert_eq!(outcome, Ok(()));
+        assert!(lock_writes(&fake).is_empty() && report["unlock"].is_null());
+    }
+
+    /// Fails every read of the monitor's data port after the first few.
+    struct Breaks(Fake, u32);
+
+    impl Port for Breaks {
+        fn call(&mut self, name: &CStr, input: &[u64], out: &mut [u64]) -> Result<(), i32> {
+            if name == PIO_IN {
+                match self.1.checked_sub(1) {
+                    Some(left) => self.1 = left,
+                    None => return Err(-1),
+                }
+            }
+            self.0.call(name, input, out)
+        }
+    }
+
+    #[test]
+    fn a_read_that_fails_or_is_stopped_midway_still_locks_again() {
+        let mut broken = Breaks(locked(), 5);
+        let (outcome, report) = look(&mut broken, free, true);
+        assert!(matches!(outcome, Err(ChipError::Failed(_))));
+        assert_eq!(report["unlock"]["relocked"], true);
+        assert_eq!(broken.0.config[&LOCK_REGISTER], 0x13);
+
+        // Stopped at each point in turn, from before the unlock to the last register.
+        for allowed in 0..90 {
+            let mut fake = locked();
+            FREE_FOR.set(allowed);
+            let (_, report) = look(&mut fake, counted, true);
+            assert_eq!(fake.config[&LOCK_REGISTER], 0x13, "stopped after {allowed}");
+            assert_ne!(report["unlock"]["relocked"], false);
+        }
+    }
+
+    #[test]
+    fn a_lock_that_does_not_open_stops_the_read() {
+        let mut fake = locked();
+        fake.refuses = Some(0x03);
+        let (outcome, report) = look(&mut fake, free, true);
+        assert!(matches!(outcome, Err(ChipError::Failed(why)) if why.ends_with("did not unlock")));
+        assert_eq!(report["passes"], json!([]));
+        assert_eq!(report["unlock"]["relocked"], true);
+    }
+
+    #[test]
+    fn a_lock_that_cannot_be_put_back_is_an_error() {
+        let mut fake = locked();
+        fake.refuses = Some(0x13);
+        let (outcome, report) = look(&mut fake, free, true);
+        assert!(matches!(outcome, Err(ChipError::Failed(why)) if why.contains("NOT locked again")));
+        assert_eq!(report["unlock"]["relocked"], false);
+        assert_eq!(lock_writes(&fake), [0x03, 0x13, 0x13, 0x13]);
+    }
 }

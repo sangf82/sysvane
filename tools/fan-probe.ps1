@@ -7,12 +7,15 @@ starts it again.
   tools\fan-probe.ps1 -DryRun              prints what would be done; touches nothing
   tools\fan-probe.ps1 -SelfTest            checks restore, hang and stop with a fake chip and service
   tools\fan-probe.ps1 -OutDir <folder>     the real read
+  -Unlock                                 if the monitor is locked (CR 0x28 bit 4), opens it for the
+                                          read and puts the register back
 #>
 [CmdletBinding()]
 param(
     [string]$OutDir,
     [switch]$DryRun,
     [switch]$SelfTest,
+    [switch]$Unlock,
     # Internal: the roles this script starts itself in, and the reader it built before elevating.
     [ValidateSet('Main', 'Watchdog', 'TestParent')][string]$Role = 'Main',
     [int]$ParentPid,
@@ -150,6 +153,8 @@ function Start-Probe([string]$Folder, [string]$Fake) {
     $start.EnvironmentVariables['SYSVANE_PROBE_PARENT'] = "$PID"
     $start.EnvironmentVariables['SYSVANE_PROBE_SECONDS'] = "$ChildLimit"
     $start.EnvironmentVariables.Remove('SYSVANE_PROBE_FAKE')
+    $start.EnvironmentVariables.Remove('SYSVANE_PROBE_UNLOCK')
+    if ($Unlock) { $start.EnvironmentVariables['SYSVANE_PROBE_UNLOCK'] = '1' }
     if ($Fake) { $start.EnvironmentVariables['SYSVANE_PROBE_FAKE'] = $Fake }
     [Diagnostics.Process]::Start($start)
 }
@@ -228,6 +233,9 @@ function Invoke-PausedRead([scriptblock]$Read, [scriptblock]$Watch) {
     $result
 }
 
+# True when the reader unlocked the monitor and did not confirm that it locked it again.
+function Test-LeftUnlocked($Probe) { [bool]($Probe.unlock -and $Probe.unlock.relocked -ne $true) }
+
 # ---- Dry run ----
 function Show-Plan {
     'Dry run: nothing below is executed. No build, no elevation, no PawnIO, no port, no service change.'
@@ -240,12 +248,18 @@ function Show-Plan {
     '   An id of 0xFFFF is asked exactly once more, one second later, with the same steps.'
     '   Only for an id of 0xD806, enabled, unlocked, at 0x0290: ioctl_find_bars (the module selects every'
     '   device in turn). Otherwise the values are recorded and nothing else happens.'
+    if ($Unlock) {
+        '-Unlock: if, and only if, everything else passes and CR 0x28 bit 4 is set, write CR 0x28 with that bit cleared,'
+        '   read it back, read the fans, then write the value found before and read it back (also after an error,'
+        '   a time limit, the service starting or this script dying). A killed reader leaves it unlocked.'
+    }
+    else { 'Without -Unlock a locked monitor (CR 0x28 bit 4) is recorded and not opened.' }
     '6. Three passes. Ports: index 0x295, data 0x296; bank register 0x4E. Each pass notes the index and bank'
     '   before and after, and puts them back.'
     foreach ($c in $Channels) {
         '   {0,-26} tach 0x{1:X3} 0x{2:X3}  duty 0x{3:X3}  mode 0x{4:X3}' -f $c[4], $c[1], ($c[1] + 1), $c[2], $c[3]
     }
-    'Writes, all of them: configuration mode in/out, device select, index port, bank. Before every register the'
+    "Writes, all of them: configuration mode in/out, device select, index port, bank$(if ($Unlock) { ', CR 0x28' }). Before every register the"
     "reader checks that $Service is still stopped."
 }
 
@@ -337,7 +351,55 @@ function Invoke-SelfTest {
         $r = Invoke-PausedRead { Invoke-Probe $folder 30 'locked' { $null } } {}
         $p = Read-Probe
         Check 'a locked chip: every configuration value kept, no register read' ($p.status -like 'failed*locked' -and
-            $p.config.lockRegister -eq '0x0010' -and $p.config.base -eq '0x0290' -and $p.config.monitorEnable -eq '0x0001' -and @($p.passes).Count -eq 0)
+            $p.config.lockRegister -eq '0x0013' -and $p.config.base -eq '0x0290' -and $p.config.monitorEnable -eq '0x0001' -and @($p.passes).Count -eq 0 -and $null -eq $p.unlock -and (Get-Log) -notcontains 'relock')
+
+        $Unlock = $true
+        Reset-Service
+        $r = Invoke-PausedRead { Invoke-Probe $folder 30 'locked' { $null } } {}
+        $p = Read-Probe
+        Check '-Unlock, locked chip: opened, read, locked again, other bits kept' ($p.status -eq 'complete' -and @($p.passes).Count -eq 3 -and
+            $p.passes[0].headers[1].rpm -eq 1000 -and $p.unlock.before -eq '0x0013' -and $p.unlock.afterUnlock -eq '0x0003' -and
+            $p.unlock.afterRelock -eq '0x0013' -and $p.unlock.relocked -eq $true -and -not (Test-LeftUnlocked $p))
+
+        Reset-Service
+        $r = Invoke-PausedRead { Invoke-Probe $folder 30 'ok' { $null } } {}
+        $p = Read-Probe
+        Check '-Unlock, chip not locked: the lock register is not written' ($p.status -eq 'complete' -and $null -eq $p.unlock -and (Get-Log) -notcontains 'relock')
+
+        Reset-Service
+        $r = Invoke-PausedRead { Invoke-Probe $folder 30 'stuck-lock' { $null } } {}
+        $p = Read-Probe
+        Check '-Unlock, lock does not open: stop, no fan read' ($p.status -like 'failed*did not unlock' -and @($p.passes).Count -eq 0 -and $p.unlock.relocked -eq $true)
+
+        Reset-Service
+        $r = Invoke-PausedRead { Invoke-Probe $folder 30 'relock-fails' { $null } } {}
+        $p = Read-Probe
+        Check '-Unlock, lock cannot be put back: reported as an error' ($p.status -like 'failed*NOT locked again*' -and $p.unlock.relocked -eq $false -and (Test-LeftUnlocked $p))
+
+        Reset-Service
+        $r = Invoke-PausedRead { Invoke-Probe $folder 30 'slow-locked' { if (@(Get-Log).Count -ge 14) { 90 } } } {}
+        Check '-Unlock, time or heat limit midway: locked again before the service starts' ((Read-Probe).unlock.relocked -eq $true -and
+            [array]::IndexOf((Get-Log), 'relock') -ge 0 -and [array]::IndexOf((Get-Log), 'relock') -lt [array]::IndexOf((Get-Log), 'START'))
+
+        Reset-Service
+        $parent = [Diagnostics.Process]::Start((Get-Process -Id $PID).Path, (ConvertTo-Arguments @('-NoProfile', '-ExecutionPolicy', 'Bypass',
+                    '-File', $PSCommandPath, '-Role', 'TestParent', '-OutDir', $folder, '-Exe', $Exe, '-Unlock')))
+        Wait-Log 'begin' 7
+        $parent.Kill()
+        Wait-Log 'START' 1
+        Start-Sleep 2
+        Check '-Unlock, parent killed: locked again before the service starts' ((Test-NoOverlap) -and (Read-Probe).unlock.relocked -eq $true -and
+            [array]::IndexOf((Get-Log), 'relock') -ge 0 -and [array]::IndexOf((Get-Log), 'relock') -lt [array]::IndexOf((Get-Log), 'START'))
+
+        Reset-Service 'Stopped'
+        $reader = Start-Probe $folder 'slow-locked'
+        Wait-Log 'begin' 7
+        & $script:SvcStart
+        $reader.WaitForExit(20000) | Out-Null
+        $p = Read-Probe
+        Check '-Unlock, service started by another program: stops and locks again' ($p.status -like 'stopped*' -and $p.unlock.relocked -eq $true -and
+            [array]::IndexOf((Get-Log), 'relock') -gt [array]::IndexOf((Get-Log), 'START'))
+        $Unlock = $false
 
         Reset-Service
         $r = Invoke-PausedRead { Invoke-Probe $folder 30 'zero' { $null } } {}
@@ -384,7 +446,7 @@ if ($Role -eq 'TestParent') {
     Use-FileService
     & $script:SvcStop
     Start-Watchdog @('-OutDir', $OutDir, '-FileService')
-    Invoke-Probe $OutDir 30 'slow' { $null } | Out-Null
+    Invoke-Probe $OutDir 30 $(if ($Unlock) { 'slow-locked' } else { 'slow' }) { $null } | Out-Null
     exit 0
 }
 if ($DryRun) { Show-Plan; exit 0 }
@@ -405,6 +467,7 @@ if (-not $Exe) {
 if (-not $admin) {
     $arguments = ConvertTo-Arguments @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $PSCommandPath,
         '-OutDir', $OutDir, '-Exe', $Exe, '-ExeSha', $ExeSha, '-Pause')
+    if ($Unlock) { $arguments += ' -Unlock' }
     try { $elevated = Start-Process -FilePath (Get-Process -Id $PID).Path -ArgumentList $arguments -Verb RunAs -PassThru }
     catch { 'Administrator rights were not granted; nothing was done.'; exit 2 }
     $elevated.WaitForExit()
@@ -423,6 +486,7 @@ try {
         commit = "$(& git -c "safe.directory=$($Root -replace '\\', '/')" -C $Root rev-parse HEAD)"
         readerSha256 = $ExeSha
         lpcioSha256 = Get-Sha $Module
+        unlock = [bool]$Unlock
         processes = @(Get-Process | Where-Object { $Watched -contains $_.ProcessName } | ForEach-Object ProcessName | Sort-Object -Unique)
         blockers = @(Get-Process | Where-Object { $n = $_.ProcessName; $Blockers | Where-Object { $n -like $_ } } | ForEach-Object ProcessName | Sort-Object -Unique)
         cpuCelsiusBefore = Get-CpuTemp
@@ -448,6 +512,10 @@ try {
         catch { $report.probeUnreadable = "$probeFile : $_" }
     }
     if ($report.probe.status -ne 'complete' -and -not $code) { $code = 1 }
+    if ((Test-LeftUnlocked $report.probe) -or ($Unlock -and $report.run.read.hung)) {
+        $code = 1
+        Write-Warning 'The fan chip may still be UNLOCKED. Shut the PC down (not Restart), wait a few seconds, then start it.'
+    }
     $file = Join-Path $OutDir ('fan-probe-{0:yyyyMMdd-HHmmss}.json' -f (Get-Date))
     $report | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath $file -Encoding UTF8
     Write-Host "Service: $(& $script:SvcStatus). Read: $($report.probe.status). Saved $file"
