@@ -2,6 +2,8 @@
 //! `cargo run -p sysvane-gpui --example fake_core [-- --protocol 999] [--no-admin]`
 //! Commands it receives are printed; nothing acts on them.
 //! It refuses to start while a real core owns the pipe.
+//! It has no window: redirect its output to read the commands, and stop it by its process.
+#![windows_subsystem = "windows"]
 
 use std::fs::File;
 use std::io::{BufRead, BufReader, Write};

@@ -12,6 +12,7 @@ pub fn wide(s: &str) -> Vec<u16> {
 }
 
 /// A command that never opens a console window.
+#[allow(clippy::disallowed_methods)] // The one place that builds a command.
 pub fn hidden(program: impl AsRef<OsStr>) -> Command {
     let mut command = Command::new(program);
     command.creation_flags(CREATE_NO_WINDOW);
