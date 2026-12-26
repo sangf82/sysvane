@@ -57,13 +57,13 @@ const FANS: [(u8, u16, u16, u16); 5] = [
 ];
 const MAX_RPM: u32 = 10_000;
 
-/// One call of the loaded module; `false` when it failed.
+/// One call of the loaded module; the error is its HRESULT.
 pub trait Port {
-    fn call(&mut self, name: &CStr, input: &[u64], out: &mut [u64]) -> bool;
+    fn call(&mut self, name: &CStr, input: &[u64], out: &mut [u64]) -> Result<(), i32>;
 }
 
 impl Port for PawnIo {
-    fn call(&mut self, name: &CStr, input: &[u64], out: &mut [u64]) -> bool {
+    fn call(&mut self, name: &CStr, input: &[u64], out: &mut [u64]) -> Result<(), i32> {
         self.execute(name, input, out)
     }
 }
@@ -95,6 +95,10 @@ pub struct Config {
     pub lock: Option<u16>,
     pub base: Option<u16>,
     pub base_again: Option<u16>,
+    /// CR 0x64 and its second read: LibreHardwareMonitor's other address for this chip.
+    /// Recorded only; the module opens no ports for it.
+    pub base_alt: Option<u16>,
+    pub base_alt_again: Option<u16>,
 }
 
 /// Everything SysVane can write. Nothing here reaches a fan setting.
@@ -114,11 +118,12 @@ fn call<P: Port>(
     input: &[u64],
     out: &mut [u64],
 ) -> Result<(), ChipError> {
-    if port.call(name, input, out) {
-        Ok(())
-    } else {
-        Err(ChipError::Failed(format!("PawnIO refused {name:?}")))
-    }
+    port.call(name, input, out).map_err(|status| {
+        ChipError::Failed(format!(
+            "{}: HRESULT {status:#010X}",
+            name.to_string_lossy()
+        ))
+    })
 }
 
 fn write<P: Port>(port: &mut P, what: Write) -> Result<(), ChipError> {
@@ -157,11 +162,12 @@ impl<P: Port> Lpc<P> {
             return Err(ChipError::Busy);
         }
         call(&mut port, SELECT_SLOT, &[0], &mut [])?;
-        write(&mut port, Write::EnterConfig)?;
-        let checked = Self::check(&mut port, seen);
-        // Leave configuration mode whatever happened.
-        write(&mut port, Write::ExitConfig)?;
+        let checked =
+            write(&mut port, Write::EnterConfig).and_then(|()| Self::check(&mut port, seen));
+        // Leave configuration mode whatever happened, also after a half-sent entry.
+        let left = write(&mut port, Write::ExitConfig);
         checked?;
+        left?;
         Ok(Self { port })
     }
 
@@ -178,6 +184,15 @@ impl<P: Port> Lpc<P> {
         seen.base = Some(base);
         let again = read(port, CONFIG_IN_WORD, 0x60)?;
         seen.base_again = Some(again);
+        seen.base_alt = Some(read(port, CONFIG_IN_WORD, 0x64)?);
+        seen.base_alt_again = Some(read(port, CONFIG_IN_WORD, 0x64)?);
+        if id == 0xFFFF {
+            return fail(
+                "The fan chip answers 0xFFFF: the wrong configuration slot, or configuration mode \
+                 was closed"
+                    .to_owned(),
+            );
+        }
         if id != CHIP_NCT6701D {
             return fail(format!("Unknown fan chip {id:#06x}"));
         }
@@ -330,9 +345,11 @@ fn verified(module: &[u8]) -> Option<&[u8]> {
 /// to take it.
 struct IsaLock(HANDLE);
 
+const ISA_LOCK: &str = "Global\\Access_ISABUS.HTP.Method";
+
 impl IsaLock {
-    fn take() -> Option<Self> {
-        let name = wide("Global\\Access_ISABUS.HTP.Method");
+    fn take(name: &str, wait_ms: u32) -> Option<Self> {
+        let name = wide(name);
         // SAFETY: NUL-terminated name; the handle is closed here or by `drop`.
         unsafe {
             let mutex = CreateMutexW(std::ptr::null(), 0, name.as_ptr());
@@ -340,7 +357,7 @@ impl IsaLock {
                 return None;
             }
             if matches!(
-                WaitForSingleObject(mutex, 200),
+                WaitForSingleObject(mutex, wait_ms),
                 WAIT_OBJECT_0 | WAIT_ABANDONED
             ) {
                 Some(Self(mutex))
@@ -362,16 +379,22 @@ impl Drop for IsaLock {
     }
 }
 
+/// The released module, loaded into PawnIO; the error names the step that failed.
+fn load() -> Result<PawnIo, String> {
+    let module = verified(MODULE).ok_or("module hash: LpcIO.bin is not the released file")?;
+    PawnIo::open(module)
+}
+
 /// The real chip, found on first use and each pass under the ISA lock. A chip that fails the checks
 /// is not probed again until the driver reconnects.
 pub fn hardware() -> impl FnMut(fn() -> bool) -> Result<Vec<Sample>, ChipError> {
     let mut chip: Option<Result<Lpc<PawnIo>, String>> = None;
     move |quiet| {
-        let _lock = IsaLock::take()
+        let _lock = IsaLock::take(ISA_LOCK, 200)
             .ok_or_else(|| ChipError::Failed("Another program is using the fan chip".to_owned()))?;
         if chip.is_none() {
-            let port = verified(MODULE).and_then(PawnIo::open).ok_or_else(|| {
-                "Fan speeds need PawnIO, which is not installed or did not load".to_owned()
+            let port = load().map_err(|why| {
+                format!("Fan speeds need PawnIO, which is not installed or did not load ({why})")
             });
             chip = match port.map(|port| Lpc::open(port, quiet, &mut Config::default())) {
                 Ok(Ok(lpc)) => Some(Ok(lpc)),
@@ -421,7 +444,13 @@ mod tests {
                 hwm.insert(mode, 0x40);
             }
             Self {
-                config: HashMap::from([(0x20, CHIP_NCT6701D), (0x30, 1), (0x28, 0), (0x60, 0x290)]),
+                config: HashMap::from([
+                    (0x20, CHIP_NCT6701D),
+                    (0x30, 1),
+                    (0x28, 0),
+                    (0x60, 0x290),
+                    (0x64, 0),
+                ]),
                 hwm,
                 index: 0x21,
                 bank: 7,
@@ -435,7 +464,7 @@ mod tests {
     }
 
     impl Port for Fake {
-        fn call(&mut self, name: &CStr, input: &[u64], out: &mut [u64]) -> bool {
+        fn call(&mut self, name: &CStr, input: &[u64], out: &mut [u64]) -> Result<(), i32> {
             self.calls += 1;
             match (name, input) {
                 (n, [0]) if n == SELECT_SLOT => {}
@@ -467,7 +496,7 @@ mod tests {
                 }
                 other => panic!("unexpected call {other:?}"),
             }
-            true
+            Ok(())
         }
     }
 
@@ -522,6 +551,7 @@ mod tests {
             (0x30, 0, "switched off"),
             (0x28, u16::from(IO_LOCK), "locked"),
             (0x60, 0x2A0, "not 0x0290"),
+            (0x20, 0xFFFF, "wrong configuration slot"),
         ] {
             let mut fake = Fake::default();
             fake.config.insert(register, value);
@@ -531,9 +561,17 @@ mod tests {
                 _ => panic!("{why}"),
             }
             assert!(
-                [seen.id, seen.enable, seen.lock, seen.base, seen.base_again]
-                    .iter()
-                    .all(Option::is_some),
+                [
+                    seen.id,
+                    seen.enable,
+                    seen.lock,
+                    seen.base,
+                    seen.base_again,
+                    seen.base_alt,
+                    seen.base_alt_again
+                ]
+                .iter()
+                .all(Option::is_some),
                 "every value is kept: {seen:?}"
             );
         }
@@ -578,6 +616,34 @@ mod tests {
         }
         // One header answering is enough to keep the readings.
         assert!(answered(vec![decode(0, [0; 4]), decode(1, [42, 6, 128, 0x40])]).is_ok());
+    }
+
+    /// Refuses the second entry byte and records every port write.
+    struct Refusing<'a>(&'a mut Vec<u64>);
+
+    impl Port for Refusing<'_> {
+        fn call(&mut self, name: &CStr, input: &[u64], _: &mut [u64]) -> Result<(), i32> {
+            if name == PIO_OUT {
+                self.0.push(input[1]);
+                if self.0.len() == 2 {
+                    return Err(0x8007_0005_u32 as i32);
+                }
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_failed_entry_still_leaves_configuration_mode_and_names_the_step() {
+        let mut writes = Vec::new();
+        let opened = Lpc::open(Refusing(&mut writes), free, &mut Config::default());
+        match opened {
+            Err(ChipError::Failed(why)) => {
+                assert_eq!(why, "ioctl_pio_outb: HRESULT 0x80070005")
+            }
+            _ => panic!("opened"),
+        }
+        assert_eq!(writes, [0x87, 0x87, 0xAA]);
     }
 
     #[test]

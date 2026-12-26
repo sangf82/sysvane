@@ -195,7 +195,9 @@ function Invoke-Probe([string]$Folder, [int]$Seconds, [string]$Fake, [scriptbloc
             Start-Sleep $HangGrace
         }
     }
-    @{ outcome = $outcome; hung = $hung; exitCode = $child.ExitCode; cpuCelsius = $temps }
+    # A reader that outlived Kill has no exit code; asking must not cost us the `hung` note.
+    $exit = if ($child.HasExited) { $child.ExitCode } else { $null }
+    @{ outcome = $outcome; hung = $hung; exitCode = $exit; cpuCelsius = $temps }
 }
 
 # Stop, read, and start again whatever happens. A service that was not running is left alone.
@@ -234,7 +236,8 @@ function Show-Plan {
     "3. Pause $Service if running (stop limit ${StopLimit}s, reader limit ${ReadLimit}s, watchdog ${WatchdogLimit}s), then start it."
     '4. Load LpcIO.bin (only if its SHA-256 matches) and select slot 0 (ports 0x2E/0x2F).'
     '5. Enter configuration mode (0x2E <- 0x87, 0x87); read 0x20 (id); select device 0x0B (0x07 <- 0x0B);'
-    '   read 0x30 (enabled), 0x28 (lock), 0x60 twice (address); leave (0x2E <- 0xAA).'
+    '   read 0x30 (enabled), 0x28 (lock), 0x60 twice (address), 0x64 twice (recorded only); leave (0x2E <- 0xAA).'
+    '   An id of 0xFFFF is asked exactly once more, one second later, with the same steps.'
     '   Only for an id of 0xD806, enabled, unlocked, at 0x0290: ioctl_find_bars (the module selects every'
     '   device in turn). Otherwise the values are recorded and nothing else happens.'
     '6. Three passes. Ports: index 0x295, data 0x296; bank register 0x4E. Each pass notes the index and bank'
@@ -266,11 +269,16 @@ function Invoke-SelfTest {
     function Test-NoOverlap {
         $lines = Get-Log
         $at = [array]::IndexOf($lines, 'START')
-        if ($at -lt 0) { return $false }
+        if ($at -lt 0) { Write-Host "     the service was never started; $($lines.Count) log lines"; return $false }
         $before = @($lines | Select-Object -First $at)
         $after = @($lines | Select-Object -Skip ($at + 1))
-        @($before -eq 'begin').Count -ge 3 -and @($before -eq 'begin').Count -eq @($before -eq 'end').Count -and
-        @($after -eq 'begin').Count -eq 0
+        $good = @($before -eq 'begin').Count -ge 3 -and @($before -eq 'begin').Count -eq @($before -eq 'end').Count -and
+            @($after -eq 'begin').Count -eq 0
+        # A failure here must be explainable from the output alone.
+        if (-not $good) {
+            Write-Host "     before start: $(@($before -eq 'begin').Count) begin, $(@($before -eq 'end').Count) end; after: $(@($after -eq 'begin').Count) begin"
+        }
+        $good
     }
     function Read-Probe { Get-Content -Raw -LiteralPath (Join-Path $folder 'probe.json') | ConvertFrom-Json }
     function Reset-Service([string]$Status = 'Running') {
@@ -336,6 +344,18 @@ function Invoke-SelfTest {
         $p = Read-Probe
         Check 'all zeros: raw bytes kept, nothing decoded' (@($p.passes).Count -eq 3 -and
             @($p.passes[0].headers | Where-Object { $null -ne $_.rpm -or $null -ne $_.dutyPercent -or $null -ne $_.mode }).Count -eq 0)
+
+        Reset-Service
+        $r = Invoke-PausedRead { Invoke-Probe $folder 30 'closed' { $null } } {}
+        $p = Read-Probe
+        Check 'an id of 0xFFFF: asked twice, both possibilities named, no register read' ($p.status -like 'failed*wrong configuration slot, or configuration mode*' -and
+            $p.firstAttempt.chipId -eq '0xffff' -and $p.config.chipId -eq '0xffff' -and @($p.passes).Count -eq 0)
+
+        Reset-Service
+        $r = Invoke-PausedRead { Invoke-Probe $folder 30 'closed-once' { $null } } {}
+        $p = Read-Probe
+        Check 'an id of 0xFFFF once: the retry reads' ($p.status -eq 'complete' -and $p.firstAttempt.chipId -eq '0xffff' -and
+            $p.config.chipId -eq '0xd806' -and $p.config.base0x64 -eq '0x0000' -and @($p.passes).Count -eq 3)
 
         Reset-Service 'Stopped'
         $r = Invoke-PausedRead { 'read' } { throw 'no watchdog expected' }

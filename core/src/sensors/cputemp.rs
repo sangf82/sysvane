@@ -50,18 +50,22 @@ pub(crate) struct PawnIo {
 }
 
 impl PawnIo {
-    pub(crate) fn open(module: &[u8]) -> Option<Self> {
+    /// The error names the step that failed, with its HRESULT or the loader's error.
+    pub(crate) fn open(module: &[u8]) -> Result<Self, String> {
         let dir = std::env::var("ProgramFiles").unwrap_or_else(|_| r"C:\Program Files".into());
         // SAFETY: loading the signed vendor DLL, and the signatures below are the ones in PawnIOLib.h.
         unsafe {
-            let lib = Library::new(format!(r"{dir}\PawnIO\PawnIOLib.dll")).ok()?;
-            let open: OpenFn = *lib.get(b"pawnio_open\0").ok()?;
-            let load: LoadFn = *lib.get(b"pawnio_load\0").ok()?;
-            let execute: ExecFn = *lib.get(b"pawnio_execute\0").ok()?;
-            let close: CloseFn = *lib.get(b"pawnio_close\0").ok()?;
+            let lib = Library::new(format!(r"{dir}\PawnIO\PawnIOLib.dll"))
+                .map_err(|e| format!("load PawnIOLib.dll: {e:?}"))?;
+            let export = |e| format!("PawnIOLib.dll export: {e:?}");
+            let open: OpenFn = *lib.get(b"pawnio_open\0").map_err(export)?;
+            let load: LoadFn = *lib.get(b"pawnio_load\0").map_err(export)?;
+            let execute: ExecFn = *lib.get(b"pawnio_execute\0").map_err(export)?;
+            let close: CloseFn = *lib.get(b"pawnio_close\0").map_err(export)?;
             let mut handle = std::ptr::null_mut();
-            if open(&mut handle) < 0 {
-                return None;
+            let status = open(&mut handle);
+            if status < 0 {
+                return Err(format!("pawnio_open: HRESULT {status:#010X}"));
             }
             let this = Self {
                 _lib: lib,
@@ -70,12 +74,16 @@ impl PawnIo {
                 close,
             };
             // On failure `this` is dropped here and closes the handle.
-            (load(handle, module.as_ptr(), module.len()) >= 0).then_some(this)
+            let status = load(handle, module.as_ptr(), module.len());
+            if status < 0 {
+                return Err(format!("pawnio_load: HRESULT {status:#010X}"));
+            }
+            Ok(this)
         }
     }
 
-    /// Runs one of the module's functions; `false` when it failed.
-    pub(crate) fn execute(&self, name: &CStr, input: &[u64], out: &mut [u64]) -> bool {
+    /// Runs one of the module's functions; the error is its HRESULT.
+    pub(crate) fn execute(&self, name: &CStr, input: &[u64], out: &mut [u64]) -> Result<(), i32> {
         let mut returned = 0usize;
         // SAFETY: the handle is open, the name is NUL-terminated and the buffers are passed with
         // their lengths.
@@ -90,7 +98,7 @@ impl PawnIo {
                 &mut returned,
             )
         };
-        status >= 0
+        if status >= 0 { Ok(()) } else { Err(status) }
     }
 
     /// Reads one 32-bit SMN register. Holds the system-wide PCI mutex, as other
@@ -106,7 +114,10 @@ impl PawnIo {
             }
             let waited = WaitForSingleObject(mutex, 200);
             let held = waited == WAIT_OBJECT_0 || waited == WAIT_ABANDONED;
-            let read = held && self.execute(c"ioctl_read_smn", &[u64::from(reg)], &mut out);
+            let read = held
+                && self
+                    .execute(c"ioctl_read_smn", &[u64::from(reg)], &mut out)
+                    .is_ok();
             if held {
                 ReleaseMutex(mutex);
             }
@@ -156,7 +167,7 @@ pub fn pawnio_installed() -> bool {
 
 /// Worker entry point: see `worker::run`. Without administrator rights PawnIO cannot be opened and the reading stays `null`.
 pub fn worker_main() {
-    let io = PawnIo::open(MODULE);
+    let io = PawnIo::open(MODULE).ok();
     crate::system::worker::run(|| io.as_ref().map(PawnIo::temps).filter(|t| !t.is_empty()));
 }
 

@@ -57,7 +57,7 @@ fn quiet() -> bool {
 struct Slow(Fake, String);
 
 impl Port for Slow {
-    fn call(&mut self, name: &CStr, input: &[u64], out: &mut [u64]) -> bool {
+    fn call(&mut self, name: &CStr, input: &[u64], out: &mut [u64]) -> Result<(), i32> {
         if name != PIO_IN {
             return self.0.call(name, input, out);
         }
@@ -82,11 +82,10 @@ impl Port for Slow {
     }
 }
 
-fn port() -> Option<Box<dyn Port>> {
+/// The real module, or a fake chip for the self-test. `attempt` is 1, or 2 for the retry.
+fn port(attempt: u32) -> Result<Box<dyn Port>, String> {
     match env("FAKE") {
-        None => verified(MODULE)
-            .and_then(PawnIo::open)
-            .map(|p| Box::new(p) as Box<dyn Port>),
+        None => load().map(|p| Box::new(p) as Box<dyn Port>),
         Some(kind) => {
             let mut fake = Fake::default();
             for (_, tach, duty, mode) in EXTRA {
@@ -99,13 +98,16 @@ fn port() -> Option<Box<dyn Port>> {
             if kind == "zero" {
                 fake.hwm.values_mut().for_each(|v| *v = 0);
             }
-            Some(Box::new(Slow(fake, kind)))
+            if kind == "closed" || (kind == "closed-once" && attempt == 1) {
+                fake.config.insert(0x20, 0xFFFF);
+            }
+            Ok(Box::new(Slow(fake, kind)))
         }
     }
 }
 
 impl Port for Box<dyn Port> {
-    fn call(&mut self, name: &CStr, input: &[u64], out: &mut [u64]) -> bool {
+    fn call(&mut self, name: &CStr, input: &[u64], out: &mut [u64]) -> Result<(), i32> {
         (**self).call(name, input, out)
     }
 }
@@ -128,27 +130,55 @@ fn position(p: (u8, u8)) -> Value {
     json!({ "index": p.0, "bank": p.1 })
 }
 
-fn run(report: &mut Value, save: &dyn Fn(&Value)) -> Result<(), ChipError> {
-    let failed = |why: &str| ChipError::Failed(why.to_owned());
-    let busy_lock = || failed("another program holds the ISA bus lock");
-    let table: Vec<_> = FANS.into_iter().chain(EXTRA).collect();
-    let mut seen = Config::default();
-    let opened = {
-        let _lock = IsaLock::take().ok_or_else(busy_lock)?;
-        let port = port().ok_or_else(|| failed("PawnIO or LpcIO.bin did not load"))?;
-        Lpc::open(port, quiet, &mut seen)
-    };
-    report["config"] = json!({
+/// The driver waits 200 ms; one read here is worth waiting longer for. The self-test's fake chip
+/// takes a lock of its own, so that two self-tests do not fail each other.
+fn lock() -> Result<IsaLock, ChipError> {
+    let fake = env("FAKE").map(|_| {
+        format!(
+            "Local\\SysVane-probe-selftest-{}",
+            env("PARENT").unwrap_or_default()
+        )
+    });
+    IsaLock::take(fake.as_deref().unwrap_or(ISA_LOCK), 2000)
+        .ok_or_else(|| ChipError::Failed("another program holds the ISA bus lock".to_owned()))
+}
+
+fn config(seen: &Config) -> Value {
+    json!({
         "chipId": hex(seen.id),
         "monitorEnable": hex(seen.enable),
         "lockRegister": hex(seen.lock),
         "base": hex(seen.base),
         "baseAgain": hex(seen.base_again),
-    });
-    save(report);
+        "base0x64": hex(seen.base_alt),
+        "base0x64Again": hex(seen.base_alt_again),
+    })
+}
+
+fn run(report: &mut Value, save: &dyn Fn(&Value)) -> Result<(), ChipError> {
+    let table: Vec<_> = FANS.into_iter().chain(EXTRA).collect();
+    let mut attempt = 1;
+    let opened = loop {
+        let mut seen = Config::default();
+        let opened = {
+            let _lock = lock()?;
+            let port = port(attempt).map_err(ChipError::Failed)?;
+            Lpc::open(port, quiet, &mut seen)
+        };
+        report["config"] = config(&seen);
+        save(report);
+        // All ones may be a moment with configuration mode closed under us: ask exactly once more.
+        if attempt == 1 && seen.id == Some(0xFFFF) {
+            report["firstAttempt"] = config(&seen);
+            attempt = 2;
+            std::thread::sleep(Duration::from_secs(1));
+            continue;
+        }
+        break opened;
+    };
     let mut lpc = opened?;
     for pass in 1..=PASSES {
-        let _lock = IsaLock::take().ok_or_else(busy_lock)?;
+        let _lock = lock()?;
         if !quiet() {
             return Err(ChipError::Busy);
         }
