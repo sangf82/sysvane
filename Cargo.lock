@@ -8167,6 +8167,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "sysvane-cli"
+version = "0.0.6"
+dependencies = [
+ "serde",
+ "serde_json",
+ "sysvane-wire",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "sysvane-core"
 version = "0.0.6"
 dependencies = [

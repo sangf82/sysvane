@@ -35,6 +35,8 @@ sysvane/
 │
 ├─ ui/src/                       sysvane-gpui (GPUI): link, store, shell, theme, widgets, pages/ (one module each)
 │
+├─ cli/src/                      sysvane-cli (`sysvane.exe`): `start` (UAC), `status`, `watch`, `scan`, `set`; same pipes as the UI
+│
 ├─ wire/src/                     consts, id (StableId, SettingKey), command, snapshot, lib (mirror test)
 │
 ├─ desktop/                      sysvane-ui
