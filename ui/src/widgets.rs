@@ -477,6 +477,10 @@ impl SliderLogic {
             return false;
         }
         self.busy = busy;
+        // The slider drops its mouse listeners while disabled, so an unfinished drag would never end.
+        if busy && self.drag.active {
+            self.drag.cancel();
+        }
         true
     }
 
@@ -620,8 +624,9 @@ impl HeldSlider {
     }
 
     /// Locks input while the device is busy writing, preserving any held value (R2).
-    pub fn set_busy(&mut self, busy: bool, cx: &mut Context<Self>) {
+    pub fn set_busy(&mut self, busy: bool, window: &mut Window, cx: &mut Context<Self>) {
         if self.logic.set_busy(busy) {
+            self.sync(window, cx);
             cx.notify();
         }
     }
@@ -911,5 +916,11 @@ mod tests {
         assert!(logic.set_busy(false));
         assert!(logic.on_store_update(true, true, Some(75)));
         assert_eq!(logic.shown(Duration::from_secs(2)), 75);
+        // Busy in the middle of a drag ends it: a later stray release sends nothing.
+        assert!(logic.on_change(40.0, true));
+        assert!(logic.set_busy(true));
+        assert_eq!(logic.shown(Duration::from_secs(3)), 75);
+        assert!(logic.set_busy(false));
+        assert_eq!(logic.on_release(40.0, true, Duration::from_secs(4)), None);
     }
 }

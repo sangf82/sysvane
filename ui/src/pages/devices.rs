@@ -54,7 +54,7 @@ impl CachedControl {
         match self {
             Self::Slider(e) => e.update(cx, |s, cx| {
                 s.set_enabled(enabled, window, cx);
-                s.set_busy(busy, cx);
+                s.set_busy(busy, window, cx);
             }),
             Self::Toggle(e) => e.update(cx, |t, cx| {
                 t.set_enabled(enabled, cx);
