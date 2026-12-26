@@ -17,7 +17,7 @@ Low-RAM, tray-first Windows app (Rust core + Tauri/React UI) replacing ASUS Armo
 ## Commands
 
 - Rust: `cargo fmt --all -- --check`, `cargo clippy -p sysvane-core -p sysvane-wire -p sysvane-ui-logic -p sysvane-gpui -p sysvane-cli --all-targets -- -D warnings`, `cargo test -p sysvane-core -p sysvane-wire -p sysvane-ui-logic -p sysvane-gpui -p sysvane-cli`
-- CLI (test the core without a UI, read-only): `cargo build -p sysvane-core -p sysvane-cli`, then `target/debug/sysvane.exe start` (UAC), `status` or `watch`; `--json` for the raw snapshot.
+- CLI (test the core without a UI): `cargo build -p sysvane-core -p sysvane-cli`, then `target/debug/sysvane.exe start` (UAC), `status`, `watch`, `scan` or `set <device> <control> <value>` (changes real hardware); `--json` for the raw snapshot.
 - GPUI UI: `cargo run -p sysvane-gpui`; without a core, run `cargo run -p sysvane-gpui --example fake_core` first. One module per page in `ui/src/pages/`.
 - Quick build: `cargo build --profile quick -p sysvane-core` (thin LTO + 16 codegen units; use for daily optimized testing, keep `--release` for releases).
 - UI: `cd desktop; npm run build` (`tsc && vite build`); `npm run tauri dev` (build core too).

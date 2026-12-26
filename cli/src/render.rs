@@ -20,7 +20,7 @@ fn or_na<T: Display>(value: Option<T>, unit: &str) -> String {
 }
 
 /// The wire name of an id, enum or value: `lcd`, `monitor:0`, `vcp:98`, `60`, `true`.
-fn wire(value: impl serde::Serialize) -> String {
+pub fn wire(value: impl serde::Serialize) -> String {
     fn plain(value: &Value) -> String {
         match value {
             Value::String(s) => s.clone(),

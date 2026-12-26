@@ -1,7 +1,7 @@
-//! Reads the core's data pipe from a terminal, to test the core without building a UI.
-//! Read-only: it never opens the command pipe.
+//! Talks to the core from a terminal, to test the core without building a UI.
 
 mod render;
+mod send;
 mod start;
 
 use std::fs::File;
@@ -12,13 +12,20 @@ use std::time::Duration;
 use sysvane_wire::{PROTOCOL, Snapshot};
 
 const USAGE: &str = "\
-Usage: sysvane <command> [--json]
+Usage: sysvane <command>
 
   start    Start the core as administrator (asks through UAC)
   status   Show one snapshot and exit (1 when the core cannot be read)
   watch    Show every snapshot until Ctrl+C; waits for a core that is not running
 
-  --json   Print snapshots as the core sent them, one per line (status and watch)";
+  scan [device]
+           Look for monitors again, or `lcd` themes, or `rgb` lights and profiles
+  set <device> <control> <value>
+           Change one thing and say what the core reports after it. Names are as in
+           status: sysvane set monitor:0 brightness 60
+           Quote a value with commas or spaces: sysvane set rgb rgb_all \"static,3ECF8E,100\"
+
+  --json   With status and watch: print snapshots as the core sent them, one per line";
 
 /// Longer than any real snapshot, which is well under 1 MiB.
 const MAX_LINE: u64 = 8 << 20;
@@ -31,22 +38,25 @@ const ERROR_PIPE_BUSY: i32 = 231;
 #[derive(Debug, PartialEq)]
 enum Mode {
     Start,
-    Status,
-    Watch,
+    Status { json: bool },
+    Watch { json: bool },
+    Set([String; 3]),
 }
 
-fn parse_args(args: &[String]) -> Option<(Mode, bool)> {
-    let (mut mode, mut json) = (None, false);
-    for arg in args {
-        match arg.as_str() {
-            "--json" => json = true,
-            "start" if mode.is_none() => mode = Some(Mode::Start),
-            "status" if mode.is_none() => mode = Some(Mode::Status),
-            "watch" if mode.is_none() => mode = Some(Mode::Watch),
-            _ => return None,
-        }
-    }
-    Some((mode?, json)).filter(|(mode, json)| !(*json && *mode == Mode::Start))
+fn parse_args(args: &[String]) -> Option<Mode> {
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let set = |d: &str, c: &str, v: &str| Mode::Set([d.into(), c.into(), v.into()]);
+    Some(match args[..] {
+        ["start"] => Mode::Start,
+        ["status"] => Mode::Status { json: false },
+        ["watch"] => Mode::Watch { json: false },
+        ["status", "--json"] | ["--json", "status"] => Mode::Status { json: true },
+        ["watch", "--json"] | ["--json", "watch"] => Mode::Watch { json: true },
+        ["scan"] => set("core", "scan", "true"),
+        ["scan", device] => set(device, "scan", "true"),
+        ["set", device, control, value] => set(device, control, value),
+        _ => return None,
+    })
 }
 
 /// Reads the protocol first: a core of another version may send a shape this build cannot parse.
@@ -170,15 +180,19 @@ fn main() -> ExitCode {
         print(&format!("{USAGE}\n"));
         return ExitCode::SUCCESS;
     }
-    let Some((mode, json)) = parse_args(&args) else {
+    let Some(mode) = parse_args(&args) else {
         eprintln!("{USAGE}");
         return ExitCode::from(2);
     };
-    let (pipe, _) = sysvane_wire::ui_pipes();
+    let (pipe, command_pipe) = sysvane_wire::ui_pipes();
+    let tell = |told: String| print(&format!("{told}\n"));
     let done = match mode {
-        Mode::Start => start::start(&pipe).map(|told| print(&format!("{told}\n"))),
-        Mode::Status => status(&pipe, json),
-        Mode::Watch => watch(&pipe, json),
+        Mode::Start => start::start(&pipe).map(tell),
+        Mode::Status { json } => status(&pipe, json),
+        Mode::Watch { json } => watch(&pipe, json),
+        Mode::Set([device, control, value]) => {
+            send::set(&pipe, &command_pipe, &device, &control, &value).map(tell)
+        }
     };
     if let Err(why) = done {
         eprintln!("{why}");
@@ -191,7 +205,7 @@ fn main() -> ExitCode {
 mod tests {
     use super::*;
 
-    fn args(line: &str) -> Option<(Mode, bool)> {
+    fn args(line: &str) -> Option<Mode> {
         parse_args(
             &line
                 .split_whitespace()
@@ -202,14 +216,16 @@ mod tests {
 
     #[test]
     fn only_known_arguments_are_taken() {
-        assert_eq!(args("start"), Some((Mode::Start, false)));
-        assert_eq!(args("status"), Some((Mode::Status, false)));
-        assert_eq!(args("--json watch"), Some((Mode::Watch, true)));
+        assert_eq!(args("start"), Some(Mode::Start));
+        assert_eq!(args("status"), Some(Mode::Status { json: false }));
+        assert_eq!(args("--json watch"), Some(Mode::Watch { json: true }));
+        assert_eq!(args("scan"), args("set core scan true"));
+        assert_eq!(args("scan rgb"), args("set rgb scan true"));
         for bad in [
             "",
             "--json",
             "status watch",
-            "set",
+            "set lcd enable",
             "status --jsn",
             "start --json",
         ] {

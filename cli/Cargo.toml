@@ -1,7 +1,7 @@
 [package]
 name = "sysvane-cli"
 version.workspace = true
-description = "Shows what the SysVane core reports, to test the core without a UI"
+description = "Talks to the SysVane core from a terminal, to test the core without a UI"
 edition.workspace = true
 license.workspace = true
 publish = false
