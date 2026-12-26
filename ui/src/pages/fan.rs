@@ -556,10 +556,11 @@ impl Render for FanPage {
                     ))
                 })
             });
+            // A refused command is prefixed; a device's own error (often a failed read) is shown as is.
             let err = self
                 .errors
                 .get(&chip)
-                .cloned()
+                .map(|e| tf("Could not change this: {why}", &[("why", e)]))
                 .or_else(|| dev.error.clone());
             content.push(
                 div()
@@ -587,11 +588,7 @@ impl Render for FanPage {
                     })
                     .children(header_cards)
                     .children(err.map(|e| {
-                        error_line(
-                            SharedString::from(format!("fan-chip-error-{chip}")),
-                            tf("Could not change this: {why}", &[("why", &e)]),
-                            cx,
-                        )
+                        error_line(SharedString::from(format!("fan-chip-error-{chip}")), e, cx)
                     })),
             );
         }
